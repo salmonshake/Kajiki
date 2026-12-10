@@ -177,19 +177,25 @@ impl Engine {
         }
     }
 
-    /// Groups the best path into bunsetsu: function words join the previous
-    /// segment and a prefix joins the next one.
+    /// Whether a segment boundary lies between two adjacent nodes. Uses the
+    /// dictionary's segmenter rules (Mozc `segmenter.def`) when present; otherwise
+    /// function words join the previous segment and a prefix joins the next one.
+    fn is_boundary(&self, prev: &crate::lattice::Node, node: &crate::lattice::Node) -> bool {
+        if let Some(b) = self.dict.is_boundary(prev.rid, node.lid) {
+            return b;
+        }
+        !self.class_of(node.source, node.lid).is_functional()
+            && !self.class_of(prev.source, prev.rid).is_prefix()
+    }
+
+    /// Groups the best path into bunsetsu.
     fn segment_spans(&self, lattice: &Lattice, best: &LatticePath) -> Vec<Span> {
         let mut bounds: Vec<(usize, usize)> = Vec::new(); // (first, last) indices into best.nodes
         for (i, &idx) in best.nodes.iter().enumerate() {
             let node = lattice.node(idx);
             let starts_new = match i.checked_sub(1) {
                 None => true,
-                Some(p) => {
-                    let prev = lattice.node(best.nodes[p]);
-                    !self.class_of(node.source, node.lid).is_functional()
-                        && !self.class_of(prev.source, prev.rid).is_prefix()
-                }
+                Some(p) => self.is_boundary(lattice.node(best.nodes[p]), node),
             };
             match bounds.last_mut() {
                 Some(last) if !starts_new => last.1 = i,

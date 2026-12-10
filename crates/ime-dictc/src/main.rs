@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
 use ime_dict::pos::parse_id_def;
+use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
 use ime_dict::{Dictionary, DictionaryBuilder, RawEntry};
 use rayon::prelude::*;
 
@@ -34,6 +35,9 @@ enum Command {
         /// id.def (overrides the one in --mozc-dir).
         #[arg(long)]
         id_def: Option<PathBuf>,
+        /// segmenter.def (bunsetsu rules). Defaults to <mozc-dir>/../rules/segmenter.def when present.
+        #[arg(long)]
+        segmenter: Option<PathBuf>,
         /// Output file.
         #[arg(short, long)]
         output: PathBuf,
@@ -51,8 +55,9 @@ fn main() -> Result<()> {
             dicts,
             connection,
             id_def,
+            segmenter,
             output,
-        } => build(mozc_dir.as_deref(), dicts, connection, id_def, &output),
+        } => build(mozc_dir.as_deref(), dicts, connection, id_def, segmenter, &output),
         Command::Info { dictionary } => info(&dictionary),
         Command::Lookup {
             dictionary,
@@ -84,6 +89,7 @@ fn build(
     mut dicts: Vec<PathBuf>,
     connection: Option<PathBuf>,
     id_def: Option<PathBuf>,
+    segmenter: Option<PathBuf>,
     output: &Path,
 ) -> Result<()> {
     let start = Instant::now();
@@ -100,6 +106,11 @@ fn build(
         .or_else(|| from_dir("connection_single_column.txt"))
         .context("missing --connection")?;
     let id_def = id_def.or_else(|| from_dir("id.def")).context("missing --id-def")?;
+    let segmenter = segmenter.or_else(|| {
+        mozc_dir
+            .map(|d| d.join("../rules/segmenter.def"))
+            .filter(|p| p.exists())
+    });
 
     // Parse every source file in parallel; the connection matrix is the largest.
     let (parsed, (matrix, pos_names)) = rayon::join(
@@ -134,6 +145,12 @@ fn build(
         builder.add_entries(entries);
     }
     eprintln!("connection: {}x{}, pos: {}", matrix.size, matrix.size, pos_names.len());
+    if let Some(path) = &segmenter {
+        let rules = parse_segmenter_def(&read(path)?)?;
+        let table = compile_boundaries(&rules, &pos_names)?;
+        eprintln!("{}: {} rules", path.display(), rules.len());
+        builder.set_boundaries(table);
+    }
     builder.set_connection(matrix);
     builder.set_pos_names(pos_names);
     let bytes = builder.build()?;
@@ -157,6 +174,7 @@ fn info(path: &Path) -> Result<()> {
     println!("readings:   {}", dict.key_count());
     println!("pos ids:    {}", dict.pos_count());
     println!("connection: {}x{}", dict.connection_size(), dict.connection_size());
+    println!("segmenter:  {}", if dict.has_segmenter() { "yes" } else { "no" });
     Ok(())
 }
 

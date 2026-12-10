@@ -23,6 +23,7 @@ use rayon::slice::ParallelSliceMut;
 use crate::error::{DictError, Result};
 use crate::mozc::{ConnectionMatrix, RawEntry};
 use crate::pos::PosClass;
+use crate::segmenter::BoundaryTable;
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
 pub const VERSION: u32 = 1;
@@ -34,6 +35,8 @@ const TAG_STRS: [u8; 4] = *b"STRS";
 const TAG_CONN: [u8; 4] = *b"CONN";
 const TAG_POSC: [u8; 4] = *b"POSC";
 const TAG_POSN: [u8; 4] = *b"POSN";
+/// Optional: bunsetsu boundary bits (size u32 | bits).
+const TAG_SEGB: [u8; 4] = *b"SEGB";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -113,6 +116,8 @@ pub struct Dictionary {
     posc: Range<usize>,
     posn_offsets: Range<usize>,
     posn_blob: Range<usize>,
+    /// (size, bits range) when the dictionary carries segmenter rules.
+    segb: Option<(usize, Range<usize>)>,
 }
 
 impl Dictionary {
@@ -196,6 +201,20 @@ impl Dictionary {
             return Err(format_err("pos name section size"));
         }
 
+        let segb = match sections.get(&TAG_SEGB) {
+            None => None,
+            Some(r) => {
+                if r.len() < 4 {
+                    return Err(format_err("segmenter section size"));
+                }
+                let size = read_u32(b, r.start) as usize;
+                if size != conn_size || r.len() != 4 + (size * size).div_ceil(8) {
+                    return Err(format_err("segmenter section size"));
+                }
+                Some((size, r.start + 4..r.end))
+            }
+        };
+
         let keys = Map::new(SectionBytes {
             data: Arc::clone(&data),
             range: keys_range,
@@ -209,6 +228,7 @@ impl Dictionary {
             posc: posc_sec.start + 4..posc_sec.end,
             posn_offsets: posn_sec.start + 4..offsets_end,
             posn_blob: offsets_end..posn_sec.end,
+            segb,
             data,
         })
     }
@@ -237,6 +257,24 @@ impl Dictionary {
         }
         let at = self.conn.start + (r * self.conn_size + l) * 2;
         read_u16(self.bytes(), at) as i16 as i32
+    }
+
+    /// Whether the dictionary carries segmenter rules.
+    pub fn has_segmenter(&self) -> bool {
+        self.segb.is_some()
+    }
+
+    /// Segment boundary between a word with right id `rid` and the next word's `lid`,
+    /// or `None` when the dictionary has no segmenter rules.
+    pub fn is_boundary(&self, rid: u16, lid: u16) -> Option<bool> {
+        let (size, range) = self.segb.as_ref()?;
+        let (r, l) = (rid as usize, lid as usize);
+        if r >= *size || l >= *size {
+            return Some(true);
+        }
+        let bit = r * size + l;
+        let byte = self.bytes()[range.start + bit / 8];
+        Some(byte & (1 << (bit % 8)) != 0)
     }
 
     pub fn pos_count(&self) -> usize {
@@ -364,6 +402,7 @@ pub struct DictionaryBuilder {
     entries: Vec<RawEntry>,
     connection: Option<ConnectionMatrix>,
     pos_names: Vec<String>,
+    boundaries: Option<BoundaryTable>,
 }
 
 impl DictionaryBuilder {
@@ -381,6 +420,10 @@ impl DictionaryBuilder {
 
     pub fn set_pos_names(&mut self, names: Vec<String>) {
         self.pos_names = names;
+    }
+
+    pub fn set_boundaries(&mut self, table: BoundaryTable) {
+        self.boundaries = Some(table);
     }
 
     pub fn entry_count(&self) -> usize {
@@ -479,7 +522,18 @@ impl DictionaryBuilder {
         }
         posn.extend_from_slice(&blob);
 
-        let sections: [([u8; 4], &[u8]); 6] = [
+        let mut segb = Vec::new();
+        if let Some(table) = &self.boundaries {
+            if table.size != conn.size {
+                return Err(format_err(format!(
+                    "segmenter size {} does not match connection size {}",
+                    table.size, conn.size
+                )));
+            }
+            segb.extend_from_slice(&(table.size as u32).to_le_bytes());
+            segb.extend_from_slice(&table.bits);
+        }
+        let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys),
             (TAG_ENTR, &entr),
             (TAG_STRS, &strings),
@@ -487,6 +541,9 @@ impl DictionaryBuilder {
             (TAG_POSC, &posc),
             (TAG_POSN, &posn),
         ];
+        if self.boundaries.is_some() {
+            sections.push((TAG_SEGB, &segb));
+        }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -656,6 +713,55 @@ mod tests {
             costs: vec![0, 0, 0, 0],
         });
         b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        assert!(matches!(b.build(), Err(DictError::Format(_))));
+    }
+
+    #[test]
+    fn segmenter_roundtrip() {
+        let mut b = DictionaryBuilder::new();
+        let (e0, _) = crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
+        let (e1, _) = crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary01.txt"));
+        b.add_entries(e0);
+        b.add_entries(e1);
+        b.set_connection(
+            crate::mozc::parse_connection_single_column(include_str!(
+                "../../../data/test/connection_single_column.txt"
+            ))
+            .unwrap(),
+        );
+        let pos_names = crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap();
+        let rules = crate::segmenter::parse_segmenter_def(include_str!("../../../data/test/segmenter.def")).unwrap();
+        let boundaries = crate::segmenter::compile_boundaries(&rules, &pos_names).unwrap();
+        b.set_pos_names(pos_names);
+        b.set_boundaries(boundaries);
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        assert!(dict.has_segmenter());
+        assert_eq!(dict.is_boundary(2, 6), Some(false));
+        assert_eq!(dict.is_boundary(6, 1), Some(true));
+        assert_eq!(dict.is_boundary(14, 1), Some(false));
+    }
+
+    #[test]
+    fn no_segmenter_section() {
+        let dict = subset();
+        assert!(!dict.has_segmenter());
+        assert_eq!(dict.is_boundary(1, 2), None);
+    }
+
+    #[test]
+    fn segmenter_size_mismatch() {
+        let mut b = DictionaryBuilder::new();
+        b.set_connection(
+            crate::mozc::parse_connection_single_column(include_str!(
+                "../../../data/test/connection_single_column.txt"
+            ))
+            .unwrap(),
+        );
+        b.set_pos_names(crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap());
+        b.set_boundaries(BoundaryTable {
+            size: 3,
+            bits: vec![0u8; 2],
+        });
         assert!(matches!(b.build(), Err(DictError::Format(_))));
     }
 }

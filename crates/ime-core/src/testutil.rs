@@ -2,6 +2,7 @@
 
 use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
 use ime_dict::pos::parse_id_def;
+use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
 use ime_dict::{Dictionary, DictionaryBuilder};
 
 pub fn subset_dictionary() -> Dictionary {
@@ -18,6 +19,10 @@ pub fn subset_dictionary() -> Dictionary {
         ))
         .expect("test connection matrix"),
     );
-    b.set_pos_names(parse_id_def(include_str!("../../../data/test/id.def")).expect("test id.def"));
+    let pos_names = parse_id_def(include_str!("../../../data/test/id.def")).expect("test id.def");
+    let rules = parse_segmenter_def(include_str!("../../../data/test/segmenter.def"))
+        .expect("test segmenter.def");
+    b.set_boundaries(compile_boundaries(&rules, &pos_names).expect("test boundaries"));
+    b.set_pos_names(pos_names);
     Dictionary::from_bytes(b.build().expect("build test dictionary")).expect("load test dictionary")
 }
