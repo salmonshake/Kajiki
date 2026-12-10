@@ -3,6 +3,7 @@
 pub mod candidate;
 pub mod kana;
 pub mod lattice;
+pub mod viterbi;
 pub mod romaji;
 #[cfg(test)]
 mod testutil;

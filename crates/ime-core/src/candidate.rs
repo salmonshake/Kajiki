@@ -26,6 +26,9 @@ pub struct Candidate {
     /// Lower is better. Rewriter candidates carry the cost they are ranked with.
     pub cost: i32,
     pub source: CandidateSource,
+    /// Words (reading, surface) the candidate is made of; empty for rewriter output.
+    #[serde(default)]
+    pub words: Vec<(String, String)>,
 }
 
 impl Candidate {
@@ -40,6 +43,7 @@ impl Candidate {
             reading: reading.into(),
             cost,
             source,
+            words: Vec::new(),
         }
     }
 }
