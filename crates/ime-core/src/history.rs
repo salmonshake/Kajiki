@@ -1,0 +1,279 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::candidate::Candidate;
+
+/// 保持する最大件数。超えたら最も古いものから消す。
+pub const MAX_ENTRIES: usize = 50_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub count: u32,
+    /// record した時点の論理時計（大きいほど新しい）
+    pub last_used: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UserHistory {
+    /// キーは format!("{reading}\t{surface}")
+    entries: HashMap<String, HistoryEntry>,
+    clock: u64,
+}
+
+fn make_key(reading: &str, surface: &str) -> String {
+    format!("{reading}\t{surface}")
+}
+
+impl UserHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// clock を 1 進め、count を飽和加算で +1、last_used = clock。件数が MAX_ENTRIES を超えたら prune(MAX_ENTRIES)。
+    /// reading か surface が空なら何もしない。
+    pub fn record(&mut self, reading: &str, surface: &str) {
+        if reading.is_empty() || surface.is_empty() {
+            return;
+        }
+        self.clock = self.clock.saturating_add(1);
+        let key = make_key(reading, surface);
+        let entry = self.entries.entry(key).or_insert(HistoryEntry {
+            count: 0,
+            last_used: self.clock,
+        });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_used = self.clock;
+        if self.entries.len() > MAX_ENTRIES {
+            self.prune(MAX_ENTRIES);
+        }
+    }
+
+    /// 候補そのもの（candidate.reading, candidate.surface）と、candidate.words の各 (reading, surface) を record する。
+    pub fn record_candidate(&mut self, candidate: &Candidate) {
+        self.record(&candidate.reading, &candidate.surface);
+        for (reading, surface) in &candidate.words {
+            self.record(reading, surface);
+        }
+    }
+
+    pub fn get(&self, reading: &str, surface: &str) -> Option<HistoryEntry> {
+        self.entries.get(&make_key(reading, surface)).copied()
+    }
+
+    /// ラティスの単語コストに足す値。履歴が無ければ 0。あれば -(1000 + 500 * min(count, 6))。
+    pub fn cost_adjustment(&self, reading: &str, surface: &str) -> i32 {
+        match self.get(reading, surface) {
+            None => 0,
+            Some(entry) => -(1000 + 500 * (entry.count.min(6) as i32)),
+        }
+    }
+
+    /// 候補を並べ替える（安定）: 履歴のある候補（キーは各候補の reading と surface）を先頭に集め、last_used の大きい順に並べる。
+    /// 履歴の無い候補は元の相対順のまま後ろに続く。
+    pub fn rerank(&self, candidates: &mut Vec<Candidate>) {
+        let mut with_history: Vec<(u64, Candidate)> = Vec::new();
+        let mut without_history: Vec<Candidate> = Vec::new();
+        for cand in candidates.drain(..) {
+            if let Some(entry) = self.get(&cand.reading, &cand.surface) {
+                with_history.push((entry.last_used, cand));
+            } else {
+                without_history.push(cand);
+            }
+        }
+        with_history.sort_by_key(|(last_used, _)| Reverse(*last_used));
+        candidates.extend(with_history.into_iter().map(|(_, cand)| cand));
+        candidates.extend(without_history);
+    }
+
+    /// last_used の大きい順に max 件だけ残す。
+    pub fn prune(&mut self, max: usize) {
+        if self.entries.len() <= max {
+            return;
+        }
+        if max == 0 {
+            self.entries.clear();
+            return;
+        }
+        let mut items: Vec<(String, HistoryEntry)> = self.entries.drain().collect();
+        items.sort_by_key(|(_, entry)| Reverse(entry.last_used));
+        items.truncate(max);
+        self.entries = items.into_iter().collect();
+    }
+
+    /// 消したら true。
+    pub fn forget(&mut self, reading: &str, surface: &str) -> bool {
+        self.entries.remove(&make_key(reading, surface)).is_some()
+    }
+
+    /// JSON で保存する。親ディレクトリが無ければ作る。path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に書いてから rename する。
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp_path = PathBuf::from(tmp);
+        std::fs::write(&tmp_path, &bytes)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// 読み込む。ファイルが無い（ErrorKind::NotFound）なら Ok(UserHistory::default())。
+    /// JSON が壊れていれば Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))。
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::candidate::CandidateSource;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("remozc-history-test-{}-{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn record_and_get() {
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        h.record("きょう", "京");
+        let entry = h.get("きょう", "京").unwrap();
+        assert_eq!(entry.count, 2);
+        assert_eq!(entry.last_used, 2);
+        assert_eq!(h.get("きょう", "今日"), None);
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn record_ignores_empty() {
+        let mut h = UserHistory::new();
+        h.record("", "京");
+        h.record("きょう", "");
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn cost_adjustment_values() {
+        let mut h = UserHistory::new();
+        assert_eq!(h.cost_adjustment("きょう", "京"), 0);
+        h.record("きょう", "京");
+        assert_eq!(h.cost_adjustment("きょう", "京"), -1500);
+        for _ in 0..9 {
+            h.record("きょう", "京");
+        }
+        assert_eq!(h.cost_adjustment("きょう", "京"), -4000);
+    }
+
+    #[test]
+    fn record_candidate_records_words() {
+        let mut h = UserHistory::new();
+        let mut cand = Candidate::new("今日は", "きょうは", 0, CandidateSource::Conversion);
+        cand.words = vec![
+            ("きょう".to_string(), "今日".to_string()),
+            ("は".to_string(), "は".to_string()),
+        ];
+        h.record_candidate(&cand);
+        assert!(h.get("きょうは", "今日は").is_some());
+        assert!(h.get("きょう", "今日").is_some());
+        assert!(h.get("は", "は").is_some());
+    }
+
+    #[test]
+    fn rerank_moves_recent_first() {
+        let mut h = UserHistory::new();
+        h.record("きょう", "強");
+        h.record("きょう", "京");
+
+        let mut cands = vec![
+            Candidate::new("今日", "きょう", 0, CandidateSource::Conversion),
+            Candidate::new("京", "きょう", 0, CandidateSource::Conversion),
+            Candidate::new("強", "きょう", 0, CandidateSource::Conversion),
+            Candidate::new("教", "きょう", 0, CandidateSource::Conversion),
+        ];
+        h.rerank(&mut cands);
+        let surfaces: Vec<&str> = cands.iter().map(|c| c.surface.as_str()).collect();
+        assert_eq!(surfaces, vec!["京", "強", "今日", "教"]);
+    }
+
+    #[test]
+    fn prune_keeps_recent() {
+        let mut h = UserHistory::new();
+        for i in 1..=5 {
+            h.record(&format!("a{i}"), "x");
+        }
+        h.prune(2);
+        assert_eq!(h.len(), 2);
+        assert!(h.get("a5", "x").is_some());
+        assert!(h.get("a4", "x").is_some());
+        assert!(h.get("a1", "x").is_none());
+    }
+
+    #[test]
+    fn forget_entry() {
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        assert!(h.forget("きょう", "京"));
+        assert!(!h.forget("きょう", "京"));
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = temp_dir("save_and_load_roundtrip");
+        let path = dir.join("sub").join("history.json");
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        h.record("あした", "明日");
+        h.save(&path).unwrap();
+
+        let loaded = UserHistory::load(&path).unwrap();
+        assert_eq!(loaded, h);
+
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        assert!(!PathBuf::from(tmp).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_missing_is_empty() {
+        let dir = temp_dir("load_missing_is_empty");
+        let path = dir.join("nonexistent.json");
+        let loaded = UserHistory::load(&path).unwrap();
+        assert!(loaded.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_corrupt_is_error() {
+        let dir = temp_dir("load_corrupt_is_error");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corrupt.json");
+        std::fs::write(&path, "not json").unwrap();
+        let err = UserHistory::load(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
