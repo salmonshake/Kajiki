@@ -257,6 +257,99 @@ pub fn with_commas(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// 漢数字の文字列を数値にする。解析できなければ None。
+pub fn parse_kanji_number(s: &str) -> Option<u64> {
+    fn kanji_digit(ch: char) -> Option<u64> {
+        match ch {
+            '〇' | '零' => Some(0),
+            '一' => Some(1),
+            '二' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    }
+
+    fn small_unit(ch: char) -> Option<u64> {
+        match ch {
+            '十' => Some(10),
+            '百' => Some(100),
+            '千' => Some(1000),
+            _ => None,
+        }
+    }
+
+    fn large_unit(ch: char) -> Option<u64> {
+        match ch {
+            '万' => Some(10_000),
+            '億' => Some(100_000_000),
+            '兆' => Some(1_000_000_000_000),
+            _ => None,
+        }
+    }
+
+    if s.is_empty() {
+        return None;
+    }
+
+    let mut has_unit = false;
+    for ch in s.chars() {
+        if kanji_digit(ch).is_some() {
+            continue;
+        }
+        if small_unit(ch).is_some() || large_unit(ch).is_some() {
+            has_unit = true;
+            continue;
+        }
+        return None;
+    }
+
+    if !has_unit {
+        let mut val: u64 = 0;
+        for ch in s.chars() {
+            let d = kanji_digit(ch)?;
+            val = val.checked_mul(10)?.checked_add(d)?;
+        }
+        return Some(val);
+    }
+
+    let mut total: u64 = 0;
+    let mut section: u64 = 0;
+    let mut current: Option<u64> = None;
+
+    for ch in s.chars() {
+        if let Some(d) = kanji_digit(ch) {
+            if current.is_some() {
+                return None;
+            }
+            current = Some(d);
+        } else if let Some(u) = small_unit(ch) {
+            let term = current.unwrap_or(1).checked_mul(u)?;
+            section = section.checked_add(term)?;
+            current = None;
+        } else {
+            let big = large_unit(ch)?;
+            let mut n = section.checked_add(current.unwrap_or(0))?;
+            if n == 0 {
+                n = 1;
+            }
+            let term = n.checked_mul(big)?;
+            total = total.checked_add(term)?;
+            section = 0;
+            current = None;
+        }
+    }
+
+    total
+        .checked_add(section)?
+        .checked_add(current.unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +413,40 @@ mod tests {
         assert_eq!(with_commas("1000"), Some("1,000".to_string()));
         assert_eq!(with_commas("12a"), None);
         assert_eq!(with_commas(""), None);
+    }
+
+    #[test]
+    fn parse_kanji_number_positional() {
+        assert_eq!(parse_kanji_number("一"), Some(1));
+        assert_eq!(parse_kanji_number("十"), Some(10));
+        assert_eq!(parse_kanji_number("十五"), Some(15));
+        assert_eq!(parse_kanji_number("二十"), Some(20));
+        assert_eq!(parse_kanji_number("百"), Some(100));
+        assert_eq!(parse_kanji_number("三千"), Some(3000));
+        assert_eq!(parse_kanji_number("千五"), Some(1005));
+        assert_eq!(parse_kanji_number("二千二十六"), Some(2026));
+        assert_eq!(parse_kanji_number("一万"), Some(10_000));
+        assert_eq!(parse_kanji_number("万"), Some(10_000));
+        assert_eq!(parse_kanji_number("十万"), Some(100_000));
+        assert_eq!(parse_kanji_number("一億二千万"), Some(120_000_000));
+        assert_eq!(parse_kanji_number("三百四十五万六千七百八十九"), Some(3_456_789));
+        assert_eq!(parse_kanji_number("零"), Some(0));
+    }
+
+    #[test]
+    fn parse_kanji_number_digits() {
+        assert_eq!(parse_kanji_number("二〇二六"), Some(2026));
+        assert_eq!(parse_kanji_number("〇"), Some(0));
+        assert_eq!(parse_kanji_number("一〇"), Some(10));
+        assert_eq!(parse_kanji_number("九九九"), Some(999));
+    }
+
+    #[test]
+    fn parse_kanji_number_invalid() {
+        assert_eq!(parse_kanji_number(""), None);
+        assert_eq!(parse_kanji_number("一緒"), None);
+        assert_eq!(parse_kanji_number("二三百"), None);
+        assert_eq!(parse_kanji_number("abc"), None);
+        assert_eq!(parse_kanji_number("九九九九九九九九九九九九九九九九九九九九九"), None);
     }
 }
