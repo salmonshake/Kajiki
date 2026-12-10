@@ -92,3 +92,16 @@ Sections:
 - objc2 / objc2-input-method-kit で IMKInputController をサブクラス化する（`handleEvent:client:`、`commitComposition:`、`candidates:` は使わず、自前 UI を使う）。
 - Info.plist: `InputMethodConnectionName`、`InputMethodServerControllerClass`、`tsInputModeListKey`、`LSBackgroundOnly`。
 - `xtask bundle` で `.app` を組み立て、ad-hoc 署名して `~/Library/Input Methods/`（または `/Library/Input Methods/`）にインストールする。
+
+## 7. フェーズ 1 の結果と、精度を上げるための次の手
+
+計測方法: Mozc の回帰テストセット `src/data/dictionary_oss/evaluation.tsv` を `cargo run --release -p ime-core --example evaluate` で回す。
+このファイルの各行には「Mozc OSS がそのケースに通るか」（OK / FAILED）が記録されているので、同じケースで Mozc と直接比べられる。
+ただし、Mozc の不具合修正に合わせて足されてきたテストなので、Mozc に有利な偏りがある。
+
+Mozc に追いつく・超えるための候補（効果が大きそうな順）:
+1. 数字まわりの書き換え（Mozc の NumberRewriter 相当）: 数字の全角／半角の既定、「1つ目」「5万円」のような数字＋接尾の再分割
+2. Mozc の suffix / collocation / reading_correction データと、表記ゆれ・ひらがな語のコスト補正
+3. 文節単位の学習（Mozc の user_segment_history 相当）。品詞グループ（`user_segment_history_pos_group.def`）を使う
+4. 誤り分析のための差分レポート（`--verbose` で Mozc だけが通るケースを列挙）を回し、コストの補正規則を足していく
+5. SudachiDict などでの新語補強（ライセンスを確認したうえで、Mozc 形式の TSV に変換して `--dict` で追加する）

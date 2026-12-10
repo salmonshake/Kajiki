@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::history::UserHistory;
+use crate::kana;
 use crate::lattice::{Lattice, LatticeOptions, NodeSource, build_lattice};
 use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
@@ -240,6 +241,56 @@ impl Engine {
         c
     }
 
+    /// Arabic-numeral variants of the top paths: each run of adjacent number words
+    /// (名詞,数) written in kanji is replaced by its value, half- and full-width.
+    fn kanji_number_variants(&self, lattice: &Lattice, paths: &[LatticePath], span: Span) -> Vec<Candidate> {
+        let reading = lattice.reading_slice(span.begin, span.end);
+        let mut out = Vec::new();
+        for path in paths.iter().take(3) {
+            let mut half = String::new();
+            let mut full = String::new();
+            let mut changed = false;
+            let mut run = String::new();
+            let flush = |run: &mut String, half: &mut String, full: &mut String, changed: &mut bool| {
+                if run.is_empty() {
+                    return;
+                }
+                match kana::parse_kanji_number(run) {
+                    Some(n) => {
+                        let digits = n.to_string();
+                        full.push_str(&kana::to_fullwidth_ascii(&digits));
+                        half.push_str(&digits);
+                        *changed = true;
+                    }
+                    None => {
+                        half.push_str(run);
+                        full.push_str(run);
+                    }
+                }
+                run.clear();
+            };
+            for &i in &path.nodes {
+                let node = lattice.node(i);
+                let is_number = matches!(node.source, NodeSource::Dictionary(_))
+                    && self.dict.pos_class(node.lid) == PosClass::Number;
+                if is_number {
+                    run.push_str(&node.surface);
+                } else {
+                    flush(&mut run, &mut half, &mut full, &mut changed);
+                    half.push_str(&node.surface);
+                    full.push_str(&node.surface);
+                }
+            }
+            flush(&mut run, &mut half, &mut full, &mut changed);
+            if changed {
+                let base = rewriter::NUMBER_COST + out.len() as i32;
+                out.push(Candidate::new(half, reading, base, CandidateSource::Number));
+                out.push(Candidate::new(full, reading, base + 1, CandidateSource::Number));
+            }
+        }
+        out
+    }
+
     fn sentence_candidates(
         &self,
         lattice: &Lattice,
@@ -254,6 +305,7 @@ impl Engine {
             .collect();
         dedup_candidates(&mut out);
         out.truncate(self.config.sentence_candidates);
+        out.extend(self.kanji_number_variants(lattice, paths, whole));
         let extra = rewrites(&out, reading, self.today());
         out.extend(extra);
         dedup_candidates(&mut out);
@@ -269,12 +321,14 @@ impl Engine {
         history: &UserHistory,
     ) -> Segment {
         let reading = lattice.reading_slice(span.begin, span.end);
-        let mut candidates: Vec<Candidate> = nbest(lattice, span, self.config.nbest_paths, conn)
+        let paths = nbest(lattice, span, self.config.nbest_paths, conn);
+        let mut candidates: Vec<Candidate> = paths
             .iter()
             .map(|p| self.path_candidate(lattice, p, span))
             .collect();
         dedup_candidates(&mut candidates);
         candidates.truncate(self.config.segment_candidates);
+        candidates.extend(self.kanji_number_variants(lattice, &paths, span));
         let extra = rewrites(&candidates, reading, self.today());
         candidates.extend(extra);
         candidates.extend(rewriter::single_kanji_candidates(&self.dict, reading));
@@ -404,6 +458,19 @@ mod tests {
         assert_eq!(s[0], "100円");
         assert!(s.contains(&"百円"), "{s:?}");
         assert!(s.contains(&"１００円"), "{s:?}");
+    }
+
+    #[test]
+    fn kanji_numbers_get_arabic_variants() {
+        let s: Vec<String> = engine()
+            .convert("ひゃくえん")
+            .candidates
+            .iter()
+            .map(|c| c.surface.clone())
+            .collect();
+        assert_eq!(s[0], "百円");
+        assert!(s.contains(&"100円".to_string()), "{s:?}");
+        assert!(s.contains(&"１００円".to_string()), "{s:?}");
     }
 
     #[test]
