@@ -5,6 +5,7 @@ pub mod kana;
 pub mod lattice;
 pub mod viterbi;
 pub mod romaji;
+pub mod rewriter;
 #[cfg(test)]
 mod testutil;
 
