@@ -269,6 +269,20 @@ impl Engine {
             path.cost,
             CandidateSource::Conversion,
         );
+        // Content part: words up to the first function word (Mozc's content_value).
+        let mut content = String::new();
+        for (k, &i) in path.nodes.iter().enumerate() {
+            let n = lattice.node(i);
+            if k > 0 && self.class_of(n.source, n.lid).is_functional() {
+                break;
+            }
+            content.push_str(&n.surface);
+        }
+        c.content = content;
+        if let (Some(&first), Some(&last)) = (path.nodes.first(), path.nodes.last()) {
+            c.lid = lattice.node(first).lid;
+            c.rid = lattice.node(last).rid;
+        }
         c.words = path
             .nodes
             .iter()

@@ -29,6 +29,15 @@ pub struct Candidate {
     /// Words (reading, surface) the candidate is made of; empty for rewriter output.
     #[serde(default)]
     pub words: Vec<(String, String)>,
+    /// Leading content words without trailing function words (Mozc's content_value):
+    /// "機械" for "機械が". Equals `surface` when the structure is unknown.
+    #[serde(default)]
+    pub content: String,
+    /// POS ids of the first and last word (0 when unknown).
+    #[serde(default)]
+    pub lid: u16,
+    #[serde(default)]
+    pub rid: u16,
 }
 
 impl Candidate {
@@ -38,12 +47,16 @@ impl Candidate {
         cost: i32,
         source: CandidateSource,
     ) -> Self {
+        let surface = surface.into();
         Candidate {
-            surface: surface.into(),
+            content: surface.clone(),
+            surface,
             reading: reading.into(),
             cost,
             source,
             words: Vec::new(),
+            lid: 0,
+            rid: 0,
         }
     }
 }
