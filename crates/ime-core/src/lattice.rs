@@ -106,27 +106,43 @@ impl Lattice {
     }
 }
 
-/// Costs and POS ids for nodes the dictionary does not provide.
+/// Costs and POS ids for nodes the dictionary does not provide (values follow Mozc's
+/// ImmutableConverter: unknown words are a last resort, typed digits are cheap).
 #[derive(Debug, Clone, Copy)]
 pub struct LatticeOptions {
+    /// POS of unknown words (Mozc: 名詞,サ変接続).
     pub unknown_id: u16,
+    /// POS of typed digits and Arabic-numeral entries (Mozc: 名詞,数,アラビア数字).
     pub number_id: u16,
     /// Cost of a one-character unknown node.
     pub unknown_cost: i32,
+    /// Cost of a run of same-script katakana or ASCII letters.
+    pub unknown_run_cost: i32,
     /// Cost of a run of ASCII digits.
     pub number_cost: i32,
+    /// Added to Arabic-numeral dictionary entries (e.g. いち → 1) so a kana reading
+    /// prefers kanji numerals; the Arabic form is still offered by the number rewriter.
+    pub arabic_entry_penalty: i32,
 }
 
 impl LatticeOptions {
     /// Picks POS ids from the dictionary's id.def names.
     pub fn for_dictionary(dict: &Dictionary) -> Self {
-        let unknown_id = dict.find_pos("名詞,一般").unwrap_or(0);
-        let number_id = dict.find_pos("名詞,数").unwrap_or(unknown_id);
+        let unknown_id = dict
+            .find_pos("名詞,サ変接続")
+            .or_else(|| dict.find_pos("名詞,一般"))
+            .unwrap_or(0);
+        let number_id = dict
+            .find_pos("名詞,数,アラビア数字")
+            .or_else(|| dict.find_pos("名詞,数"))
+            .unwrap_or(unknown_id);
         LatticeOptions {
             unknown_id,
             number_id,
-            unknown_cost: 10_000,
-            number_cost: 2_000,
+            unknown_cost: i16::MAX as i32,
+            unknown_run_cost: i16::MAX as i32 / 2,
+            number_cost: 3_000,
+            arabic_entry_penalty: 2_000,
         }
     }
 }
@@ -134,23 +150,26 @@ impl LatticeOptions {
 /// Learning adjustment for a (reading, surface) pair; negative values favour the word.
 pub type CostAdjust<'a> = &'a (dyn Fn(&str, &str) -> i32 + Sync);
 
-/// Builds the lattice, looking up every start position in parallel.
+/// Builds the lattice. With `parallel`, start positions are looked up on the
+/// current rayon pool; short readings are faster on one thread.
 pub fn build_lattice(
     dict: &Dictionary,
     reading: &str,
     opts: &LatticeOptions,
     adjust: CostAdjust<'_>,
+    parallel: bool,
 ) -> Lattice {
     let chars: Vec<char> = reading.chars().collect();
     let mut offsets: Vec<usize> = reading.char_indices().map(|(i, _)| i).collect();
     offsets.push(reading.len());
     let len = chars.len();
 
-    let per_position: Vec<Vec<Node>> = (0..len)
-        .into_par_iter()
-        .with_min_len(4)
-        .map(|begin| nodes_at(dict, reading, &chars, &offsets, begin, opts, adjust))
-        .collect();
+    let at = |begin| nodes_at(dict, reading, &chars, &offsets, begin, opts, adjust);
+    let per_position: Vec<Vec<Node>> = if parallel {
+        (0..len).into_par_iter().with_min_len(4).map(at).collect()
+    } else {
+        (0..len).map(at).collect()
+    };
 
     Lattice::from_nodes(reading, per_position.into_iter().flatten().collect())
 }
@@ -188,15 +207,49 @@ fn nodes_at(
         let key = &rest[..m.len];
         let end = begin + key.chars().count();
         for t in dict.tokens(m.first, m.count) {
+            let penalty = if t.lid == opts.number_id && t.surface.bytes().any(|b| b.is_ascii_digit()) {
+                opts.arabic_entry_penalty
+            } else {
+                0
+            };
             out.push(Node {
                 begin,
                 end,
                 lid: t.lid,
                 rid: t.rid,
-                wcost: i32::from(t.cost) + adjust(key, t.surface),
+                wcost: i32::from(t.cost) + penalty + adjust(key, t.surface),
                 surface: t.surface.to_string(),
                 source: NodeSource::Dictionary(t.index),
             });
+        }
+    }
+
+    // A run of katakana or ASCII letters may be one unknown word (Mozc does the same).
+    let script = |c: char| {
+        if crate::kana::is_katakana(c) {
+            1
+        } else if c.is_ascii_alphabetic() {
+            2
+        } else {
+            0
+        }
+    };
+    let first_script = script(chars[begin]);
+    if first_script != 0 {
+        let run = chars[begin..].iter().take_while(|&&c| script(c) == first_script).count();
+        if run > 1 {
+            let surface: String = chars[begin..begin + run].iter().collect();
+            if !out.iter().any(|n| n.end == begin + run && n.surface == surface) {
+                out.push(Node {
+                    begin,
+                    end: begin + run,
+                    lid: opts.unknown_id,
+                    rid: opts.unknown_id,
+                    wcost: opts.unknown_run_cost,
+                    surface,
+                    source: NodeSource::Unknown,
+                });
+            }
         }
     }
 
@@ -229,7 +282,7 @@ mod tests {
     fn builds_dictionary_and_unknown_nodes() {
         let dict = subset_dictionary();
         let opts = LatticeOptions::for_dictionary(&dict);
-        let lattice = build_lattice(&dict, "きょうは", &opts, &no_adjust);
+        let lattice = build_lattice(&dict, "きょうは", &opts, &no_adjust, true);
         assert_eq!(lattice.len(), 4);
         let at0: Vec<&str> = lattice
             .begin_nodes(0)
@@ -255,7 +308,7 @@ mod tests {
     fn digit_runs_become_one_number_node() {
         let dict = subset_dictionary();
         let opts = LatticeOptions::for_dictionary(&dict);
-        let lattice = build_lattice(&dict, "123えん", &opts, &no_adjust);
+        let lattice = build_lattice(&dict, "123えん", &opts, &no_adjust, true);
         let numbers: Vec<&Node> = lattice
             .nodes()
             .iter()
@@ -264,7 +317,7 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!((numbers[0].begin, numbers[0].end), (0, 3));
         assert_eq!(numbers[0].surface, "123");
-        assert_eq!(numbers[0].lid, 4);
+        assert_eq!(numbers[0].lid, 4, "test id.def has no アラビア数字, so 名詞,数 is used");
         assert!(lattice.begin_nodes(1).is_empty());
     }
 
@@ -273,9 +326,17 @@ mod tests {
         let dict = subset_dictionary();
         let opts = LatticeOptions::for_dictionary(&dict);
         let adjust = |r: &str, s: &str| if r == "きょう" && s == "京" { -3000 } else { 0 };
-        let lattice = build_lattice(&dict, "きょう", &opts, &adjust);
+        let lattice = build_lattice(&dict, "きょう", &opts, &adjust, false);
         let kyo = lattice.nodes().iter().find(|n| n.surface == "京").expect("京");
         assert_eq!(kyo.wcost, 2500);
+    }
+
+    #[test]
+    fn katakana_run_is_one_unknown_node() {
+        let dict = subset_dictionary();
+        let opts = LatticeOptions::for_dictionary(&dict);
+        let lattice = build_lattice(&dict, "テスト", &opts, &no_adjust, false);
+        assert!(lattice.nodes().iter().any(|n| n.surface == "テスト" && (n.begin, n.end) == (0, 3)));
     }
 
     #[test]

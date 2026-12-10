@@ -7,7 +7,8 @@
 //! whether Mozc OSS passes the case, so the report compares both engines.
 //! "Conversion Match" expects the top conversion to match the regex-like `argument`,
 //! "Conversion Not Match" expects it not to, "Conversion Expected N" expects `argument`
-//! among the top N candidates. `argument` uses only `.*` wildcards, handled here without a regex crate.
+//! to be spelled by per-segment candidates whose ranks sum to at most N (0-based), as in
+//! Mozc's quality_regression_util. `argument` uses only `.*` wildcards, handled here without a regex crate.
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,28 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     true
+}
+
+/// Mozc's GetRank: the smallest summed candidate rank that spells `value` by taking one
+/// candidate from each segment in order (duplicates are skipped and not counted).
+fn rank(value: &str, segments: &[ime_core::Segment]) -> Option<usize> {
+    let Some((segment, rest)) = segments.split_first() else {
+        return value.is_empty().then_some(0);
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut r = 0;
+    for c in &segment.candidates {
+        if !seen.insert(c.surface.as_str()) {
+            continue;
+        }
+        if let Some(tail) = value.strip_prefix(c.surface.as_str())
+            && let Some(more) = rank(tail, rest)
+        {
+            return Some(r + more);
+        }
+        r += 1;
+    }
+    None
 }
 
 #[derive(Default)]
@@ -77,9 +100,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if command == "Conversion Not Match" {
             ("Conversion Not Match", !wildcard_match(argument, top))
         } else if let Some(rest) = command.strip_prefix("Conversion Expected") {
-            // The argument must be among the top N sentence candidates (N = 1 when omitted).
-            let n: usize = rest.trim().parse().unwrap_or(1);
-            let found = conv.candidates.iter().take(n).any(|c| c.surface == argument);
+            // Same rule as Mozc's quality_regression_util: the expected text is built
+            // from one candidate per segment, and the summed ranks must be <= N (0-based).
+            let n: usize = rest.trim().parse().unwrap_or(0);
+            let found = rank(argument, &conv.segments).is_some_and(|r| r <= n);
             ("Conversion Expected", found)
         } else {
             skipped += 1;

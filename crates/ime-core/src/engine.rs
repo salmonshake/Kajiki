@@ -15,6 +15,9 @@ use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
 use crate::viterbi::{Path as LatticePath, Span, nbest};
 
+/// Rank cost of dictionary words listed for a segment's exact reading.
+const LOOKUP_COST: i32 = 35_000;
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Whole-sentence candidates to return.
@@ -27,6 +30,14 @@ pub struct EngineConfig {
     pub history_path: Option<PathBuf>,
     /// Fixed "today" for date candidates (tests); `None` uses the local date.
     pub today: Option<NaiveDate>,
+    /// Write typed digits full-width in conversions (Mozc's default). The other width
+    /// is still offered by the number rewriter.
+    pub fullwidth_digits: bool,
+    /// Worker threads of the engine's own pool (shared by all conversions).
+    pub threads: usize,
+    /// Readings at least this many characters long are converted in parallel;
+    /// shorter ones run on the calling thread, which is faster and uses less CPU.
+    pub parallel_min_chars: usize,
 }
 
 impl Default for EngineConfig {
@@ -37,6 +48,9 @@ impl Default for EngineConfig {
             nbest_paths: 60,
             history_path: None,
             today: None,
+            fullwidth_digits: true,
+            threads: 4,
+            parallel_min_chars: 24,
         }
     }
 }
@@ -73,6 +87,7 @@ pub struct Engine {
     lattice_opts: LatticeOptions,
     history: RwLock<UserHistory>,
     config: EngineConfig,
+    pool: rayon::ThreadPool,
 }
 
 impl Engine {
@@ -82,11 +97,17 @@ impl Engine {
             None => UserHistory::default(),
         };
         let lattice_opts = LatticeOptions::for_dictionary(&dict);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.threads.max(1))
+            .thread_name(|i| format!("remozc-engine-{i}"))
+            .build()
+            .map_err(std::io::Error::other)?;
         Ok(Engine {
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
             config,
+            pool,
         })
     }
 
@@ -109,9 +130,17 @@ impl Engine {
         if reading.is_empty() {
             return Conversion::default();
         }
+        if reading.chars().count() >= self.config.parallel_min_chars {
+            self.pool.install(|| self.convert_inner(reading, true))
+        } else {
+            self.convert_inner(reading, false)
+        }
+    }
+
+    fn convert_inner(&self, reading: &str, parallel: bool) -> Conversion {
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
         let adjust = |r: &str, s: &str| history.cost_adjustment(r, s);
-        let lattice = build_lattice(&self.dict, reading, &self.lattice_opts, &adjust);
+        let lattice = build_lattice(&self.dict, reading, &self.lattice_opts, &adjust, parallel);
         let conn = |rid: u16, lid: u16| self.dict.connection_cost(rid, lid);
 
         let paths = nbest(&lattice, Span::whole(&lattice), self.config.nbest_paths, &conn);
@@ -127,15 +156,13 @@ impl Engine {
         };
         let spans = self.segment_spans(&lattice, best);
 
-        let (mut candidates, segments) = rayon::join(
-            || self.sentence_candidates(&lattice, &paths, &history),
-            || {
-                spans
-                    .par_iter()
-                    .map(|&span| self.segment(&lattice, span, &conn, &history))
-                    .collect::<Vec<_>>()
-            },
-        );
+        let sentence = || self.sentence_candidates(&lattice, &paths, &history);
+        let segment = |&span: &Span| self.segment(&lattice, span, &conn, &history);
+        let (mut candidates, segments) = if parallel {
+            rayon::join(sentence, || spans.par_iter().map(segment).collect::<Vec<_>>())
+        } else {
+            (sentence(), spans.iter().map(segment).collect())
+        };
         compose_segments(reading, &mut candidates, &segments, &history);
         Conversion {
             reading: reading.to_string(),
@@ -224,8 +251,20 @@ impl Engine {
     }
 
     fn path_candidate(&self, lattice: &Lattice, path: &LatticePath, span: Span) -> Candidate {
+        let surface: String = path
+            .nodes
+            .iter()
+            .map(|&i| {
+                let n = lattice.node(i);
+                if self.config.fullwidth_digits && n.source == NodeSource::Number {
+                    kana::to_fullwidth_ascii(&n.surface)
+                } else {
+                    n.surface.clone()
+                }
+            })
+            .collect();
         let mut c = Candidate::new(
-            path.surface(lattice),
+            surface,
             lattice.reading_slice(span.begin, span.end),
             path.cost,
             CandidateSource::Conversion,
@@ -243,10 +282,10 @@ impl Engine {
 
     /// Arabic-numeral variants of the top paths: each run of adjacent number words
     /// (名詞,数) written in kanji is replaced by its value, half- and full-width.
-    fn kanji_number_variants(&self, lattice: &Lattice, paths: &[LatticePath], span: Span) -> Vec<Candidate> {
+    fn kanji_number_variants(&self, lattice: &Lattice, path: &LatticePath, span: Span) -> Vec<Candidate> {
         let reading = lattice.reading_slice(span.begin, span.end);
         let mut out = Vec::new();
-        for path in paths.iter().take(3) {
+        {
             let mut half = String::new();
             let mut full = String::new();
             let mut changed = false;
@@ -273,8 +312,23 @@ impl Engine {
                 let node = lattice.node(i);
                 let is_number = matches!(node.source, NodeSource::Dictionary(_))
                     && self.dict.pos_class(node.lid) == PosClass::Number;
-                if is_number {
+                // Mozc stores counter words such as 一人 or 四時 with a number lid,
+                // so only the leading numerals are converted.
+                let numeral_len = if is_number {
+                    node.surface
+                        .char_indices()
+                        .find(|&(_, c)| !"〇零一二三四五六七八九十百千万億兆".contains(c))
+                        .map_or(node.surface.len(), |(i, _)| i)
+                } else {
+                    0
+                };
+                if numeral_len == node.surface.len() && is_number {
                     run.push_str(&node.surface);
+                } else if numeral_len > 0 {
+                    run.push_str(&node.surface[..numeral_len]);
+                    flush(&mut run, &mut half, &mut full, &mut changed);
+                    half.push_str(&node.surface[numeral_len..]);
+                    full.push_str(&node.surface[numeral_len..]);
                 } else {
                     flush(&mut run, &mut half, &mut full, &mut changed);
                     half.push_str(&node.surface);
@@ -283,11 +337,56 @@ impl Engine {
             }
             flush(&mut run, &mut half, &mut full, &mut changed);
             if changed {
-                let base = rewriter::NUMBER_COST + out.len() as i32;
-                out.push(Candidate::new(half, reading, base, CandidateSource::Number));
-                out.push(Candidate::new(full, reading, base + 1, CandidateSource::Number));
+                out.push(Candidate::new(half, reading, path.cost + 1, CandidateSource::Number));
+                out.push(Candidate::new(full, reading, path.cost + 2, CandidateSource::Number));
             }
         }
+        out
+    }
+
+    /// Candidate list for a span: the N-best conversions (each followed by its
+    /// Arabic-numeral variants, as Mozc's number rewriter does), then rewriter output.
+    /// Segment lists also carry every dictionary word with exactly that reading.
+    fn assemble(
+        &self,
+        lattice: &Lattice,
+        paths: &[LatticePath],
+        span: Span,
+        limit: usize,
+        whole_segment_lookup: bool,
+        history: &UserHistory,
+    ) -> Vec<Candidate> {
+        let reading = lattice.reading_slice(span.begin, span.end);
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<Candidate> = Vec::new();
+        for path in paths {
+            let c = self.path_candidate(lattice, path, span);
+            if !seen.insert(c.surface.clone()) {
+                continue;
+            }
+            out.push(c);
+            out.extend(self.kanji_number_variants(lattice, path, span));
+            if seen.len() >= limit {
+                break;
+            }
+        }
+        let extra = rewrites(&out, reading, self.today());
+        out.extend(extra);
+        if whole_segment_lookup {
+            out.extend(self.dict.lookup(reading).into_iter().map(|t| {
+                let mut c = Candidate::new(
+                    t.surface,
+                    reading,
+                    LOOKUP_COST + i32::from(t.cost),
+                    CandidateSource::Conversion,
+                );
+                c.words = vec![(reading.to_string(), t.surface.to_string())];
+                c
+            }));
+            out.extend(rewriter::single_kanji_candidates(&self.dict, reading));
+        }
+        dedup_candidates(&mut out);
+        history.rerank(&mut out);
         out
     }
 
@@ -298,19 +397,7 @@ impl Engine {
         history: &UserHistory,
     ) -> Vec<Candidate> {
         let whole = Span::whole(lattice);
-        let reading = lattice.reading();
-        let mut out: Vec<Candidate> = paths
-            .iter()
-            .map(|p| self.path_candidate(lattice, p, whole))
-            .collect();
-        dedup_candidates(&mut out);
-        out.truncate(self.config.sentence_candidates);
-        out.extend(self.kanji_number_variants(lattice, paths, whole));
-        let extra = rewrites(&out, reading, self.today());
-        out.extend(extra);
-        dedup_candidates(&mut out);
-        history.rerank(&mut out);
-        out
+        self.assemble(lattice, paths, whole, self.config.sentence_candidates, false, history)
     }
 
     fn segment<F: Fn(u16, u16) -> i32 + Sync>(
@@ -320,24 +407,13 @@ impl Engine {
         conn: &F,
         history: &UserHistory,
     ) -> Segment {
-        let reading = lattice.reading_slice(span.begin, span.end);
         let paths = nbest(lattice, span, self.config.nbest_paths, conn);
-        let mut candidates: Vec<Candidate> = paths
-            .iter()
-            .map(|p| self.path_candidate(lattice, p, span))
-            .collect();
-        dedup_candidates(&mut candidates);
-        candidates.truncate(self.config.segment_candidates);
-        candidates.extend(self.kanji_number_variants(lattice, &paths, span));
-        let extra = rewrites(&candidates, reading, self.today());
-        candidates.extend(extra);
-        candidates.extend(rewriter::single_kanji_candidates(&self.dict, reading));
-        dedup_candidates(&mut candidates);
-        history.rerank(&mut candidates);
+        let candidates =
+            self.assemble(lattice, &paths, span, self.config.segment_candidates, true, history);
         Segment {
             begin: span.begin,
             end: span.end,
-            reading: reading.to_string(),
+            reading: lattice.reading_slice(span.begin, span.end).to_string(),
             candidates,
         }
     }
@@ -374,11 +450,15 @@ fn compose_segments(
 /// Rewriter output for a candidate list: numbers for the top conversions,
 /// dates, and the reading in each script.
 fn rewrites(base: &[Candidate], reading: &str, today: NaiveDate) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = base
-        .iter()
-        .take(3)
-        .flat_map(|c| rewriter::number_candidates(&c.surface, reading))
-        .collect();
+    let mut out: Vec<Candidate> = Vec::new();
+    for c in base.iter().take(3) {
+        // Typed digits may be full-width; offer the half-width form and its variants too.
+        let half = kana::to_halfwidth_ascii(&c.surface);
+        if half != c.surface {
+            out.push(Candidate::new(half.clone(), reading, rewriter::NUMBER_COST, CandidateSource::Number));
+        }
+        out.extend(rewriter::number_candidates(&half, reading));
+    }
     out.extend(rewriter::date_candidates(reading, today));
     out.extend(rewriter::script_candidates(reading));
     out
@@ -455,7 +535,8 @@ mod tests {
     fn number_rewriter_on_digits() {
         let conv = engine().convert_romaji("100en");
         let s = surfaces(&conv.candidates);
-        assert_eq!(s[0], "100円");
+        assert_eq!(s[0], "１００円");
+        assert!(s.contains(&"100円"), "{s:?}");
         assert!(s.contains(&"百円"), "{s:?}");
         assert!(s.contains(&"１００円"), "{s:?}");
     }
@@ -514,6 +595,53 @@ mod tests {
         assert!(e.convert("").candidates.is_empty());
         let conv = e.convert("ぬぬ");
         assert_eq!(conv.candidates[0].surface, "ぬぬ");
+    }
+
+    #[test]
+    fn counter_words_get_arabic_variants() {
+        // 一人-style words: number lid, counter rid; only the numeral changes.
+        let e = engine();
+        let s = |r: &str| -> Vec<String> {
+            e.convert(r).candidates.iter().map(|c| c.surface.clone()).collect()
+        };
+        assert!(s("いちえん").contains(&"1円".to_string()), "{:?}", s("いちえん"));
+        let hitori = s("ひとり");
+        assert_eq!(hitori[0], "一人");
+        assert!(hitori.contains(&"1人".to_string()), "{hitori:?}");
+        assert!(hitori.contains(&"１人".to_string()), "{hitori:?}");
+        // Variants follow their source candidate, as in Mozc.
+        let seg: Vec<String> = e.convert("ひとり").segments[0]
+            .candidates
+            .iter()
+            .map(|c| c.surface.clone())
+            .collect();
+        let at = seg.iter().position(|c| c == "一人").expect("一人");
+        assert_eq!(seg[at + 1], "1人", "{seg:?}");
+    }
+
+    #[test]
+    fn long_input_uses_the_pool_and_matches_sequential() {
+        let config = EngineConfig {
+            parallel_min_chars: 1,
+            ..EngineConfig::default()
+        };
+        let parallel = Engine::new(subset_dictionary(), config).expect("engine");
+        let sequential = Engine::new(
+            subset_dictionary(),
+            EngineConfig {
+                parallel_min_chars: usize::MAX,
+                ..EngineConfig::default()
+            },
+        )
+        .expect("engine");
+        let reading = "きょうはいいてんきですね";
+        let a = parallel.convert(reading);
+        let mut b = sequential.convert(reading);
+        // Dates depend on the clock only; everything else must be identical.
+        b.candidates.retain(|c| c.source != CandidateSource::Date);
+        let mut a = a;
+        a.candidates.retain(|c| c.source != CandidateSource::Date);
+        assert_eq!(a, b);
     }
 
     #[test]
