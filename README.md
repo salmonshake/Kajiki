@@ -27,6 +27,9 @@ cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouha
 # Mozc の回帰テストセット（evaluation.tsv）で精度と速度を測る
 cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
+
+# 現行の Mozc OSS と速度・負荷・精度を比べる（Mozc のビルドに bazelisk が必要。手順はスクリプト冒頭）
+scripts/bench_vs_mozc.sh
 ```
 
 ## ライセンス
