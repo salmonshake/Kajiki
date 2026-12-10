@@ -1,0 +1,10 @@
+[package]
+name = "ime-dict"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fst = "0.4.7"
+memmap2 = "0.9.12"
+rayon = "1.12.0"
+thiserror = "2.0.21"

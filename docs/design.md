@@ -1,0 +1,94 @@
+# ReMozc 設計方針（仮名）
+
+macOS (Apple Silicon) 向け日本語 IME。Mozc の OSS 辞書データを使い、変換エンジン・UI・OS 統合は Rust で新しく設計する。
+LLM／AI 推論は使わない。
+
+## 1. 全体アーキテクチャ（プロセス分離）
+
+```
+┌──────────────────────── ReMozc.app（/Library/Input Methods/） ────────────────────────┐
+│  ime-bridge（メイン実行ファイル, objc2）                                                │
+│   ├ NSApplication + IMKServer + IMKInputController サブクラス                           │
+│   ├ キーイベント → Composer（ローマ字→かな）→ ime-core Engine（同一プロセス・mmap 辞書）  │
+│   └ 候補表示は UDS（ime-protocol）で UI プロセスへ送る                                  │
+│                                                                                         │
+│  Contents/Helpers/ReMozcCandidates.app（ime-ui, GPUI, LSUIElement）                     │
+│   └ NonactivatingPanel 候補ウィンドウ。描画だけを担当し、状態は bridge が持つ           │
+└─────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **GPUI と IMK を別プロセスにする理由**: どちらも NSApplication のメインループを握る前提で設計されている。GPUI の `Application::run` と IMKServer の
+  ライフサイクル（クライアントごとのコントローラ生成・破棄）を 1 つのループに同居させると、片方の前提が崩れる。UI プロセスが落ちても入力は止まらない（候補が出ないだけ）。
+- **変換エンジンは bridge と同じプロセスに置く**: キー入力ごとの変換は数 ms 以内に返す必要がある。IPC を挟まず、mmap した辞書を直接引く。
+  エンジンの API は `Send + Sync` にしておく。こうすれば、将来 Mozc の mozc_server のような別プロセスに分けたくなっても移せる。
+- IPC: Unix Domain Socket。フレームは長さ（u32 LE）＋JSON。候補ウィンドウ向けのメッセージは小さく、頻度も 120Hz 未満なので JSON で十分で、デバッグしやすい。
+
+## 2. クレート構成
+
+| クレート | 種別 | 役割 | フェーズ |
+|---|---|---|---|
+| `crates/ime-dict` | lib | バイナリ辞書の形式定義・Mozc ソースのパース・ビルダ・mmap リーダ | 1 |
+| `crates/ime-dictc` | bin | 辞書コンパイラ CLI（Mozc の `data/dictionary_oss` → `remozc.dic`） | 1 |
+| `crates/ime-core` | lib | ローマ字→かな、ラティス、Viterbi＋N-best、文節化、リライタ、学習、Engine | 1 |
+| `crates/ime-protocol` | lib | bridge ⇔ UI の IPC メッセージ（serde）とフレーミング | 2 |
+| `crates/ime-ui` | bin | GPUI 候補ウィンドウ（NonactivatingPanel、すりガラス、ライト/ダーク追従） | 2 |
+| `crates/ime-bridge` | bin | objc2 による IMKServer / IMKInputController | 3 |
+| `xtask` | bin | `.app` バンドル生成・署名・インストール | 3 |
+
+## 3. バイナリ辞書 `remozc.dic`（ime-dict）
+
+1 ファイルを mmap し、セクションごとにゼロコピーで読む。数値はすべてリトルエンディアン。
+
+```
+Header:  magic "RMZCDIC\0" (8) | version u32 | section_count u32
+Section table: section_count × { tag [u8;4] | offset u64 | len u64 }   （各セクションは 8 バイト境界に揃える）
+Sections:
+  "KEYS" fst::Map   読み(UTF-8) → (first_entry_index << 32) | entry_count
+  "ENTR" [Entry]    12 バイト固定長: lid u16 | rid u16 | cost i16 | surface_len u16 | surface_off u32
+  "STRS" UTF-8      表層形の文字列プール
+  "CONN" size u32 | i16[size*size]   cost(prev.rid, next.lid) = data[prev.rid * size + next.lid]
+  "POSC" count u32 | u8[count]       品詞 ID → PosClass（id.def から導出）
+  "POSN" count u32 | u32[count+1] オフセット | UTF-8   品詞名
+```
+
+- 読みの検索: FST をバイト単位で直接たどり、入力の各接頭辞で終端に達したところを列挙する（common prefix search）。予測変換用に前方一致検索（`fst::automaton::Str::starts_with`）も持つ。
+- 同じ読みのエントリは連続して並べ、コスト昇順にソートする。
+- Mozc ソースの形式:
+  - `dictionary0X.txt`: `読み \t lid \t rid \t cost \t 表層形`
+  - `connection_single_column.txt`: 1 行目が品詞数 N、続く N×N 行が `index = rid * N + lid` の順のコスト
+  - `id.def`: `ID 品詞1,品詞2,...`（IPA 形式 7 フィールド）
+- ビルドの並列化: 辞書ファイルごとの解析を rayon で並列化し、`par_sort` で整列する。
+- テスト用に、Mozc と同じ形式のサブセット（`data/test/`）を同梱する。フル辞書は Mozc リポジトリから取り込む。
+
+## 4. 変換パイプライン（ime-core）
+
+```
+ローマ字 ──Composer──▶ かな ──┬─▶ ラティス構築（開始位置ごとに rayon 並列で common prefix search）
+                              │      └ 未知語ノード（1 文字ひらがな・連続カタカナ・数字列）
+                              │   ▶ 前向き Viterbi（最小コスト・各ノードの最良前向きコスト）
+                              │   ▶ 後ろ向き A* による N-best（前向きコストを厳密なヒューリスティックに使う）
+                              │   ▶ 文節化（品詞クラスによる自立語＋付属語のまとまり）
+                              │   ▶ 文節ごとの候補生成（境界を固定した部分 N-best、文節間を rayon 並列）
+                              └─▶ リライタ群（rayon::join で並列）
+                                     ひらがな / カタカナ / 半角カナ / 全角・半角英数 / 数字（漢数字・全角）
+                                     / 単漢字 / 日付 / ユーザー履歴（学習）
+                              ▶ マージ・重複除去・学習による並べ替え → Conversion
+```
+
+- **コスト**: `word_cost + connection(prev.rid, lid)` の総和が最小の経路を選ぶ。学習済みの（読み, 表層）を持つノードは、ラティス上でコストを下げる（文中の位置にかかわらず効く）。
+- **N-best**: 前向き Viterbi で各ノードから BOS までの最小コストを求め、EOS 側からの A*（優先度付きキュー）で上位 k 経路を厳密な順序で列挙する。
+- **文節**: 付属語（助詞・助動詞・非自立・接尾）は直前の文節に付き、接頭詞は直後に付く。それ以外の自立語は新しい文節を始める。
+- **学習**: 確定した（読み, 表層）と文節の組を、頻度と最終使用時刻つきで保存する（JSON、`~/Library/Application Support/ReMozc/`）。次回からラティスのコストと候補順の両方に反映する。
+- **精度の評価**: 精度は「Mozc 同等以上」を目標にする。フル辞書を取り込んだ後、読みと期待表層の評価セットで正解率を測る回帰テスト（`ime-core/tests/quality.rs`）を作り、Mozc の結果と比べながら改善する。
+
+## 5. UI（ime-ui, フェーズ 2）
+
+- GPUI のウィンドウを NSPanel（`NSWindowStyleMaskNonactivatingPanel`）として作り、フォーカスを奪わずに最前面に表示する。
+- 背景は NSVisualEffectView（material: popover/menu）による透過（すりガラス）。角丸 10pt、0.5pt のヘアラインボーダー、SF Pro（システムフォント）。
+- `NSApp.effectiveAppearance` を監視し、ライトとダークに追従する。選択ハイライトは accent color を使い、アニメーションで移動させる。ProMotion では 120Hz。
+
+## 6. OS 統合（ime-bridge, フェーズ 3）
+
+- objc2 / objc2-input-method-kit で IMKInputController をサブクラス化する（`handleEvent:client:`、`commitComposition:`、`candidates:` は使わず、自前 UI を使う）。
+- Info.plist: `InputMethodConnectionName`、`InputMethodServerControllerClass`、`tsInputModeListKey`、`LSBackgroundOnly`。
+- `xtask bundle` で `.app` を組み立て、ad-hoc 署名して `~/Library/Input Methods/`（または `/Library/Input Methods/`）にインストールする。

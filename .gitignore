@@ -1,0 +1,4 @@
+/target
+*.dic
+/data/mozc/
+.DS_Store

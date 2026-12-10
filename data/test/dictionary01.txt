@@ -1,0 +1,4 @@
+# Second file: proves multi-file loading.
+ひ	1	1	4500	日
+ひ	1	1	4600	火
+ほん	1	1	3500	本
