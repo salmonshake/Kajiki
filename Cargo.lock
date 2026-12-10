@@ -175,6 +175,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ime-dict",
+ "rayon",
 ]
 
 [[package]]

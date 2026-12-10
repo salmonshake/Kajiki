@@ -7,3 +7,4 @@ edition = "2024"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ime-dict = { version = "0.1.0", path = "../ime-dict" }
+rayon = "1.12"

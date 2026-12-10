@@ -1,1 +1,11 @@
 //! ReMozc conversion engine.
+
+pub mod candidate;
+pub mod kana;
+pub mod lattice;
+pub mod romaji;
+#[cfg(test)]
+mod testutil;
+
+pub use candidate::{Candidate, CandidateSource};
+pub use romaji::{Composer, romaji_to_hiragana};
