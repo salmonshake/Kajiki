@@ -1,0 +1,6 @@
+# Test subset of Mozc's segmenter.def: "<rid pattern> <lid pattern> <boundary>".
+# Rules are checked in order; the first match decides.
+接頭詞 * false
+* ^(助詞|助動詞) false
+* ^名詞,(接尾|非自立) false
+* * true
