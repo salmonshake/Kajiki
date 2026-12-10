@@ -3,6 +3,7 @@
 pub mod error;
 pub mod format;
 pub mod mozc;
+pub mod mozc_extra;
 pub mod pos;
 pub mod segmenter;
 

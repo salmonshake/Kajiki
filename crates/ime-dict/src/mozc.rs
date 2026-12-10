@@ -50,8 +50,7 @@ pub fn parse_dictionary_tsv(text: &str) -> (Vec<RawEntry>, ParseStats) {
         }
 
         let mut fields = line.split('\t');
-        let (Some(reading), Some(lid_str), Some(rid_str), Some(cost_str), Some(surface), None) = (
-            fields.next(),
+        let (Some(reading), Some(lid_str), Some(rid_str), Some(cost_str), Some(surface)) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -175,6 +174,15 @@ mod tests {
             }
         );
         assert_eq!(entries[1].cost, i16::MAX);
+    }
+
+    #[test]
+    fn parse_tsv_extra_column() {
+        let input = "あばんしあ\t1\t1\t9281\tアヴァンシア\tSPELLING_CORRECTION\n";
+        let (entries, stats) = parse_dictionary_tsv(input);
+        assert_eq!(stats.skipped_lines, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].surface, "アヴァンシア");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use fst::automaton::{Automaton, Str};
 use fst::raw::Output;
-use fst::{IntoStreamer, Map, MapBuilder, Streamer};
+use fst::{IntoStreamer, Map, MapBuilder, Set, Streamer};
 use rayon::slice::ParallelSliceMut;
 
 use crate::error::{DictError, Result};
@@ -37,6 +37,8 @@ const TAG_POSC: [u8; 4] = *b"POSC";
 const TAG_POSN: [u8; 4] = *b"POSN";
 /// Optional: bunsetsu boundary bits (size u32 | bits).
 const TAG_SEGB: [u8; 4] = *b"SEGB";
+/// Optional: collocations (fst::Set of strings).
+const TAG_COLL: [u8; 4] = *b"COLL";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -118,6 +120,7 @@ pub struct Dictionary {
     posn_blob: Range<usize>,
     /// (size, bits range) when the dictionary carries segmenter rules.
     segb: Option<(usize, Range<usize>)>,
+    collocations: Option<Set<SectionBytes>>,
 }
 
 impl Dictionary {
@@ -215,6 +218,14 @@ impl Dictionary {
             }
         };
 
+        let collocations = match sections.get(&TAG_COLL) {
+            None => None,
+            Some(r) => Some(Set::new(SectionBytes {
+                data: Arc::clone(&data),
+                range: r.clone(),
+            })?),
+        };
+
         let keys = Map::new(SectionBytes {
             data: Arc::clone(&data),
             range: keys_range,
@@ -229,6 +240,7 @@ impl Dictionary {
             posn_offsets: posn_sec.start + 4..offsets_end,
             posn_blob: offsets_end..posn_sec.end,
             segb,
+            collocations,
             data,
         })
     }
@@ -257,6 +269,25 @@ impl Dictionary {
         }
         let at = self.conn.start + (r * self.conn_size + l) * 2;
         read_u16(self.bytes(), at) as i16 as i32
+    }
+
+    /// Number of collocations (0 when the dictionary has none).
+    pub fn collocation_count(&self) -> usize {
+        self.collocations.as_ref().map_or(0, |s| s.len())
+    }
+
+    /// Whether `left` followed by `right` is a known collocation.
+    pub fn has_collocation(&self, left: &str, right: &str) -> bool {
+        if left.is_empty() || right.is_empty() {
+            return false;
+        }
+        let Some(set) = &self.collocations else {
+            return false;
+        };
+        let mut key = String::with_capacity(left.len() + right.len());
+        key.push_str(left);
+        key.push_str(right);
+        set.contains(key)
     }
 
     /// Whether the dictionary carries segmenter rules.
@@ -403,6 +434,7 @@ pub struct DictionaryBuilder {
     connection: Option<ConnectionMatrix>,
     pos_names: Vec<String>,
     boundaries: Option<BoundaryTable>,
+    collocations: Vec<String>,
 }
 
 impl DictionaryBuilder {
@@ -424,6 +456,10 @@ impl DictionaryBuilder {
 
     pub fn set_boundaries(&mut self, table: BoundaryTable) {
         self.boundaries = Some(table);
+    }
+
+    pub fn set_collocations(&mut self, collocations: Vec<String>) {
+        self.collocations = collocations;
     }
 
     pub fn entry_count(&self) -> usize {
@@ -533,6 +569,15 @@ impl DictionaryBuilder {
             segb.extend_from_slice(&(table.size as u32).to_le_bytes());
             segb.extend_from_slice(&table.bits);
         }
+        let coll = if self.collocations.is_empty() {
+            Vec::new()
+        } else {
+            let mut items = self.collocations.clone();
+            items.sort();
+            items.dedup();
+            Set::from_iter(items)?.as_fst().as_bytes().to_vec()
+        };
+
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys),
             (TAG_ENTR, &entr),
@@ -543,6 +588,9 @@ impl DictionaryBuilder {
         ];
         if self.boundaries.is_some() {
             sections.push((TAG_SEGB, &segb));
+        }
+        if !self.collocations.is_empty() {
+            sections.push((TAG_COLL, &coll));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
@@ -763,5 +811,43 @@ mod tests {
             bits: vec![0u8; 2],
         });
         assert!(matches!(b.build(), Err(DictError::Format(_))));
+    }
+
+    #[test]
+    fn collocation_roundtrip() {
+        let mut b = DictionaryBuilder::new();
+        let (e0, _) =
+            crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
+        let (e1, _) =
+            crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary01.txt"));
+        b.add_entries(e0);
+        b.add_entries(e1);
+        b.set_connection(
+            crate::mozc::parse_connection_single_column(include_str!(
+                "../../../data/test/connection_single_column.txt"
+            ))
+            .unwrap(),
+        );
+        b.set_pos_names(
+            crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap(),
+        );
+        b.set_collocations(vec![
+            "機械が止まる".into(),
+            "風邪をひく".into(),
+            "機械が止まる".into(),
+        ]);
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        assert_eq!(dict.collocation_count(), 2);
+        assert!(dict.has_collocation("機械が", "止まる"));
+        assert!(dict.has_collocation("機械", "が止まる"));
+        assert!(!dict.has_collocation("機会が", "止まる"));
+        assert!(!dict.has_collocation("", "機械が止まる"));
+    }
+
+    #[test]
+    fn no_collocation_section() {
+        let dict = subset();
+        assert_eq!(dict.collocation_count(), 0);
+        assert!(!dict.has_collocation("機械が", "止まる"));
     }
 }
