@@ -387,11 +387,176 @@ impl ConnCost for FastConn<'_> {
         let bonus = self.connector.bonus();
         let bytes = self.bytes;
         let cv = self.conn_view;
+        let n_lids = unique_lids.len();
+        let mut perm_buf = [u16::MAX; 256];
+        let use_perm = n_lids <= 256 && unique_lids.iter().enumerate().all(|(i, &lid)| {
+            let p = cv.permute_col(bytes, lid);
+            if p < u16::MAX as usize {
+                perm_buf[i] = p as u16;
+                true
+            } else {
+                false
+            }
+        });
+        if use_perm && cv.is_fast() && cv.is_non_negative() {
+            let perms = &perm_buf[..n_lids];
+            let mut min0_idx = 0usize;
+            let mut min1_idx = usize::MAX;
+            if unique_rids.len() > 1 {
+                let mut min0_c = unique_rids[0].1;
+                let mut min1_c = i32::MAX;
+                for (i, &(_, c)) in unique_rids.iter().enumerate().skip(1) {
+                    if c < min0_c {
+                        min1_c = min0_c;
+                        min1_idx = min0_idx;
+                        min0_c = c;
+                        min0_idx = i;
+                    } else if c < min1_c {
+                        min1_c = c;
+                        min1_idx = i;
+                    }
+                }
+            }
+            let mut max_best = INF;
+            let mut relax_one = |rid: u16, r_cost: i32, max_b: &mut i32| {
+                if r_cost >= *max_b {
+                    return;
+                }
+                if let Some(row) = cv.row_fast(bytes, rid) {
+                    let mut new_max = i32::MIN;
+                    if bonus > 0 && self.connector.is_noun(rid) {
+                        for ((&lid, &nc), best) in
+                            unique_lids.iter().zip(perms).zip(local_best.iter_mut())
+                        {
+                            let mut b = *best;
+                            if r_cost < b {
+                                let raw = row.cost_permuted(nc as usize);
+                                let conn = if self.connector.is_conjugating(lid) {
+                                    (raw - bonus).max(0)
+                                } else {
+                                    raw
+                                };
+                                let c = r_cost.saturating_add(conn);
+                                if c < b {
+                                    b = c;
+                                    *best = b;
+                                }
+                            }
+                            if b > new_max {
+                                new_max = b;
+                            }
+                        }
+                    } else {
+                        for (&nc, best) in perms.iter().zip(local_best.iter_mut()) {
+                            let mut b = *best;
+                            if r_cost < b {
+                                let c = r_cost.saturating_add(row.cost_permuted(nc as usize));
+                                if c < b {
+                                    b = c;
+                                    *best = b;
+                                }
+                            }
+                            if b > new_max {
+                                new_max = b;
+                            }
+                        }
+                    }
+                    *max_b = new_max;
+                } else {
+                    let mut new_max = i32::MIN;
+                    for (&lid, best) in unique_lids.iter().zip(local_best.iter_mut()) {
+                        let raw = i16::MAX as i32;
+                        let conn = if bonus > 0
+                            && self.connector.is_noun(rid)
+                            && self.connector.is_conjugating(lid)
+                        {
+                            (raw - bonus).max(0)
+                        } else {
+                            raw
+                        };
+                        let c = r_cost.saturating_add(conn);
+                        let mut b = *best;
+                        if c < b {
+                            b = c;
+                            *best = b;
+                        }
+                        if b > new_max {
+                            new_max = b;
+                        }
+                    }
+                    *max_b = new_max;
+                }
+            };
+            if !unique_rids.is_empty() {
+                let (rid0, rc0) = unique_rids[min0_idx];
+                relax_one(rid0, rc0, &mut max_best);
+                if min1_idx != usize::MAX {
+                    let (rid1, rc1) = unique_rids[min1_idx];
+                    relax_one(rid1, rc1, &mut max_best);
+                }
+                for (i, &(rid, r_cost)) in unique_rids.iter().enumerate() {
+                    if i != min0_idx && i != min1_idx {
+                        relax_one(rid, r_cost, &mut max_best);
+                    }
+                }
+            }
+            return;
+        }
         for &(rid, r_cost) in unique_rids {
-            if bonus > 0 && self.connector.is_noun(rid) {
+            if let Some(row) = cv.row(bytes, rid) {
+                if use_perm && row.is_single_summary() {
+                    let perms = &perm_buf[..n_lids];
+                    if bonus > 0 && self.connector.is_noun(rid) {
+                        for ((&lid, &nc), best) in
+                            unique_lids.iter().zip(perms).zip(local_best.iter_mut())
+                        {
+                            let raw = row.cost_permuted_fast(nc as usize);
+                            let conn = if self.connector.is_conjugating(lid) {
+                                (raw - bonus).max(0)
+                            } else {
+                                raw
+                            };
+                            let c = r_cost.saturating_add(conn);
+                            if c < *best {
+                                *best = c;
+                            }
+                        }
+                    } else {
+                        for (&nc, best) in perms.iter().zip(local_best.iter_mut()) {
+                            let c = r_cost.saturating_add(row.cost_permuted_fast(nc as usize));
+                            if c < *best {
+                                *best = c;
+                            }
+                        }
+                    }
+                } else if bonus > 0 && self.connector.is_noun(rid) {
+                    for (&lid, best) in unique_lids.iter().zip(local_best.iter_mut()) {
+                        let raw = row.cost(lid);
+                        let conn = if self.connector.is_conjugating(lid) {
+                            (raw - bonus).max(0)
+                        } else {
+                            raw
+                        };
+                        let c = r_cost.saturating_add(conn);
+                        if c < *best {
+                            *best = c;
+                        }
+                    }
+                } else {
+                    for (&lid, best) in unique_lids.iter().zip(local_best.iter_mut()) {
+                        let c = r_cost.saturating_add(row.cost(lid));
+                        if c < *best {
+                            *best = c;
+                        }
+                    }
+                }
+            } else {
                 for (&lid, best) in unique_lids.iter().zip(local_best.iter_mut()) {
-                    let raw = cv.cost(bytes, rid, lid);
-                    let conn = if self.connector.is_conjugating(lid) {
+                    let raw = i16::MAX as i32;
+                    let conn = if bonus > 0
+                        && self.connector.is_noun(rid)
+                        && self.connector.is_conjugating(lid)
+                    {
                         (raw - bonus).max(0)
                     } else {
                         raw
@@ -401,15 +566,69 @@ impl ConnCost for FastConn<'_> {
                         *best = c;
                     }
                 }
-            } else {
-                for (&lid, best) in unique_lids.iter().zip(local_best.iter_mut()) {
-                    let c = r_cost.saturating_add(cv.cost(bytes, rid, lid));
-                    if c < *best {
-                        *best = c;
-                    }
-                }
             }
         }
+    }
+
+    #[inline]
+    fn fill_ranked_groups(
+        &mut self,
+        groups: &[RidGroup],
+        rg_start: u32,
+        lid: u16,
+        clamp_inf: bool,
+        out: &mut Vec<RankedGroup>,
+    ) -> (usize, usize) {
+        let start = out.len();
+        let mut min0_idx = start;
+        let mut min1_idx = start;
+        let mut min0_key = u64::MAX;
+        let mut min1_key = u64::MAX;
+        let bonus = self.connector.bonus();
+        let apply_bonus = bonus > 0 && self.connector.is_conjugating(lid);
+        let bytes = self.bytes;
+        let cv = self.conn_view;
+        let nc = cv.permute_col(bytes, lid);
+        let fast = cv.is_fast();
+        for (off, g) in groups.iter().enumerate() {
+            let group_id = rg_start + off as u32;
+            let raw = if fast {
+                cv.cost_fast_permuted(bytes, g.rid, nc)
+            } else {
+                cv.cost_with_permuted_col(bytes, g.rid, nc)
+            };
+            let conn = if apply_bonus && self.connector.is_noun(g.rid) {
+                (raw - bonus).max(0)
+            } else {
+                raw
+            };
+            let c = if clamp_inf { conn.min(INF) } else { conn };
+            if c >= INF {
+                continue;
+            }
+            let ord = if clamp_inf {
+                let p = sat_add(g.min_fwd, c);
+                if p >= INF {
+                    continue;
+                }
+                p
+            } else {
+                g.min_fwd.saturating_add(c)
+            };
+            let entry = RankedGroup::new(ord, g.first_u, group_id, c);
+            let idx = out.len();
+            if entry.key < min0_key {
+                min1_key = min0_key;
+                min1_idx = min0_idx;
+                min0_key = entry.key;
+                min0_idx = idx;
+            } else if entry.key < min1_key {
+                min1_key = entry.key;
+                min1_idx = idx;
+            }
+            out.push(entry);
+        }
+        (min0_idx, min1_idx)
     }
 }
 

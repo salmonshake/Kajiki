@@ -431,7 +431,7 @@ impl FastLattice {
                 let start_idx = first as usize;
                 if start_idx < entries.len() {
                     if !has_history && !add_prefix && !add_suffix {
-                        for (pair_idx, cost, tail) in entries.group(start_idx) {
+                        entries.for_each_in_group(start_idx, |pair_idx, cost, tail| {
                             if check_reading && ((tail >> 29) & 0x3) == 1 {
                                 if check_single {
                                     has_single = true;
@@ -511,12 +511,9 @@ impl FastLattice {
                                         | (local_rep as u32);
                                 }
                             }
-                            if tail & (1 << 31) != 0 {
-                                break;
-                            }
-                        }
+                        });
                     } else {
-                        for (pair_idx, cost, tail) in entries.group(start_idx) {
+                        entries.for_each_in_group(start_idx, |pair_idx, cost, tail| {
                             if check_reading && ((tail >> 29) & 0x3) == 1 {
                                 if check_single {
                                     has_single = true;
@@ -614,10 +611,7 @@ impl FastLattice {
                                         | (local_rep as u32);
                                 }
                             }
-                            if tail & (1 << 31) != 0 {
-                                break;
-                            }
-                        }
+                        });
                     }
                 }
                 let after = self.nodes.len();

@@ -25,11 +25,13 @@ impl Connector {
         let n = dict.pos_count();
         let mut noun = vec![false; n];
         let mut conjugating = vec![false; n];
-        for id in 0..n {
-            let name = dict.pos_name(id as u16);
-            noun[id] = is_content_noun_or_pronoun(name);
-            conjugating[id] = is_content_word_with_conjugation(name);
-        }
+        dict.for_each_pos_name(|id, name| {
+            let idx = id as usize;
+            if idx < n {
+                noun[idx] = is_content_noun_or_pronoun(name);
+                conjugating[idx] = is_content_word_with_conjugation(name);
+            }
+        });
         Connector { noun, conjugating, bonus }
     }
 

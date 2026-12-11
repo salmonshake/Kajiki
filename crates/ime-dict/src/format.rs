@@ -1,44 +1,51 @@
-//! Binary dictionary format (`remozc.dic`).
+//! Binary dictionary format (`remozc.dic`, v5).
 //!
 //! Layout (all integers little-endian):
 //! - header: magic (8) | version u32 | section_count u32
 //! - section table: section_count x { tag [u8; 4] | offset u64 | len u64 }
 //! - sections, each aligned to 8 bytes:
-//!   KEYS fst::Map reading -> first_entry_index
-//!   POSP count u32 | count x (lid u16 | rid u16)
-//!   ENTR count u32 | record_size u8 | pair_bits u8 | cost_bits u8 | off_bits u8 | cost_bias i32 |
-//!   reserved u32 | count x record | 8 zero bytes. A record is a little-endian bit field,
-//!   low bits first: last:1 | code:4 | off | pair | cost - cost_bias. `code` < 14 is a stored
-//!   surface with that many reading-suffix chars, 14 the reading, 15 its katakana.
-//!   [`Dictionary`] hands out a 32-bit tail `off:25 | sfx:4 | kind:2 | last:1`.
-//!   STRS one_byte_codes u32 | code_count u32 | u32[code_count] chars (most frequent first) |
-//!   deduplicated string pool (LEB128 varint byte len + codes). Code `i` is one byte
-//!   when `i < one_byte_codes`, else two bytes `one_byte_codes + (hi << 8 | lo)`
-//!   with `hi = byte0 - one_byte_codes`. A stored surface is its pool string followed
-//!   by the last `sfx` chars of the reading, so 書く / 書き / 書け share 書.
-//!   CONN compressed connection matrix (see `connection.rs`)
-//!   POSC count u32 | u8[count] (PosClass)
-//!   POSN count u32 | u32[count + 1] offsets | UTF-8 blob
+//!   - `KEYS`: 2-level MARISA Patricia LOUDS trie on order-preserving 1B/2B readings -> `key_id`
+//!   - `POSP`: count u32 | count x (lid u16 | rid u16), sorted by entry frequency descending
+//!   - `ENTR`: Huffman-coded bitstream of entry groups ordered by `key_id`, indexed by
+//!     Elias-Fano bit offsets and a unary `once_id` bitvector.
+//!     [`Dictionary`] hands out a 32-bit tail:
+//!     - bits 0..20: `str_id` (`0` = empty, `1..=multi_count` = MULTI, `multi_count+1..` = ONCE)
+//!     - bits 20..23: `pfx` (0..=7 reading prefix chars)
+//!     - bits 23..27: `sfx` (0..=15 reading suffix chars)
+//!     - bit 27: `pk` (1 = katakana prefix, 0 = hiragana prefix)
+//!     - bit 28: `sk` (1 = katakana suffix, 0 = hiragana suffix)
+//!     - bits 29..31: `kind` (`0` = stored, `1` = reading, `2` = katakana)
+//!     - bit 31: `last` (1 = last entry in group)
+//!   - `STRS`: split MULTI (2-tier sorted) + ONCE (key_id-ordered, win=4) front-coded B=32
+//!     blocks sharing a canonical Huffman char decoder (see `strings.rs`)
+//!   - `CONN`: column-clustered 2-level bitmap + bit-packed exception matrix (see `connection.rs`)
+//!   - `POSC`: count u32 | u8[count] (PosClass)
+//!   - `POSN`: front-coded B=16 POS name table
+//!   - `SEGB`, `COLL`, `BDRY`: optional segmenter, collocation, and boundary penalty sections
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use fst::automaton::{Automaton, Str};
-use fst::raw::Output;
-use fst::{IntoStreamer, Map, MapBuilder, Set, Streamer};
+use fst::Set;
 use rayon::slice::ParallelSliceMut;
 
+use crate::bits::{
+    BitReader, BitVecMeta, BitWriter, EliasFanoMeta, HuffDecoder, HuffEncoder,
+    encode_bitvec_stride, encode_elias_fano_stride, read_u16, read_u32, read_u64,
+};
 use crate::boundary::PenaltyTable;
 use crate::connection::{self, ConnectionView};
 use crate::error::{DictError, Result};
+use crate::keys::{self, Kana2Cache, KeysTrie};
 use crate::mozc::{ConnectionMatrix, RawEntry};
 use crate::pos::PosClass;
 use crate::segmenter::BoundaryTable;
+use crate::strings::{self, StringPool};
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 const TAG_KEYS: [u8; 4] = *b"KEYS";
 const TAG_POSP: [u8; 4] = *b"POSP";
@@ -55,6 +62,40 @@ const TAG_COLL: [u8; 4] = *b"COLL";
 const TAG_BDRY: [u8; 4] = *b"BDRY";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
+
+const KIND_STORED: u32 = 0;
+const KIND_READING: u32 = 1;
+const KIND_KATAKANA: u32 = 2;
+const LAST_IN_GROUP_BIT: u32 = 1 << 31;
+
+const STR_ID_BITS: u32 = 20;
+const STR_ID_MASK: u32 = (1 << STR_ID_BITS) - 1;
+const PFX_SHIFT: u32 = 20;
+const SFX_SHIFT: u32 = 23;
+const PK_SHIFT: u32 = 27;
+const SK_SHIFT: u32 = 28;
+const MAX_PFX: usize = 7;
+const MAX_SFX: usize = 15;
+
+const SUB_READING: u16 = 0;
+const SUB_KATAKANA: u16 = 1;
+const SUB_EMPTY: u16 = 2;
+const SUB_ONCE: u16 = 3;
+const SUB_SAME_STR: u16 = 4;
+const SUB_HOT0_MULTI: u16 = 5;
+const SUB_HOT1_MULTI: u16 = 6;
+const SUB_COLD_MULTI: u16 = 7;
+
+const HOT0_MULTI_CAP: usize = 1024;
+const HOT1_MULTI_CAP: usize = 8192;
+const PAIR_DIRECT_SYMS: usize = 1023;
+const PAIR_ESC_SYM: usize = 1023;
+const PAIR_BASE_CAP: usize = 512;
+const COST_FIRST_SHIFT: u32 = 5;
+const COST_FIRST_MAX_HI: usize = 1024;
+const COST_DELTA_SYMS: usize = 28;
+const ENTR_HEADER: usize = 48;
+const POSN_BLOCK: usize = 16;
 
 /// A dictionary entry as returned by lookups.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +156,7 @@ impl AsRef<[u8]> for Storage {
     }
 }
 
-/// A byte range of a shared storage, used as the backing data of the FST.
+/// A byte range of a shared storage, used as the backing data of `COLL`.
 #[derive(Clone)]
 pub struct SectionBytes {
     data: Arc<Storage>,
@@ -128,36 +169,11 @@ impl AsRef<[u8]> for SectionBytes {
     }
 }
 
-fn read_u16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn read_u32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn read_u64(b: &[u8], at: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(a)
-}
-
 fn format_err(msg: impl Into<String>) -> DictError {
     DictError::Format(msg.into())
 }
 
-const MAX_STR_OFFSET: usize = (1 << 25) - 1;
-const SFX_SHIFT: u32 = 25;
-const MAX_SFX: usize = 13;
-const CODE_READING: u64 = 14;
-const CODE_KATAKANA: u64 = 15;
-const ENTR_HEADER: usize = 16;
-const ENTR_PAD: usize = 8;
-const KIND_STORED: u32 = 0;
-const KIND_READING: u32 = 1;
-const KIND_KATAKANA: u32 = 2;
-const LAST_IN_GROUP_BIT: u32 = 1 << 31;
-
+#[inline]
 fn hiragana_char_to_katakana(c: char) -> char {
     match c {
         '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
@@ -180,295 +196,588 @@ fn hiragana_to_katakana(s: &str) -> String {
     out
 }
 
-fn write_varint(buf: &mut Vec<u8>, mut val: usize) {
-    loop {
-        let mut byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if val == 0 {
-            break;
-        }
-    }
-}
-
-fn read_varint(b: &[u8], mut at: usize) -> Option<(usize, usize)> {
-    let mut val = 0usize;
-    let mut shift = 0u32;
-    loop {
-        let &byte = b.get(at)?;
-        at += 1;
-        let low = ((byte & 0x7f) as usize).checked_shl(shift)?;
-        val |= low;
-        if byte & 0x80 == 0 {
-            return Some((val, at));
-        }
-        shift += 7;
-    }
-}
-
-/// The string pool of a dictionary: frequency-ordered char codes and the code strings.
-#[derive(Clone, Copy)]
-struct Pool<'a> {
-    one_byte: usize,
-    codes: &'a [u8],
-    bytes: &'a [u8],
-}
-
-impl<'a> Pool<'a> {
-    /// Chars of the pool string at `off` (empty if `off` is out of range).
-    #[inline]
-    fn chars(self, off: usize) -> PoolChars<'a> {
-        let body = read_varint(self.bytes, off)
-            .and_then(|(len, start)| self.bytes.get(start..start.checked_add(len)?))
-            .unwrap_or(&[]);
-        PoolChars { pool: self, body, at: 0 }
-    }
-
-    #[inline]
-    fn code_char(self, code: usize) -> char {
-        match self.codes.get(code * 4..code * 4 + 4) {
-            Some(b) => char::from_u32(u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or('\u{FFFD}'),
-            None => '\u{FFFD}',
-        }
-    }
-}
-
-struct PoolChars<'a> {
-    pool: Pool<'a>,
-    body: &'a [u8],
-    at: usize,
-}
-
-impl Iterator for PoolChars<'_> {
-    type Item = char;
-
-    #[inline]
-    fn next(&mut self) -> Option<char> {
-        let &b0 = self.body.get(self.at)?;
-        let b0 = b0 as usize;
-        if b0 < self.pool.one_byte {
-            self.at += 1;
-            return Some(self.pool.code_char(b0));
-        }
-        let lo = *self.body.get(self.at + 1)? as usize;
-        self.at += 2;
-        Some(self.pool.code_char(self.pool.one_byte + ((b0 - self.pool.one_byte) << 8 | lo)))
-    }
-}
-
-/// Packs `(pair_idx, cost, code, pool offset, last)` records into an ENTR section.
-fn pack_entries(records: &[(u16, i16, u64, u64, bool)], pair_count: usize) -> Result<Vec<u8>> {
-    let cost_bias = records.iter().map(|r| i32::from(r.1)).min().unwrap_or(0);
-    let cost_max = records.iter().map(|r| (i32::from(r.1) - cost_bias) as u64).max().unwrap_or(0);
-    let off_max = records.iter().map(|r| r.3).max().unwrap_or(0);
-    let pair_bits = bits_for(pair_count.saturating_sub(1) as u64);
-    let cost_bits = bits_for(cost_max);
-    let off_bits = bits_for(off_max);
-    if off_bits > 25 {
-        return Err(format_err("string pool too large"));
-    }
-    let bits = 5 + off_bits + pair_bits + cost_bits;
-    let size = bits.div_ceil(8) as usize;
-    if size > 8 {
-        return Err(format_err("entry record wider than 64 bits"));
-    }
-    let mut out = Vec::with_capacity(ENTR_HEADER + records.len() * size + ENTR_PAD);
-    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
-    out.extend_from_slice(&[size as u8, pair_bits as u8, cost_bits as u8, off_bits as u8]);
-    out.extend_from_slice(&cost_bias.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for &(pair, cost, code, off, last) in records {
-        let w = u64::from(last)
-            | (code << 1)
-            | (off << 5)
-            | (u64::from(pair) << (5 + off_bits))
-            | (((i32::from(cost) - cost_bias) as u64) << (5 + off_bits + pair_bits));
-        out.extend_from_slice(&w.to_le_bytes()[..size]);
-    }
-    out.extend_from_slice(&[0; ENTR_PAD]);
-    Ok(out)
-}
-
-/// Builds the char code table for `heads`: most frequent chars first, as many one-byte
-/// codes as fit. Returns `(one_byte_codes, chars)`.
-fn build_char_codes<'s>(heads: impl Iterator<Item = &'s str>) -> Result<(usize, Vec<char>)> {
-    let mut freq: HashMap<char, u64> = HashMap::new();
-    for h in heads {
-        for c in h.chars() {
-            *freq.entry(c).or_default() += 1;
-        }
-    }
-    let mut chars: Vec<(char, u64)> = freq.into_iter().collect();
-    chars.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let n = chars.len();
-    let one_byte = (0..=256usize)
-        .rev()
-        .find(|&k| k + (256 - k) * 256 >= n)
-        .ok_or_else(|| format_err("too many distinct chars in surfaces"))?;
-    Ok((one_byte, chars.into_iter().map(|(c, _)| c).collect()))
-}
-
-fn encode_pool_string(out: &mut Vec<u8>, s: &str, code_of: &HashMap<char, usize>, one_byte: usize) {
-    let mut body = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        let code = code_of[&c];
-        if code < one_byte {
-            body.push(code as u8);
-        } else {
-            let rest = code - one_byte;
-            body.push((one_byte + (rest >> 8)) as u8);
-            body.push((rest & 0xFF) as u8);
-        }
-    }
-    write_varint(out, body.len());
-    out.extend_from_slice(&body);
-}
-
-/// Field widths of the packed entry records, read once at load.
-#[derive(Clone, Copy, Default)]
-struct EntryLayout {
-    count: usize,
-    size: usize,
-    off_bits: u32,
-    pair_bits: u32,
-    cost_bits: u32,
-    cost_bias: i32,
-}
-
-/// Bit-packed entry records (see the module docs).
-#[derive(Clone, Copy)]
-pub struct EntryTable<'a> {
-    records: &'a [u8],
-    count: usize,
-    size: usize,
-    off_bits: u32,
-    pair_bits: u32,
-    cost_bits: u32,
-    cost_bias: i32,
-}
-
-impl EntryLayout {
-    /// Parses the ENTR header of `section` and checks its size.
-    fn parse(section: &[u8]) -> Result<Self> {
-        if section.len() < ENTR_HEADER {
-            return Err(format_err("entry section size"));
-        }
-        let count = read_u32(section, 0) as usize;
-        let (size, pair_bits, cost_bits, off_bits) =
-            (section[4] as usize, u32::from(section[5]), u32::from(section[6]), u32::from(section[7]));
-        let cost_bias = read_u32(section, 8) as i32;
-        let bits = 5 + off_bits + pair_bits + cost_bits;
-        if !(1..=8).contains(&size)
-            || bits > (size * 8) as u32
-            || off_bits > 25
-            || pair_bits > 16
-            || cost_bits > 16
-            || count.checked_mul(size).and_then(|n| n.checked_add(ENTR_HEADER + ENTR_PAD)) != Some(section.len())
-        {
-            return Err(format_err("entry section size"));
-        }
-        Ok(EntryLayout {
-            count,
-            size,
-            off_bits,
-            pair_bits,
-            cost_bits,
-            cost_bias,
-        })
-    }
-}
-
-impl<'a> EntryTable<'a> {
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.count
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// `(pair_idx, cost, tail)` of record `i`, or `None` past the end.
-    #[inline]
-    pub fn get(&self, i: usize) -> Option<(u16, i16, u32)> {
-        if i >= self.count {
-            return None;
-        }
-        let at = i * self.size;
-        let w = u64::from_le_bytes(self.records.get(at..at + 8)?.try_into().ok()?);
-        let mask = |bits: u32| (1u64 << bits) - 1;
-        let last = (w & 1) as u32;
-        let code = (w >> 1) & 0xF;
-        let off = ((w >> 5) & mask(self.off_bits)) as u32;
-        let pair = ((w >> (5 + self.off_bits)) & mask(self.pair_bits)) as u16;
-        let cost = ((w >> (5 + self.off_bits + self.pair_bits)) & mask(self.cost_bits)) as i32 + self.cost_bias;
-        let (kind, sfx) = match code {
-            CODE_READING => (KIND_READING, 0),
-            CODE_KATAKANA => (KIND_KATAKANA, 0),
-            n => (KIND_STORED, n as u32),
-        };
-        let tail = off | (sfx << SFX_SHIFT) | (kind << 29) | (last << 31);
-        Some((pair, cost as i16, tail))
-    }
-
-    /// Records from `first` through the last one of its group.
-    #[inline]
-    pub fn group(self, first: usize) -> impl Iterator<Item = (u16, i16, u32)> + 'a {
-        let mut i = first;
-        let mut done = false;
-        std::iter::from_fn(move || {
-            if done {
-                return None;
-            }
-            let r = self.get(i)?;
-            i += 1;
-            done = r.2 & LAST_IN_GROUP_BIT != 0;
-            Some(r)
-        })
-    }
-}
-
+#[inline]
 fn bits_for(max: u64) -> u32 {
     64 - max.leading_zeros()
 }
 
-/// Pool offset of a stored surface.
 #[inline]
-fn str_off(tail: u32) -> usize {
-    (tail & (MAX_STR_OFFSET as u32)) as usize
+fn zigzag_encode(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)) as u32
 }
 
-/// The reading suffix a stored surface ends with (the last `sfx` chars of `reading`).
+#[inline(always)]
+fn zigzag_decode(z: u32) -> i32 {
+    ((z >> 1) as i32) ^ -((z & 1) as i32)
+}
+
 #[inline]
-fn reading_suffix(reading: &str, tail: u32) -> &str {
-    let n = ((tail >> SFX_SHIFT) & 0xF) as usize;
-    if n == 0 {
+fn pack_flag(subkind: u16, pfx: u16, sfx: u16, pk: bool, sk: bool, same_pair: bool) -> u16 {
+    (subkind & 0x7)
+        | ((pfx & 0x7) << 3)
+        | ((sfx & 0xF) << 6)
+        | (u16::from(pk) << 10)
+        | (u16::from(sk) << 11)
+        | (u16::from(same_pair) << 12)
+}
+
+/// Decoded `ENTR` tables kept on [`Dictionary`] for zero-allocation group decoding.
+struct EntrySection {
+    entry_count: usize,
+    key_count: usize,
+    multi_count: u32,
+    hot0_count: u32,
+    hot1_end: u32,
+    pair_bits: u32,
+    hot0_bits: u32,
+    hot1_bits: u32,
+    cold_bits: u32,
+    cost_first_esc: u16,
+    flag_first_table: Vec<u16>,
+    flag_rest_table: Vec<u16>,
+    pair_base_cost: Vec<i16>,
+    flag_first_huff: HuffDecoder,
+    flag_rest_huff: HuffDecoder,
+    pair_huff: HuffDecoder,
+    cost_first_huff: HuffDecoder,
+    cost_delta_huff: HuffDecoder,
+    group_offsets: EliasFanoMeta,
+    once_bv: BitVecMeta,
+    stream: Range<usize>,
+}
+
+impl EntrySection {
+    fn parse(bytes: &[u8], start: usize, end: usize) -> Result<Self> {
+        if start + ENTR_HEADER > end || end > bytes.len() {
+            return Err(format_err("entry section size"));
+        }
+        let entry_count = read_u32(bytes, start) as usize;
+        let key_count = read_u32(bytes, start + 4) as usize;
+        let multi_count = read_u32(bytes, start + 8);
+        let hot0_count = read_u32(bytes, start + 12);
+        let hot1_end = read_u32(bytes, start + 16);
+        let stream_len = read_u32(bytes, start + 20) as usize;
+        let flag_first_len = read_u16(bytes, start + 24) as usize;
+        let pair_base_len = read_u16(bytes, start + 26) as usize;
+        let cost_first_esc = read_u16(bytes, start + 28);
+        let pair_bits = u32::from(bytes[start + 30]);
+        let hot0_bits = u32::from(bytes[start + 31]);
+        let hot1_bits = u32::from(bytes[start + 32]);
+        let cold_bits = u32::from(bytes[start + 33]);
+        let flag_rest_len = read_u16(bytes, start + 34) as usize;
+        if hot0_count > hot1_end
+            || hot1_end > multi_count
+            || pair_bits > 16
+            || hot0_bits > 20
+            || hot1_bits > 20
+            || cold_bits > 20
+            || pair_base_len == 0
+            || stream_len < 8
+        {
+            return Err(format_err("entry section invalid header"));
+        }
+
+        let mut at = start + ENTR_HEADER;
+        let ff_end = at
+            .checked_add(flag_first_len * 2)
+            .filter(|&e| e <= end)
+            .ok_or_else(|| format_err("entry flag_first table truncated"))?;
+        let mut flag_first_table = Vec::with_capacity(flag_first_len);
+        for i in 0..flag_first_len {
+            flag_first_table.push(read_u16(bytes, at + i * 2));
+        }
+        at = ff_end;
+
+        let fr_end = at
+            .checked_add(flag_rest_len * 2)
+            .filter(|&e| e <= end)
+            .ok_or_else(|| format_err("entry flag_rest table truncated"))?;
+        let mut flag_rest_table = Vec::with_capacity(flag_rest_len);
+        for i in 0..flag_rest_len {
+            flag_rest_table.push(read_u16(bytes, at + i * 2));
+        }
+        at = fr_end;
+
+        let pb_end = at
+            .checked_add(pair_base_len * 2)
+            .filter(|&e| e <= end)
+            .ok_or_else(|| format_err("entry pair_base truncated"))?;
+        let mut pair_base_cost = Vec::with_capacity(pair_base_len);
+        for i in 0..pair_base_len {
+            pair_base_cost.push(read_u16(bytes, at + i * 2) as i16);
+        }
+        at = pb_end;
+
+        let (flag_first_huff, next) = HuffDecoder::parse(bytes, at, end)?;
+        at = next;
+        let (flag_rest_huff, next) = HuffDecoder::parse(bytes, at, end)?;
+        at = next;
+        let (pair_huff, next) = HuffDecoder::parse(bytes, at, end)?;
+        at = next;
+        let (cost_first_huff, next) = HuffDecoder::parse(bytes, at, end)?;
+        at = next;
+        let (cost_delta_huff, next) = HuffDecoder::parse(bytes, at, end)?;
+        at = next;
+        let (group_offsets, next) = EliasFanoMeta::parse(bytes, at, end)?;
+        at = next;
+        if group_offsets.count != key_count + 1 {
+            return Err(format_err("entry group_offsets count mismatch"));
+        }
+        let (once_bv, next) = BitVecMeta::parse(bytes, at, end)?;
+        at = next;
+
+        let stream_end = at
+            .checked_add(stream_len)
+            .ok_or_else(|| format_err("entry stream overflow"))?;
+        if stream_end != end {
+            return Err(format_err("entry section size"));
+        }
+
+        Ok(EntrySection {
+            entry_count,
+            key_count,
+            multi_count,
+            hot0_count,
+            hot1_end,
+            pair_bits,
+            hot0_bits,
+            hot1_bits,
+            cold_bits,
+            cost_first_esc,
+            flag_first_table,
+            flag_rest_table,
+            pair_base_cost,
+            flag_first_huff,
+            flag_rest_huff,
+            pair_huff,
+            cost_first_huff,
+            cost_delta_huff,
+            group_offsets,
+            once_bv,
+            stream: at..stream_end,
+        })
+    }
+}
+
+/// Handle for decoding entry groups from the compressed `ENTR` bitstream.
+#[derive(Clone, Copy)]
+pub struct EntryTable<'a> {
+    bytes: &'a [u8],
+    sec: &'a EntrySection,
+}
+
+impl<'a> EntryTable<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.sec.entry_count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sec.entry_count == 0
+    }
+
+    /// Internal-iteration decoder for group `key_id` (keeps bit-buffer & delta state in registers).
+    #[inline]
+    pub fn for_each_in_group(self, key_id: usize, mut f: impl FnMut(u16, i16, u32)) {
+        let sec = self.sec;
+        if key_id >= sec.key_count {
+            return;
+        }
+        let bytes = self.bytes;
+        let (start_bit, end_bit) = sec.group_offsets.get_pair(bytes, key_id);
+        let end_bit = end_bit as usize;
+        if start_bit as usize >= end_bit {
+            return;
+        }
+        let stream = &bytes[sec.stream.clone()];
+        let mut r = BitReader::new(stream, start_bit as usize);
+        let mut is_first = true;
+        let mut prev_pair = 0u16;
+        let mut prev_cost = 0i32;
+        let mut prev_str_id = 0u32;
+        let mut cur_once = u32::MAX;
+
+        while r.pos() < end_bit {
+            r.ensure(30);
+            let (fl, pair, cost_i32) = if is_first {
+                is_first = false;
+                let f_sym = sec.flag_first_huff.decode_buffered(&mut r) as usize;
+                let fl = sec.flag_first_table[f_sym];
+                let ps = sec.pair_huff.decode_buffered(&mut r) as usize;
+                let pair = if ps < PAIR_DIRECT_SYMS {
+                    ps as u16
+                } else {
+                    r.ensure(16);
+                    r.read_bits_buffered(sec.pair_bits) as u16
+                };
+                prev_pair = pair;
+                r.ensure(20);
+                let hi = sec.cost_first_huff.decode_buffered(&mut r);
+                let cost_i32 = if hi < sec.cost_first_esc {
+                    let lo = r.read_bits_buffered(COST_FIRST_SHIFT) as u32;
+                    let zz = (u32::from(hi) << COST_FIRST_SHIFT) | lo;
+                    let base_idx = (pair as usize).min(sec.pair_base_cost.len() - 1);
+                    let base = i32::from(sec.pair_base_cost[base_idx]);
+                    base + zigzag_decode(zz)
+                } else {
+                    r.ensure(16);
+                    r.read_bits_buffered(16) as i16 as i32
+                };
+                (fl, pair, cost_i32)
+            } else {
+                let f_sym = sec.flag_rest_huff.decode_buffered(&mut r) as usize;
+                let fl = sec.flag_rest_table[f_sym];
+                let pair = if (fl & (1 << 12)) == 0 {
+                    let ps = sec.pair_huff.decode_buffered(&mut r) as usize;
+                    let p = if ps < PAIR_DIRECT_SYMS {
+                        ps as u16
+                    } else {
+                        r.ensure(16);
+                        r.read_bits_buffered(sec.pair_bits) as u16
+                    };
+                    prev_pair = p;
+                    p
+                } else {
+                    prev_pair
+                };
+                r.ensure(30);
+                let cs = sec.cost_delta_huff.decode_buffered(&mut r);
+                let d = if cs < 16 {
+                    i32::from(cs)
+                } else {
+                    let extra_bits = u32::from(cs) - 12;
+                    (1i32 << extra_bits) | r.read_bits_buffered(extra_bits) as i32
+                };
+                (fl, pair, prev_cost + d)
+            };
+            let subkind = fl & 0x7;
+            prev_cost = cost_i32;
+
+            let mut tail = match subkind {
+                SUB_READING => KIND_READING << 29,
+                SUB_KATAKANA => KIND_KATAKANA << 29,
+                _ => {
+                    let str_id = match subkind {
+                        SUB_EMPTY => 0u32,
+                        SUB_ONCE => {
+                            if cur_once == u32::MAX {
+                                cur_once = if key_id == 0 {
+                                    0
+                                } else {
+                                    (sec.once_bv.select0(bytes, key_id - 1) + 1 - key_id) as u32
+                                };
+                            }
+                            let id = 1 + sec.multi_count + cur_once;
+                            cur_once += 1;
+                            prev_str_id = id;
+                            id
+                        }
+                        SUB_SAME_STR => prev_str_id,
+                        SUB_HOT0_MULTI => {
+                            r.ensure(sec.hot0_bits);
+                            let id = 1 + r.read_bits_buffered(sec.hot0_bits) as u32;
+                            prev_str_id = id;
+                            id
+                        }
+                        SUB_HOT1_MULTI => {
+                            r.ensure(sec.hot1_bits);
+                            let id = 1 + sec.hot0_count + r.read_bits_buffered(sec.hot1_bits) as u32;
+                            prev_str_id = id;
+                            id
+                        }
+                        _ => {
+                            r.ensure(sec.cold_bits);
+                            let id = 1 + sec.hot1_end + r.read_bits_buffered(sec.cold_bits) as u32;
+                            prev_str_id = id;
+                            id
+                        }
+                    };
+                    let pfx = u32::from((fl >> 3) & 0x7);
+                    let sfx = u32::from((fl >> 6) & 0xF);
+                    let pk = u32::from((fl >> 10) & 0x1);
+                    let sk = u32::from((fl >> 11) & 0x1);
+                    (str_id & STR_ID_MASK)
+                        | (pfx << PFX_SHIFT)
+                        | (sfx << SFX_SHIFT)
+                        | (pk << PK_SHIFT)
+                        | (sk << SK_SHIFT)
+                }
+            };
+            if r.pos() >= end_bit {
+                tail |= LAST_IN_GROUP_BIT;
+            }
+            f(pair, cost_i32 as i16, tail);
+        }
+    }
+
+    /// Decodes all `(pair_idx, cost, tail)` records in the reading group `key_id`.
+    #[inline]
+    pub fn group(self, key_id: usize) -> impl Iterator<Item = (u16, i16, u32)> + 'a {
+        let sec = self.sec;
+        let bytes = self.bytes;
+        let (start_bit, end_bit) = if key_id < sec.key_count {
+            let (s, e) = sec.group_offsets.get_pair(bytes, key_id);
+            (s as usize, e as usize)
+        } else {
+            (0, 0)
+        };
+        let stream = &bytes[sec.stream.clone()];
+        let mut r = BitReader::new(stream, start_bit);
+        let mut is_first = true;
+        let mut prev_pair = 0u16;
+        let mut prev_cost = 0i32;
+        let mut prev_str_id = 0u32;
+        let mut cur_once: Option<u32> = None;
+
+        std::iter::from_fn(move || {
+            if r.pos() >= end_bit {
+                return None;
+            }
+            let (f, pair, cost_i32) = if is_first {
+                is_first = false;
+                let f_sym = sec.flag_first_huff.decode(&mut r) as usize;
+                let f = sec.flag_first_table.get(f_sym).copied().unwrap_or(0);
+                let ps = sec.pair_huff.decode(&mut r) as usize;
+                let pair = if ps < PAIR_DIRECT_SYMS {
+                    ps as u16
+                } else {
+                    r.read_bits(sec.pair_bits) as u16
+                };
+                prev_pair = pair;
+                let hi = sec.cost_first_huff.decode(&mut r);
+                let cost_i32 = if hi < sec.cost_first_esc {
+                    let lo = r.read_bits(COST_FIRST_SHIFT) as u32;
+                    let zz = (u32::from(hi) << COST_FIRST_SHIFT) | lo;
+                    let base_idx = (pair as usize).min(sec.pair_base_cost.len() - 1);
+                    let base = i32::from(sec.pair_base_cost[base_idx]);
+                    base + zigzag_decode(zz)
+                } else {
+                    r.read_bits(16) as i16 as i32
+                };
+                (f, pair, cost_i32)
+            } else {
+                let f_sym = sec.flag_rest_huff.decode(&mut r) as usize;
+                let f = sec.flag_rest_table.get(f_sym).copied().unwrap_or(0);
+                let pair = if (f & (1 << 12)) == 0 {
+                    let ps = sec.pair_huff.decode(&mut r) as usize;
+                    let p = if ps < PAIR_DIRECT_SYMS {
+                        ps as u16
+                    } else {
+                        r.read_bits(sec.pair_bits) as u16
+                    };
+                    prev_pair = p;
+                    p
+                } else {
+                    prev_pair
+                };
+                let cs = sec.cost_delta_huff.decode(&mut r);
+                let d = if cs < 16 {
+                    i32::from(cs)
+                } else {
+                    let extra_bits = u32::from(cs) - 12;
+                    (1i32 << extra_bits) | r.read_bits(extra_bits) as i32
+                };
+                (f, pair, prev_cost + d)
+            };
+            let subkind = f & 0x7;
+            prev_cost = cost_i32;
+
+            let mut tail = match subkind {
+                SUB_READING => KIND_READING << 29,
+                SUB_KATAKANA => KIND_KATAKANA << 29,
+                _ => {
+                    let str_id = match subkind {
+                        SUB_EMPTY => 0u32,
+                        SUB_ONCE => {
+                            let next_once = match cur_once {
+                                Some(v) => v,
+                                None => {
+                                    if key_id == 0 {
+                                        0
+                                    } else {
+                                        (sec.once_bv.select0(bytes, key_id - 1) + 1 - key_id) as u32
+                                    }
+                                }
+                            };
+                            cur_once = Some(next_once + 1);
+                            let id = 1 + sec.multi_count + next_once;
+                            prev_str_id = id;
+                            id
+                        }
+                        SUB_SAME_STR => prev_str_id,
+                        SUB_HOT0_MULTI => {
+                            let id = 1 + r.read_bits(sec.hot0_bits) as u32;
+                            prev_str_id = id;
+                            id
+                        }
+                        SUB_HOT1_MULTI => {
+                            let id = 1 + sec.hot0_count + r.read_bits(sec.hot1_bits) as u32;
+                            prev_str_id = id;
+                            id
+                        }
+                        _ => {
+                            let id = 1 + sec.hot1_end + r.read_bits(sec.cold_bits) as u32;
+                            prev_str_id = id;
+                            id
+                        }
+                    };
+                    let pfx = u32::from((f >> 3) & 0x7);
+                    let sfx = u32::from((f >> 6) & 0xF);
+                    let pk = u32::from((f >> 10) & 0x1);
+                    let sk = u32::from((f >> 11) & 0x1);
+                    (str_id & STR_ID_MASK)
+                        | (pfx << PFX_SHIFT)
+                        | (sfx << SFX_SHIFT)
+                        | (pk << PK_SHIFT)
+                        | (sk << SK_SHIFT)
+                }
+            };
+            if r.pos() >= end_bit {
+                tail |= LAST_IN_GROUP_BIT;
+            }
+            Some((pair, cost_i32 as i16, tail))
+        })
+    }
+}
+
+/// Splits a surface relative to `reading` into `(kind, middle_slice, pfx, sfx, pk, sk)`.
+fn split_surface<'a>(reading: &str, surface: &'a str) -> (u32, &'a str, u8, u8, bool, bool) {
+    if surface == reading {
+        return (KIND_READING, "", 0, 0, false, false);
+    }
+    let rk = hiragana_to_katakana(reading);
+    if surface == rk {
+        return (KIND_KATAKANA, "", 0, 0, false, false);
+    }
+    let surf_chars: Vec<(usize, char)> = surface.char_indices().collect();
+    let r_chars: Vec<char> = reading.chars().collect();
+    let rk_chars: Vec<char> = rk.chars().collect();
+    let sl = surf_chars.len();
+    let rl = r_chars.len();
+
+    let mut best_score = (0usize, 0i32, 0i32);
+    let mut best = (0usize, 0usize, false, false);
+
+    for pk in [false, true] {
+        let rp = if pk { &rk_chars } else { &r_chars };
+        for sk in [false, true] {
+            let rs = if sk { &rk_chars } else { &r_chars };
+            for pfx_first in [false, true] {
+                let (p, s) = if pfx_first {
+                    let lp = MAX_PFX.min(sl).min(rl);
+                    let mut p = 0;
+                    while p < lp && surf_chars[p].1 == rp[p] {
+                        p += 1;
+                    }
+                    let ls = MAX_SFX.min(sl - p).min(rl - p);
+                    let mut s = 0;
+                    while s < ls && surf_chars[sl - 1 - s].1 == rs[rl - 1 - s] {
+                        s += 1;
+                    }
+                    (p, s)
+                } else {
+                    let ls = MAX_SFX.min(sl).min(rl);
+                    let mut s = 0;
+                    while s < ls && surf_chars[sl - 1 - s].1 == rs[rl - 1 - s] {
+                        s += 1;
+                    }
+                    let lp = MAX_PFX.min(sl - s).min(rl - s);
+                    let mut p = 0;
+                    while p < lp && surf_chars[p].1 == rp[p] {
+                        p += 1;
+                    }
+                    (p, s)
+                };
+                let score = (p + s, -(i32::from(pk) + i32::from(sk)), -(p as i32));
+                if score > best_score {
+                    best_score = score;
+                    best = (p, s, pk, sk);
+                }
+            }
+        }
+    }
+
+    let (p, s, pk, sk) = best;
+    let start_byte = if p < sl { surf_chars[p].0 } else { surface.len() };
+    let end_byte = if s == 0 {
+        surface.len()
+    } else if sl >= s {
+        surf_chars[sl - s].0
+    } else {
+        start_byte
+    };
+    let head = if start_byte <= end_byte {
+        &surface[start_byte..end_byte]
+    } else {
+        ""
+    };
+    (KIND_STORED, head, p as u8, s as u8, pk, sk)
+}
+
+#[inline]
+fn reading_prefix_slice(reading: &str, pfx: usize) -> &str {
+    if pfx == 0 {
         return "";
     }
-    match reading.char_indices().rev().nth(n - 1) {
+    match reading.char_indices().nth(pfx) {
+        Some((i, _)) => &reading[..i],
+        None => reading,
+    }
+}
+
+#[inline]
+fn reading_suffix_slice(reading: &str, sfx: usize) -> &str {
+    if sfx == 0 {
+        return "";
+    }
+    match reading.char_indices().rev().nth(sfx - 1) {
         Some((i, _)) => &reading[i..],
         None => reading,
     }
 }
 
-/// Number of trailing chars `surface` and `reading` share, at most [`MAX_SFX`], keeping
-/// at least one char of `surface` for the pool.
-fn shared_suffix_chars(surface: &str, reading: &str) -> usize {
-    let n = surface
-        .chars()
-        .rev()
-        .zip(reading.chars().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    n.min(MAX_SFX).min(surface.chars().count().saturating_sub(1))
+/// Front-coded `POSN` section (blocks of 16 names).
+fn encode_posn(names: &[String]) -> Vec<u8> {
+    let count = names.len();
+    let num_blocks = count.div_ceil(POSN_BLOCK);
+    let mut block_offs: Vec<u32> = Vec::with_capacity(num_blocks + 1);
+    let mut body: Vec<u8> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let nb = name.as_bytes();
+        let lcp = if i % POSN_BLOCK == 0 {
+            block_offs.push(body.len() as u32);
+            0
+        } else {
+            let pb = names[i - 1].as_bytes();
+            let mut k = pb.iter().zip(nb).take_while(|(a, b)| a == b).count();
+            // Ensure `k` is a UTF-8 char boundary.
+            while k > 0 && !name.is_char_boundary(k) {
+                k -= 1;
+            }
+            k.min(255)
+        };
+        let rem = &nb[lcp..];
+        let rem_len = rem.len();
+        body.push(lcp as u8);
+        if rem_len < 255 {
+            body.push(rem_len as u8);
+        } else {
+            body.push(255);
+            body.extend_from_slice(&(rem_len as u16).to_le_bytes());
+        }
+        body.extend_from_slice(rem);
+    }
+    block_offs.push(body.len() as u32);
+
+    let mut out = Vec::with_capacity(4 + block_offs.len() * 4 + body.len());
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for &o in &block_offs {
+        out.extend_from_slice(&o.to_le_bytes());
+    }
+    out.extend_from_slice(&body);
+    out
 }
-
-
 
 struct Segb {
     size: usize,
@@ -611,118 +920,19 @@ fn build_collocation_first_char_filter(set: &Set<SectionBytes>) -> [u64; 16] {
     bits
 }
 
-const KANA2_DIM: usize = 96; // U+3040..=U+309F (all hiragana)
-const KANA2_LEN: usize = KANA2_DIM * KANA2_DIM; // 9,216 entries (~108 KiB)
-const KANA2_UNCACHED: u32 = u32::MAX;
-/// No such 2-char prefix. FST address 0 is a real node (a final state with no
-/// transitions), so it cannot double as "dead".
-const KANA2_DEAD: u32 = u32::MAX - 1;
-/// No such 1-char prefix (see [`KANA2_DEAD`]).
-const KANA_DEAD: usize = usize::MAX;
-
-#[derive(Clone, Copy)]
-struct Kana2Entry {
-    /// FST node address after consuming 2 hiragana chars (`KANA2_DEAD` = dead, `KANA2_UNCACHED` = uncached).
-    addr: u32,
-    out: u32,
-    final_first: u32,
-}
-
-/// Reusable per-thread lazy 2-hiragana-char FST jump table (~108 KiB).
-#[derive(Default)]
-pub struct Kana2Cache {
-    engine_id: u64,
-    entries: Vec<Kana2Entry>,
-}
-
-impl Kana2Cache {
-    #[inline]
-    pub fn prepare(&mut self, engine_id: u64) {
-        if self.engine_id != engine_id || self.entries.len() != KANA2_LEN {
-            self.engine_id = engine_id;
-            self.entries.clear();
-            self.entries.resize(
-                KANA2_LEN,
-                Kana2Entry {
-                    addr: KANA2_UNCACHED,
-                    out: 0,
-                    final_first: u32::MAX,
-                },
-            );
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct KanaRoot {
-    /// FST node address after consuming the 3-byte UTF-8 kana (`KANA_DEAD` = no transition).
-    addr: usize,
-    /// Accumulated FST output along those 3 transitions.
-    out: u64,
-    /// First entry index if this 1-char kana is a final key, else `u32::MAX`.
-    final_first: u32,
-}
-
-fn build_kana_roots(keys: &Map<SectionBytes>) -> Box<[KanaRoot; 192]> {
-    let mut table = Box::new(
-        [KanaRoot {
-            addr: KANA_DEAD,
-            out: 0,
-            final_first: u32::MAX,
-        }; 192],
-    );
-    let fst = keys.as_fst();
-    let root = fst.root();
-    let Some(ti0) = root.find_input(0xE3) else {
-        return table;
-    };
-    let t0 = root.transition(ti0);
-    let n1 = fst.node(t0.addr);
-    let out0 = t0.out;
-    for b1 in 0x81u8..=0x83u8 {
-        let Some(ti1) = n1.find_input(b1) else {
-            continue;
-        };
-        let t1 = n1.transition(ti1);
-        let n2 = fst.node(t1.addr);
-        let out1 = out0.cat(t1.out);
-        let base = ((b1 - 0x81) as usize) * 64;
-        for t2 in n2.transitions() {
-            if (0x80..=0xBF).contains(&t2.inp) {
-                let out2 = out1.cat(t2.out);
-                let n3 = fst.node(t2.addr);
-                let final_first = if n3.is_final() {
-                    out2.cat(n3.final_output()).value() as u32
-                } else {
-                    u32::MAX
-                };
-                table[base + (t2.inp & 0x3F) as usize] = KanaRoot {
-                    addr: t2.addr,
-                    out: out2.value(),
-                    final_first,
-                };
-            }
-        }
-    }
-    table
-}
-
 /// Read-only dictionary over an owned buffer or a memory map.
 pub struct Dictionary {
     data: Arc<Storage>,
-    keys: Map<SectionBytes>,
-    /// Precomputed 1-char FST jump table for `U+3040..=U+30FF` (hiragana + katakana + `ー`).
-    kana_roots: Box<[KanaRoot; 192]>,
+    keys: KeysTrie,
     posp: Range<usize>,
-    entries: Range<usize>,
-    entry_layout: EntryLayout,
-    strings: Range<usize>,
-    str_codes: Range<usize>,
-    str_one_byte: usize,
+    entr: EntrySection,
+    strs: StringPool,
     conn: ConnectionView,
     posc: Range<usize>,
-    posn_offsets: Range<usize>,
-    posn_blob: Range<usize>,
+    posn_count: usize,
+    posn_block_offs: Range<usize>,
+    posn_body: Range<usize>,
+    posn_cache: OnceLock<(Vec<u32>, String)>,
     /// Class-compressed segmenter rules, when present.
     segb: Option<Segb>,
     collocations: Option<Set<SectionBytes>>,
@@ -785,13 +995,15 @@ impl Dictionary {
                 .cloned()
                 .ok_or_else(|| format_err(format!("missing section {}", String::from_utf8_lossy(&tag))))
         };
-        let keys_range = get(TAG_KEYS)?;
+        let keys_sec = get(TAG_KEYS)?;
         let posp_sec = get(TAG_POSP)?;
-        let entries = get(TAG_ENTR)?;
+        let entr_sec = get(TAG_ENTR)?;
         let strs_sec = get(TAG_STRS)?;
         let conn_sec = get(TAG_CONN)?;
         let posc_sec = get(TAG_POSC)?;
         let posn_sec = get(TAG_POSN)?;
+
+        let keys = KeysTrie::parse(b, keys_sec.start, keys_sec.end)?;
 
         if posp_sec.len() < 4 {
             return Err(format_err("pos pair section size"));
@@ -801,33 +1013,15 @@ impl Dictionary {
         if posp_expected != Some(posp_sec.len()) {
             return Err(format_err("pos pair section size"));
         }
-        let entry_layout = EntryLayout::parse(&b[entries.clone()])?;
-        let entries = entries.start + ENTR_HEADER..entries.end;
-        if strs_sec.len() < 8 {
-            return Err(format_err("string section size"));
+
+        let entr = EntrySection::parse(b, entr_sec.start, entr_sec.end)?;
+        if entr.key_count != keys.len() {
+            return Err(format_err("entry key_count does not match keys section"));
         }
-        let str_one_byte = read_u32(b, strs_sec.start) as usize;
-        let code_count = read_u32(b, strs_sec.start + 4) as usize;
-        let codes_end = code_count
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(strs_sec.start + 8))
-            .filter(|&e| e <= strs_sec.end)
-            .ok_or_else(|| format_err("string code table size"))?;
-        if str_one_byte > 256 {
-            return Err(format_err("string code table size"));
-        }
-        let str_codes = strs_sec.start + 8..codes_end;
-        if b[str_codes.clone()]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|c| char::from_u32(u32::from_le_bytes(*c)).is_none())
-        {
-            return Err(format_err("invalid char in string code table"));
-        }
-        let strings = codes_end..strs_sec.end;
+        let strs = StringPool::parse(b, strs_sec.start, strs_sec.end)?;
         let conn = ConnectionView::parse(b, conn_sec)?;
         let conn_size = conn.size();
+
         if posc_sec.len() < 4 {
             return Err(format_err("pos class section size"));
         }
@@ -835,12 +1029,14 @@ impl Dictionary {
         if posc_sec.len() != 4 + posc_count {
             return Err(format_err("pos class section size"));
         }
+
         if posn_sec.len() < 4 {
             return Err(format_err("pos name section size"));
         }
         let posn_count = read_u32(b, posn_sec.start) as usize;
-        let offsets_end = posn_sec.start + 4 + (posn_count + 1) * 4;
-        if offsets_end > posn_sec.end || posn_count != posc_count {
+        let posn_blocks = posn_count.div_ceil(POSN_BLOCK);
+        let posn_offs_end = posn_sec.start + 4 + (posn_blocks + 1) * 4;
+        if posn_offs_end > posn_sec.end || posn_count != posc_count {
             return Err(format_err("pos name section size"));
         }
 
@@ -917,24 +1113,17 @@ impl Dictionary {
             .as_ref()
             .map_or([0u64; 16], build_collocation_first_char_filter);
 
-        let keys = Map::new(SectionBytes {
-            data: Arc::clone(&data),
-            range: keys_range,
-        })?;
-        let kana_roots = build_kana_roots(&keys);
         Ok(Dictionary {
             keys,
-            kana_roots,
             posp: posp_sec.start + 4..posp_sec.end,
-            entries,
-            entry_layout,
-            strings,
-            str_codes,
-            str_one_byte,
+            entr,
+            strs,
             conn,
             posc: posc_sec.start + 4..posc_sec.end,
-            posn_offsets: posn_sec.start + 4..offsets_end,
-            posn_blob: offsets_end..posn_sec.end,
+            posn_count,
+            posn_block_offs: posn_sec.start + 4..posn_offs_end,
+            posn_body: posn_offs_end..posn_sec.end,
+            posn_cache: OnceLock::new(),
             segb,
             collocations,
             coll_first_chars,
@@ -951,25 +1140,9 @@ impl Dictionary {
     /// The packed entry records.
     #[inline]
     pub fn entry_table(&self) -> EntryTable<'_> {
-        let l = self.entry_layout;
         EntryTable {
-            records: &self.bytes()[self.entries.clone()],
-            count: l.count,
-            size: l.size,
-            off_bits: l.off_bits,
-            pair_bits: l.pair_bits,
-            cost_bits: l.cost_bits,
-            cost_bias: l.cost_bias,
-        }
-    }
-
-    #[inline]
-    fn pool(&self) -> Pool<'_> {
-        let b = self.bytes();
-        Pool {
-            one_byte: self.str_one_byte,
-            codes: &b[self.str_codes.clone()],
-            bytes: &b[self.strings.clone()],
+            bytes: self.bytes(),
+            sec: &self.entr,
         }
     }
 
@@ -984,7 +1157,7 @@ impl Dictionary {
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entry_table().len()
+        self.entr.entry_count
     }
 
     pub fn key_count(&self) -> usize {
@@ -1132,7 +1305,10 @@ impl Dictionary {
     /// Entry records and the POS pair table (`[lid: u16, rid: u16]`).
     #[inline]
     pub fn entries_and_posp(&self) -> (EntryTable<'_>, &[[u8; 4]]) {
-        (self.entry_table(), self.bytes()[self.posp.clone()].as_chunks::<4>().0)
+        (
+            self.entry_table(),
+            self.bytes()[self.posp.clone()].as_chunks::<4>().0,
+        )
     }
 
     #[inline]
@@ -1144,27 +1320,77 @@ impl Dictionary {
         PosClass::from_u8(self.bytes()[self.posc.start + i])
     }
 
+    /// Iterates all `(pos_id, pos_name)` pairs without allocating the full name table.
+    pub fn for_each_pos_name(&self, mut f: impl FnMut(u16, &str)) {
+        let b = self.bytes();
+        let body = &b[self.posn_body.clone()];
+        let num_blocks = self.posn_count.div_ceil(POSN_BLOCK);
+        let mut buf = String::with_capacity(64);
+        for blk in 0..num_blocks {
+            let start = read_u32(b, self.posn_block_offs.start + blk * 4) as usize;
+            let end = read_u32(b, self.posn_block_offs.start + (blk + 1) * 4) as usize;
+            let mut at = start;
+            let count_in_blk = (self.posn_count - blk * POSN_BLOCK).min(POSN_BLOCK);
+            for j in 0..count_in_blk {
+                if at + 2 > end || end > body.len() {
+                    break;
+                }
+                let lcp = body[at] as usize;
+                let mut rem_len = body[at + 1] as usize;
+                at += 2;
+                if rem_len == 255 {
+                    if at + 2 > end {
+                        break;
+                    }
+                    rem_len = read_u16(body, at) as usize;
+                    at += 2;
+                }
+                if at + rem_len > end {
+                    break;
+                }
+                if lcp <= buf.len() && buf.is_char_boundary(lcp) {
+                    buf.truncate(lcp);
+                } else {
+                    buf.clear();
+                }
+                if let Ok(s) = std::str::from_utf8(&body[at..at + rem_len]) {
+                    buf.push_str(s);
+                }
+                at += rem_len;
+                f((blk * POSN_BLOCK + j) as u16, &buf);
+            }
+        }
+    }
+
     pub fn pos_name(&self, id: u16) -> &str {
         let i = id as usize;
-        if i >= self.pos_count() {
+        if i >= self.posn_count {
             return "";
         }
-        let b = self.bytes();
-        let start = read_u32(b, self.posn_offsets.start + i * 4) as usize;
-        let end = read_u32(b, self.posn_offsets.start + (i + 1) * 4) as usize;
-        let blob = &b[self.posn_blob.clone()];
-        if start > end || end > blob.len() {
-            return "";
-        }
-        std::str::from_utf8(&blob[start..end]).unwrap_or("")
+        let (offsets, blob) = self.posn_cache.get_or_init(|| {
+            let mut offsets = Vec::with_capacity(self.posn_count + 1);
+            let mut blob = String::new();
+            offsets.push(0);
+            self.for_each_pos_name(|_, name| {
+                blob.push_str(name);
+                offsets.push(blob.len() as u32);
+            });
+            (offsets, blob)
+        });
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        &blob[start..end]
     }
 
     /// First POS id whose name starts with `prefix`.
     pub fn find_pos(&self, prefix: &str) -> Option<u16> {
-        (0..self.pos_count()).find_map(|i| {
-            let id = i as u16;
-            self.pos_name(id).starts_with(prefix).then_some(id)
-        })
+        let mut found = None;
+        self.for_each_pos_name(|id, name| {
+            if found.is_none() && name.starts_with(prefix) {
+                found = Some(id);
+            }
+        });
+        found
     }
 
     #[inline(always)]
@@ -1182,78 +1408,42 @@ impl Dictionary {
         self.entry_table().group(first as usize).count() as u32
     }
 
-    pub fn token<'a>(&'a self, reading: &'a str, index: u32) -> Option<Token<'a>> {
-        let (pair_idx, cost, tail) = self.entry_table().get(index as usize)?;
+    fn decode_token<'a>(&'a self, reading: &'a str, idx: u32, pair_idx: u16, cost: i16, tail: u32) -> Token<'a> {
         let (lid, rid) = self.pos_pair(pair_idx as usize);
         let kind = (tail >> 29) & 0x3;
         let surface = match kind {
-            KIND_STORED => {
-                let mut s: String = self.pool().chars(str_off(tail)).collect();
-                s.push_str(reading_suffix(reading, tail));
-                Cow::Owned(s)
-            }
             KIND_READING => Cow::Borrowed(reading),
             KIND_KATAKANA => Cow::Owned(hiragana_to_katakana(reading)),
+            KIND_STORED => {
+                let mut s = String::new();
+                self.push_entry_surface(reading, tail, &mut s);
+                Cow::Owned(s)
+            }
             _ => Cow::Borrowed(""),
         };
-        Some(Token {
-            index,
+        Token {
+            index: idx,
             lid,
             rid,
             cost,
             surface,
-        })
+        }
     }
 
     pub fn tokens<'a>(&'a self, reading: &'a str, first: u32, count: u32) -> impl Iterator<Item = Token<'a>> + 'a {
-        (first..first.saturating_add(count)).filter_map(move |i| self.token(reading, i))
+        self.entry_table()
+            .group(first as usize)
+            .take(count as usize)
+            .enumerate()
+            .map(move |(off, (pair_idx, cost, tail))| {
+                self.decode_token(reading, first.wrapping_add(off as u32), pair_idx, cost, tail)
+            })
     }
 
-    /// Exact lookup returning the first entry index of `reading`'s group.
+    /// Exact lookup returning the group handle (`key_id`) of `reading`.
     #[inline]
     pub fn lookup_group(&self, reading: &str) -> Option<u32> {
-        self.keys.get(reading).map(|v| v as u32)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fill_kana2(
-        &self,
-        kr: KanaRoot,
-        b3: u8,
-        b4: u8,
-        b5: u8,
-        slot: &mut Kana2Entry,
-    ) -> Kana2Entry {
-        let fst = self.keys.as_fst();
-        let mut node = fst.node(kr.addr);
-        let mut out = Output::new(kr.out);
-        for byte in [b3, b4, b5] {
-            let Some(ti) = node.find_input(byte) else {
-                let dead = Kana2Entry {
-                    addr: KANA2_DEAD,
-                    out: 0,
-                    final_first: u32::MAX,
-                };
-                *slot = dead;
-                return dead;
-            };
-            let t = node.transition(ti);
-            out = out.cat(t.out);
-            node = fst.node(t.addr);
-        }
-        let final_first = if node.is_final() {
-            out.cat(node.final_output()).value() as u32
-        } else {
-            u32::MAX
-        };
-        let entry = Kana2Entry {
-            addr: node.addr() as u32,
-            out: out.value() as u32,
-            final_first,
-        };
-        *slot = entry;
-        entry
+        self.keys.get(self.bytes(), reading)
     }
 
     /// Like [`Self::for_each_prefix_group`], accelerated by a lazy 2-hiragana-char jump table.
@@ -1262,143 +1452,49 @@ impl Dictionary {
         &self,
         input: &str,
         cache: &mut Kana2Cache,
-        mut f: impl FnMut(usize, u32),
+        f: impl FnMut(usize, u32),
     ) {
-        let fst = self.keys.as_fst();
-        let bytes = input.as_bytes();
-        let (mut node, mut out, start_idx) = if bytes.len() >= 3
-            && bytes[0] == 0xE3
-            && (0x81..=0x83).contains(&bytes[1])
-        {
-            let idx1 = ((bytes[1] - 0x81) as usize) * 64 + ((bytes[2] & 0x3F) as usize);
-            let kr = self.kana_roots[idx1];
-            if kr.addr == KANA_DEAD {
-                return;
-            }
-            if kr.final_first != u32::MAX {
-                f(3, kr.final_first);
-            }
-            if bytes.len() == 3 {
-                return;
-            }
-            if idx1 < KANA2_DIM
-                && bytes.len() >= 6
-                && bytes[3] == 0xE3
-                && (bytes[4] == 0x81 || (bytes[4] == 0x82 && bytes[5] < 0xA0))
-                && cache.entries.len() == KANA2_LEN
-                && self.keys.as_fst().as_bytes().len() < (u32::MAX as usize)
-            {
-                let idx2 = ((bytes[4] - 0x81) as usize) * 64 + ((bytes[5] & 0x3F) as usize);
-                let slot_idx = idx1 * KANA2_DIM + idx2;
-                let mut e = cache.entries[slot_idx];
-                if e.addr == KANA2_UNCACHED {
-                    e = self.fill_kana2(kr, bytes[3], bytes[4], bytes[5], &mut cache.entries[slot_idx]);
-                }
-                if e.addr == KANA2_DEAD {
-                    return;
-                }
-                if e.final_first != u32::MAX {
-                    f(6, e.final_first);
-                }
-                if bytes.len() == 6 {
-                    return;
-                }
-                (fst.node(e.addr as usize), Output::new(u64::from(e.out)), 6usize)
-            } else {
-                (fst.node(kr.addr), Output::new(kr.out), 3usize)
-            }
-        } else {
-            (fst.root(), Output::zero(), 0usize)
-        };
-        for (off, &byte) in bytes[start_idx..].iter().enumerate() {
-            let Some(ti) = node.find_input(byte) else {
-                break;
-            };
-            let t = node.transition(ti);
-            out = out.cat(t.out);
-            node = fst.node(t.addr);
-            if node.is_final() {
-                let end = start_idx + off + 1;
-                if input.is_char_boundary(end) {
-                    let first = out.cat(node.final_output()).value() as u32;
-                    f(end, first);
-                }
-            }
-        }
+        self.keys.for_each_prefix_cached(self.bytes(), input, cache, f);
     }
 
-    /// Calls `f(byte_len, first_entry_index)` for each reading that is a prefix of `input`.
+    /// Calls `f(byte_len, group_id)` for each reading that is a prefix of `input`.
     #[inline]
-    pub fn for_each_prefix_group(&self, input: &str, mut f: impl FnMut(usize, u32)) {
-        let fst = self.keys.as_fst();
-        let bytes = input.as_bytes();
-        let (mut node, mut out, start_idx) = if bytes.len() >= 3
-            && bytes[0] == 0xE3
-            && (0x81..=0x83).contains(&bytes[1])
-        {
-            let idx = ((bytes[1] - 0x81) as usize) * 64 + ((bytes[2] & 0x3F) as usize);
-            let kr = self.kana_roots[idx];
-            if kr.addr == KANA_DEAD {
-                return;
-            }
-            if kr.final_first != u32::MAX {
-                f(3, kr.final_first);
-            }
-            if bytes.len() == 3 {
-                return;
-            }
-            (fst.node(kr.addr), Output::new(kr.out), 3usize)
-        } else {
-            (fst.root(), Output::zero(), 0usize)
-        };
-        for (off, &byte) in bytes[start_idx..].iter().enumerate() {
-            let Some(ti) = node.find_input(byte) else {
-                break;
-            };
-            let t = node.transition(ti);
-            out = out.cat(t.out);
-            node = fst.node(t.addr);
-            if node.is_final() {
-                let end = start_idx + off + 1;
-                if input.is_char_boundary(end) {
-                    let first = out.cat(node.final_output()).value() as u32;
-                    f(end, first);
-                }
-            }
-        }
+    pub fn for_each_prefix_group(&self, input: &str, f: impl FnMut(usize, u32)) {
+        self.keys.for_each_prefix(self.bytes(), input, f);
     }
 
-    /// Iterates raw `(pair_idx, cost, tail)` in the group starting at `first` without reading `POSP`.
+    /// Iterates raw `(pair_idx, cost, tail)` in the group `first` without reading `POSP`.
     #[inline]
-    pub fn for_each_group_raw(&self, first: u32, mut f: impl FnMut(u16, i16, u32)) {
-        for (pair_idx, cost, tail) in self.entry_table().group(first as usize) {
-            f(pair_idx, cost, tail);
-        }
+    pub fn for_each_group_raw(&self, first: u32, f: impl FnMut(u16, i16, u32)) {
+        self.entry_table().for_each_in_group(first as usize, f);
     }
 
-    /// Iterates `(cost, tail)` for `KIND_STORED` entries in the group starting at `first` without reading `POSP`.
+    /// Iterates `(cost, tail)` for `KIND_STORED` entries in the group `first` without reading `POSP`.
     #[inline]
     pub fn for_each_group_stored(&self, first: u32, mut f: impl FnMut(i16, u32)) {
-        for (_, cost, tail) in self.entry_table().group(first as usize) {
+        self.entry_table().for_each_in_group(first as usize, |_, cost, tail| {
             if ((tail >> 29) & 0x3) == KIND_STORED {
                 f(cost, tail);
             }
-        }
+        });
     }
 
-    /// Iterates entries in the group starting at `first` without decoding their surfaces.
+    /// Iterates entries in the group `first` without decoding their surfaces.
     #[inline]
     pub fn for_each_group_entry(&self, first: u32, mut f: impl FnMut(EntryMeta)) {
-        for (idx, (pair_idx, cost, tail)) in (first..).zip(self.entry_table().group(first as usize)) {
-            let (lid, rid) = self.pos_pair(pair_idx as usize);
-            f(EntryMeta {
-                index: idx,
-                lid,
-                rid,
-                cost,
-                tail,
+        let mut off = 0u32;
+        self.entry_table()
+            .for_each_in_group(first as usize, |pair_idx, cost, tail| {
+                let (lid, rid) = self.pos_pair(pair_idx as usize);
+                f(EntryMeta {
+                    index: first.wrapping_add(off),
+                    lid,
+                    rid,
+                    cost,
+                    tail,
+                });
+                off += 1;
             });
-        }
     }
 
     /// Appends the decoded surface of an entry (given its `reading` and `tail`) to `out`.
@@ -1407,8 +1503,30 @@ impl Dictionary {
         let kind = (tail >> 29) & 0x3;
         match kind {
             KIND_STORED => {
-                out.extend(self.pool().chars(str_off(tail)));
-                out.push_str(reading_suffix(reading, tail));
+                let pfx = ((tail >> PFX_SHIFT) & 0x7) as usize;
+                let sfx = ((tail >> SFX_SHIFT) & 0xF) as usize;
+                let pk = ((tail >> PK_SHIFT) & 1) != 0;
+                let sk = ((tail >> SK_SHIFT) & 1) != 0;
+                if pfx > 0 {
+                    let ps = reading_prefix_slice(reading, pfx);
+                    if pk {
+                        hiragana_to_katakana_into(ps, out);
+                    } else {
+                        out.push_str(ps);
+                    }
+                }
+                let str_id = (tail & STR_ID_MASK) as usize;
+                if str_id > 0 {
+                    self.strs.push_into(self.bytes(), str_id - 1, out);
+                }
+                if sfx > 0 {
+                    let ss = reading_suffix_slice(reading, sfx);
+                    if sk {
+                        hiragana_to_katakana_into(ss, out);
+                    } else {
+                        out.push_str(ss);
+                    }
+                }
             }
             KIND_READING => out.push_str(reading),
             KIND_KATAKANA => hiragana_to_katakana_into(reading, out),
@@ -1416,7 +1534,7 @@ impl Dictionary {
         }
     }
 
-    /// Checks whether an entry's surface equals `target` without allocating.
+    /// Checks whether an entry's surface equals `target` without allocating a full surface when possible.
     #[inline]
     pub fn entry_surface_eq(&self, reading: &str, tail: u32, target: &str) -> bool {
         let kind = (tail >> 29) & 0x3;
@@ -1434,27 +1552,88 @@ impl Dictionary {
                 }
             }
             KIND_STORED => {
-                let suffix = reading_suffix(reading, tail);
-                let Some(head) = target.strip_suffix(suffix) else {
-                    return false;
-                };
-                self.pool().chars(str_off(tail)).eq(head.chars())
+                let pfx = ((tail >> PFX_SHIFT) & 0x7) as usize;
+                let sfx = ((tail >> SFX_SHIFT) & 0xF) as usize;
+                let pk = ((tail >> PK_SHIFT) & 1) != 0;
+                let sk = ((tail >> SK_SHIFT) & 1) != 0;
+
+                let mut rem = target;
+                if pfx > 0 {
+                    let ps = reading_prefix_slice(reading, pfx);
+                    if pk {
+                        let mut tc = rem.char_indices();
+                        for pc in ps.chars().map(hiragana_char_to_katakana) {
+                            match tc.next() {
+                                Some((_, c)) if c == pc => {}
+                                _ => return false,
+                            }
+                        }
+                        rem = match tc.next() {
+                            Some((i, _)) => &rem[i..],
+                            None => "",
+                        };
+                    } else {
+                        let Some(rest) = rem.strip_prefix(ps) else {
+                            return false;
+                        };
+                        rem = rest;
+                    }
+                }
+                if sfx > 0 {
+                    let ss = reading_suffix_slice(reading, sfx);
+                    if sk {
+                        let mut tc = rem.char_indices().rev();
+                        let mut cut = rem.len();
+                        for sc in ss.chars().rev().map(hiragana_char_to_katakana) {
+                            match tc.next() {
+                                Some((i, c)) if c == sc => cut = i,
+                                _ => return false,
+                            }
+                        }
+                        rem = &rem[..cut];
+                    } else {
+                        let Some(head) = rem.strip_suffix(ss) else {
+                            return false;
+                        };
+                        rem = head;
+                    }
+                }
+                let str_id = (tail & STR_ID_MASK) as usize;
+                if str_id == 0 {
+                    rem.is_empty()
+                } else {
+                    self.strs.eq_str(self.bytes(), str_id - 1, rem)
+                }
             }
             _ => target.is_empty(),
         }
     }
 
-    /// Checks whether an entry's surface contains any ASCII digit (`'0'..='9'`) without allocating.
+    /// Checks whether an entry's surface contains any ASCII digit (`'0'..='9'`).
     #[inline]
     pub fn entry_surface_has_ascii_digit(&self, reading: &str, tail: u32) -> bool {
         let kind = (tail >> 29) & 0x3;
         match kind {
             KIND_READING | KIND_KATAKANA => reading.bytes().any(|b| b.is_ascii_digit()),
             KIND_STORED => {
-                if reading_suffix(reading, tail).bytes().any(|b| b.is_ascii_digit()) {
+                let pfx = ((tail >> PFX_SHIFT) & 0x7) as usize;
+                if pfx > 0
+                    && reading_prefix_slice(reading, pfx)
+                        .bytes()
+                        .any(|b| b.is_ascii_digit())
+                {
                     return true;
                 }
-                self.pool().chars(str_off(tail)).any(|c| c.is_ascii_digit())
+                let sfx = ((tail >> SFX_SHIFT) & 0xF) as usize;
+                if sfx > 0
+                    && reading_suffix_slice(reading, sfx)
+                        .bytes()
+                        .any(|b| b.is_ascii_digit())
+                {
+                    return true;
+                }
+                let str_id = (tail & STR_ID_MASK) as usize;
+                str_id > 0 && self.strs.has_ascii_digit(self.bytes(), str_id - 1)
             }
             _ => false,
         }
@@ -1462,9 +1641,8 @@ impl Dictionary {
 
     /// Exact lookup of a reading. Tokens are sorted by cost ascending.
     pub fn lookup<'a>(&'a self, reading: &'a str) -> Vec<Token<'a>> {
-        match self.keys.get(reading) {
-            Some(v) => {
-                let first = v as u32;
+        match self.lookup_group(reading) {
+            Some(first) => {
                 let count = self.group_count(first);
                 self.tokens(reading, first, count).collect()
             }
@@ -1474,53 +1652,25 @@ impl Dictionary {
 
     /// All readings that are a prefix of `input` (shortest first).
     pub fn common_prefix_search(&self, input: &str) -> Vec<PrefixMatch> {
-        let fst = self.keys.as_fst();
-        let mut node = fst.root();
-        let mut out = Output::zero();
         let mut found = Vec::new();
-        for (i, &byte) in input.as_bytes().iter().enumerate() {
-            let Some(ti) = node.find_input(byte) else {
-                break;
-            };
-            let t = node.transition(ti);
-            out = out.cat(t.out);
-            node = fst.node(t.addr);
-            if node.is_final() && input.is_char_boundary(i + 1) {
-                let first = out.cat(node.final_output()).value() as u32;
-                let count = self.group_count(first);
-                found.push(PrefixMatch {
-                    len: i + 1,
-                    first,
-                    count,
-                });
-            }
-        }
+        self.for_each_prefix_group(input, |len, first| {
+            let count = self.group_count(first);
+            found.push(PrefixMatch { len, first, count });
+        });
         found
     }
 
     /// Readings starting with `prefix`, in byte order, at most `limit`.
     pub fn predictive_search(&self, prefix: &str, limit: usize) -> Vec<(String, PrefixMatch)> {
-        let aut = Str::new(prefix).starts_with();
-        let mut stream = self.keys.search(aut).into_stream();
-        let mut found = Vec::new();
-        while let Some((key, v)) = stream.next() {
-            if found.len() >= limit {
-                break;
-            }
-            let reading = String::from_utf8_lossy(key).into_owned();
-            let len = reading.len();
-            let first = v as u32;
-            let count = self.group_count(first);
-            found.push((
-                reading,
-                PrefixMatch {
-                    len,
-                    first,
-                    count,
-                },
-            ));
-        }
-        found
+        self.keys
+            .predictive_search(self.bytes(), prefix, limit)
+            .into_iter()
+            .map(|(reading, first)| {
+                let len = reading.len();
+                let count = self.group_count(first);
+                (reading, PrefixMatch { len, first, count })
+            })
+            .collect()
     }
 }
 
@@ -1591,92 +1741,411 @@ impl DictionaryBuilder {
         }
         // Drop exact duplicates (keeping the lowest cost), then order by reading and cost.
         entries.par_sort_unstable_by(|a, b| {
-            (&a.reading, &a.surface, a.lid, a.rid, a.cost).cmp(&(&b.reading, &b.surface, b.lid, b.rid, b.cost))
+            (&a.reading, &a.surface, a.lid, a.rid, a.cost).cmp(&(
+                &b.reading, &b.surface, b.lid, b.rid, b.cost,
+            ))
         });
-        entries.dedup_by(|b, a| a.reading == b.reading && a.surface == b.surface && a.lid == b.lid && a.rid == b.rid);
+        entries.dedup_by(|b, a| {
+            a.reading == b.reading && a.surface == b.surface && a.lid == b.lid && a.rid == b.rid
+        });
         entries.par_sort_by(|a, b| (&a.reading, a.cost, &a.surface).cmp(&(&b.reading, b.cost, &b.surface)));
         if entries.len() > u32::MAX as usize {
             return Err(format_err("too many entries"));
         }
 
-        // POS pairs, string pool, and entry records.
-        let mut pos_pairs: Vec<(u16, u16)> = Vec::new();
-        let mut pos_pair_map: HashMap<(u16, u16), u16> = HashMap::new();
-        // Surface split per entry: (kind, pool head, shared reading-suffix chars).
-        let splits: Vec<(u32, &str, usize)> = entries
+        // 1. Collect sorted unique readings & their entry ranges, and build KEYS trie.
+        let mut reading_ranges: Vec<Range<usize>> = Vec::new();
+        let mut readings: Vec<&str> = Vec::new();
+        let mut i = 0usize;
+        while i < entries.len() {
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].reading == entries[i].reading {
+                j += 1;
+            }
+            readings.push(entries[i].reading.as_str());
+            reading_ranges.push(i..j);
+            i = j;
+        }
+        let (keys_bytes, bfs_order) = keys::build(&readings)?;
+        let key_count = readings.len();
+
+        // 2. Sort POS pairs by frequency descending so frequent pairs get tiny Huffman codes.
+        let mut pair_freq: HashMap<(u16, u16), u64> = HashMap::new();
+        for e in &entries {
+            *pair_freq.entry((e.lid, e.rid)).or_default() += 1;
+        }
+        let mut pair_list: Vec<((u16, u16), u64)> = pair_freq.into_iter().collect();
+        pair_list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        if pair_list.len() > u16::MAX as usize {
+            return Err(format_err("too many (lid, rid) pairs"));
+        }
+        let pos_pairs: Vec<(u16, u16)> = pair_list.iter().map(|&(p, _)| p).collect();
+        let pos_pair_map: HashMap<(u16, u16), u16> = pos_pairs
             .iter()
-            .map(|e| {
-                if e.surface == e.reading {
-                    (KIND_READING, "", 0)
-                } else if e.surface == hiragana_to_katakana(&e.reading) {
-                    (KIND_KATAKANA, "", 0)
-                } else {
-                    let sfx = shared_suffix_chars(&e.surface, &e.reading);
-                    let head = match sfx.checked_sub(1) {
-                        Some(k) => e.surface.char_indices().rev().nth(k).map_or("", |(i, _)| &e.surface[..i]),
-                        None => e.surface.as_str(),
-                    };
-                    (KIND_STORED, head, sfx)
+            .enumerate()
+            .map(|(idx, &p)| (p, idx as u16))
+            .collect();
+
+        // 3. Split surfaces into (kind, middle, pfx, sfx, pk, sk) and classify MULTI vs ONCE.
+        let splits: Vec<(u32, &str, u8, u8, bool, bool)> = entries
+            .iter()
+            .map(|e| split_surface(&e.reading, &e.surface))
+            .collect();
+        // Count non-consecutive-duplicate references per string across reading groups
+        // (consecutive duplicates in the same group reuse `SUB_SAME_STR` for free).
+        let mut head_refs: HashMap<&str, u64> = HashMap::new();
+        for &orig_k in &bfs_order {
+            let range = &reading_ranges[orig_k];
+            let mut prev_head: Option<&str> = None;
+            for idx in range.clone() {
+                let s = splits[idx];
+                if s.0 == KIND_STORED && !s.1.is_empty() && prev_head != Some(s.1) {
+                    *head_refs.entry(s.1).or_default() += 1;
+                    prev_head = Some(s.1);
                 }
+            }
+        }
+        // Put a string in MULTI only when sharing it saves bits over duplicating it in ONCE
+        // (for small dictionaries, pointer width <= 10 bits so every f >= 2 wins; for large
+        // dictionaries, short low-frequency strings cost fewer total bits in ONCE).
+        let large_pool = head_refs.len() > HOT0_MULTI_CAP;
+        let mut multi_with_freq: Vec<(&str, u64)> = head_refs
+            .iter()
+            .filter_map(|(&h, &f)| {
+                if f < 2 {
+                    return None;
+                }
+                if !large_pool {
+                    return Some((h, f));
+                }
+                let char_len = h.chars().count() as u64;
+                let worth_multi = 10 * char_len * (f - 1) > 15 * f || f >= 20;
+                worth_multi.then_some((h, f))
             })
             .collect();
-        let mut unique_heads: Vec<&str> = splits.iter().filter(|s| s.0 == KIND_STORED).map(|s| s.1).collect();
-        unique_heads.sort_unstable();
-        unique_heads.dedup();
-        let (one_byte, code_chars) = build_char_codes(unique_heads.iter().copied())?;
-        let code_of: HashMap<char, usize> = code_chars.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-        let mut strings: Vec<u8> = Vec::new();
-        let mut string_offsets: HashMap<&str, u32> = HashMap::new();
-        let mut records: Vec<(u16, i16, u64, u64, bool)> = Vec::with_capacity(entries.len());
-        for (idx, e) in entries.iter().enumerate() {
-            let pair = (e.lid, e.rid);
-            let pair_idx = match pos_pair_map.get(&pair) {
-                Some(&p) => p,
-                None => {
-                    let p = u16::try_from(pos_pairs.len())
-                        .map_err(|_| format_err("too many (lid, rid) pairs"))?;
-                    pos_pairs.push(pair);
-                    pos_pair_map.insert(pair, p);
-                    p
-                }
-            };
+        multi_with_freq.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let hot0_count = multi_with_freq.len().min(HOT0_MULTI_CAP);
+        let hot1_end = multi_with_freq.len().min(HOT0_MULTI_CAP + HOT1_MULTI_CAP);
+        let mut hot0_strs: Vec<&str> = multi_with_freq[..hot0_count].iter().map(|&(h, _)| h).collect();
+        let mut hot1_strs: Vec<&str> = multi_with_freq[hot0_count..hot1_end]
+            .iter()
+            .map(|&(h, _)| h)
+            .collect();
+        let mut cold_strs: Vec<&str> = multi_with_freq[hot1_end..].iter().map(|&(h, _)| h).collect();
+        hot0_strs.sort_unstable();
+        hot1_strs.sort_unstable();
+        cold_strs.sort_unstable();
+        let mut multi_strs: Vec<&str> = Vec::with_capacity(multi_with_freq.len());
+        multi_strs.extend_from_slice(&hot0_strs);
+        multi_strs.extend_from_slice(&hot1_strs);
+        multi_strs.extend_from_slice(&cold_strs);
+        let multi_map: HashMap<&str, u32> = multi_strs
+            .iter()
+            .enumerate()
+            .map(|(idx, &s)| (s, idx as u32))
+            .collect();
 
-            let (kind, head, sfx) = splits[idx];
-            let (kind, off) = if kind != KIND_STORED {
-                (kind, 0u32)
-            } else {
-                let o = match string_offsets.get(head) {
-                    Some(&o) => o,
-                    None => {
-                        if strings.len() > MAX_STR_OFFSET {
-                            return Err(format_err("string pool too large"));
+        // 4. Traverse groups in `bfs_order` (`key_id` order) to collect ONCE strings,
+        //    pair base costs, and Huffman symbol frequencies for ENTR.
+        let mut once_strs: Vec<&str> = Vec::new();
+        let mut once_per_group: Vec<usize> = Vec::with_capacity(key_count);
+        let mut first_costs_by_pair: Vec<Vec<i16>> = vec![Vec::new(); PAIR_BASE_CAP + 1];
+
+        for &orig_k in &bfs_order {
+            let range = &reading_ranges[orig_k];
+            let first_e = &entries[range.start];
+            let first_pair = pos_pair_map[&(first_e.lid, first_e.rid)] as usize;
+            first_costs_by_pair[first_pair.min(PAIR_BASE_CAP)].push(first_e.cost);
+            let mut n_once = 0usize;
+            let mut prev_head: Option<&str> = None;
+            for idx in range.clone() {
+                let s = splits[idx];
+                if s.0 == KIND_STORED && !s.1.is_empty() && prev_head != Some(s.1) {
+                    prev_head = Some(s.1);
+                    if !multi_map.contains_key(s.1) {
+                        once_strs.push(s.1);
+                        n_once += 1;
+                    }
+                }
+            }
+            once_per_group.push(n_once);
+        }
+
+        if multi_strs.len() + once_strs.len() > STR_ID_MASK as usize {
+            return Err(format_err("string pool exceeds 20-bit id limit"));
+        }
+
+        // Compute median cost_first for top 256 pairs + global median.
+        let mut all_first_costs: Vec<i16> = first_costs_by_pair.iter().flatten().copied().collect();
+        all_first_costs.sort_unstable();
+        let global_med = if all_first_costs.is_empty() {
+            0i16
+        } else {
+            all_first_costs[all_first_costs.len() / 2]
+        };
+        let mut pair_base_cost = vec![global_med; PAIR_BASE_CAP + 1];
+        for (p, cs) in first_costs_by_pair.iter_mut().enumerate().take(PAIR_BASE_CAP) {
+            if !cs.is_empty() {
+                cs.sort_unstable();
+                pair_base_cost[p] = cs[cs.len() / 2];
+            }
+        }
+
+        // First pass over groups to collect Huffman frequencies and split flag tables.
+        let mut flag_first_map: HashMap<u16, u16> = HashMap::new();
+        let mut flag_first_table: Vec<u16> = Vec::new();
+        let mut flag_first_freqs: Vec<u64> = Vec::new();
+        let mut flag_rest_map: HashMap<u16, u16> = HashMap::new();
+        let mut flag_rest_table: Vec<u16> = Vec::new();
+        let mut flag_rest_freqs: Vec<u64> = Vec::new();
+        let mut pair_freqs = vec![0u64; PAIR_DIRECT_SYMS + 1];
+        let mut cf_freqs = vec![0u64; COST_FIRST_MAX_HI + 1];
+        let mut cd_freqs = vec![0u64; COST_DELTA_SYMS];
+
+        struct PreparedEntry {
+            flag_sym: u16,
+            same_pair: bool,
+            pair: u16,
+            is_first: bool,
+            cost: i16,
+            cost_delta: i32,
+            multi_id: u32,
+            subkind: u16,
+        }
+        let mut prepared: Vec<PreparedEntry> = Vec::with_capacity(entries.len());
+
+        for &orig_k in &bfs_order {
+            let range = &reading_ranges[orig_k];
+            let mut prev_pair = 0u16;
+            let mut prev_cost = 0i32;
+            let mut prev_head: Option<&str> = None;
+
+            for (offset, idx) in range.clone().enumerate() {
+                let is_first = offset == 0;
+                let e = &entries[idx];
+                let (kind, head, pfx, sfx, pk, sk) = splits[idx];
+                let pair = pos_pair_map[&(e.lid, e.rid)];
+                let (subkind, multi_id) = match kind {
+                    KIND_READING => (SUB_READING, 0),
+                    KIND_KATAKANA => (SUB_KATAKANA, 0),
+                    _ if head.is_empty() => (SUB_EMPTY, 0),
+                    _ if prev_head == Some(head) => (SUB_SAME_STR, 0),
+                    _ => {
+                        prev_head = Some(head);
+                        if let Some(&m) = multi_map.get(head) {
+                            if (m as usize) < hot0_count {
+                                (SUB_HOT0_MULTI, m)
+                            } else if (m as usize) < hot1_end {
+                                (SUB_HOT1_MULTI, m)
+                            } else {
+                                (SUB_COLD_MULTI, m)
+                            }
+                        } else {
+                            (SUB_ONCE, 0)
                         }
-                        let o = strings.len() as u32;
-                        encode_pool_string(&mut strings, head, &code_of, one_byte);
-                        string_offsets.insert(head, o);
-                        o
                     }
                 };
-                (KIND_STORED, o | ((sfx as u32) << SFX_SHIFT))
-            };
-
-            let is_last = idx + 1 == entries.len() || entries[idx + 1].reading != e.reading;
-            let code = match kind {
-                KIND_READING => CODE_READING,
-                KIND_KATAKANA => CODE_KATAKANA,
-                _ => u64::from(off >> SFX_SHIFT),
-            };
-            records.push((pair_idx, e.cost, code, u64::from(off & MAX_STR_OFFSET as u32), is_last));
+                let same_pair = !is_first && pair == prev_pair;
+                let f_val = pack_flag(subkind, u16::from(pfx), u16::from(sfx), pk, sk, same_pair);
+                let flag_sym = if is_first {
+                    match flag_first_map.get(&f_val) {
+                        Some(&s) => {
+                            flag_first_freqs[s as usize] += 1;
+                            s
+                        }
+                        None => {
+                            let s = flag_first_table.len() as u16;
+                            flag_first_table.push(f_val);
+                            flag_first_freqs.push(1);
+                            flag_first_map.insert(f_val, s);
+                            s
+                        }
+                    }
+                } else {
+                    match flag_rest_map.get(&f_val) {
+                        Some(&s) => {
+                            flag_rest_freqs[s as usize] += 1;
+                            s
+                        }
+                        None => {
+                            let s = flag_rest_table.len() as u16;
+                            flag_rest_table.push(f_val);
+                            flag_rest_freqs.push(1);
+                            flag_rest_map.insert(f_val, s);
+                            s
+                        }
+                    }
+                };
+                if is_first || !same_pair {
+                    pair_freqs[(pair as usize).min(PAIR_ESC_SYM)] += 1;
+                }
+                let cost_delta = if is_first {
+                    let base = i32::from(pair_base_cost[(pair as usize).min(PAIR_BASE_CAP)]);
+                    let zz = zigzag_encode(i32::from(e.cost) - base);
+                    let hi = (zz >> COST_FIRST_SHIFT) as usize;
+                    cf_freqs[hi.min(COST_FIRST_MAX_HI)] += 1;
+                    0
+                } else {
+                    let d = i32::from(e.cost) - prev_cost;
+                    let cs = if d < 16 {
+                        d as usize
+                    } else {
+                        let b = 32 - (d as u32).leading_zeros();
+                        (16 + (b - 5)) as usize
+                    };
+                    cd_freqs[cs] += 1;
+                    d
+                };
+                prev_pair = pair;
+                prev_cost = i32::from(e.cost);
+                prepared.push(PreparedEntry {
+                    flag_sym,
+                    same_pair,
+                    pair,
+                    is_first,
+                    cost: e.cost,
+                    cost_delta,
+                    multi_id,
+                    subkind,
+                });
+            }
         }
-        let entr = pack_entries(&records, pos_pairs.len())?;
 
-        let mut strs = Vec::with_capacity(8 + code_chars.len() * 4 + strings.len());
-        strs.extend_from_slice(&(one_byte as u32).to_le_bytes());
-        strs.extend_from_slice(&(code_chars.len() as u32).to_le_bytes());
-        for c in &code_chars {
-            strs.extend_from_slice(&(*c as u32).to_le_bytes());
+        let flag_first_huff = HuffEncoder::from_freqs(&flag_first_freqs);
+        let flag_rest_huff = HuffEncoder::from_freqs(&flag_rest_freqs);
+        let pair_huff = HuffEncoder::from_freqs(&pair_freqs);
+        let cf_huff = HuffEncoder::from_freqs(&cf_freqs);
+        let cd_huff = HuffEncoder::from_freqs(&cd_freqs);
+
+        let pair_bits = bits_for(pos_pairs.len().saturating_sub(1) as u64);
+        let hot0_bits = bits_for(hot0_count.saturating_sub(1) as u64);
+        let hot1_count = hot1_end - hot0_count;
+        let hot1_bits = bits_for(hot1_count.saturating_sub(1) as u64);
+        let cold_count = multi_strs.len() - hot1_end;
+        let cold_bits = bits_for(cold_count.saturating_sub(1) as u64);
+
+        // Second pass: encode ENTR bitstream and group bit offsets.
+        let mut ew = BitWriter::with_capacity_bytes(entries.len() * 4);
+        let mut group_bit_offs: Vec<u32> = Vec::with_capacity(key_count + 1);
+        let mut p_cursor = 0usize;
+        for &orig_k in &bfs_order {
+            group_bit_offs.push(ew.bit_len() as u32);
+            let glen = reading_ranges[orig_k].len();
+            for pe in &prepared[p_cursor..p_cursor + glen] {
+                if pe.is_first {
+                    flag_first_huff.write(&mut ew, pe.flag_sym as usize);
+                } else {
+                    flag_rest_huff.write(&mut ew, pe.flag_sym as usize);
+                }
+                if pe.is_first || !pe.same_pair {
+                    if (pe.pair as usize) < PAIR_DIRECT_SYMS {
+                        pair_huff.write(&mut ew, pe.pair as usize);
+                    } else {
+                        pair_huff.write(&mut ew, PAIR_ESC_SYM);
+                        ew.push_bits(u64::from(pe.pair), pair_bits);
+                    }
+                }
+                if pe.is_first {
+                    let base = i32::from(pair_base_cost[(pe.pair as usize).min(PAIR_BASE_CAP)]);
+                    let zz = zigzag_encode(i32::from(pe.cost) - base);
+                    let hi = (zz >> COST_FIRST_SHIFT) as usize;
+                    if hi < COST_FIRST_MAX_HI {
+                        cf_huff.write(&mut ew, hi);
+                        ew.push_bits(u64::from(zz & ((1 << COST_FIRST_SHIFT) - 1)), COST_FIRST_SHIFT);
+                    } else {
+                        cf_huff.write(&mut ew, COST_FIRST_MAX_HI);
+                        ew.push_bits(u64::from(pe.cost as u16), 16);
+                    }
+                } else {
+                    let d = pe.cost_delta;
+                    if d < 16 {
+                        cd_huff.write(&mut ew, d as usize);
+                    } else {
+                        let b = 32 - (d as u32).leading_zeros();
+                        let extra_bits = b - 1;
+                        cd_huff.write(&mut ew, (16 + (b - 5)) as usize);
+                        ew.push_bits((d as u64) & ((1u64 << extra_bits) - 1), extra_bits);
+                    }
+                }
+                if pe.subkind == SUB_HOT0_MULTI {
+                    ew.push_bits(u64::from(pe.multi_id), hot0_bits);
+                } else if pe.subkind == SUB_HOT1_MULTI {
+                    ew.push_bits(u64::from(pe.multi_id - hot0_count as u32), hot1_bits);
+                } else if pe.subkind == SUB_COLD_MULTI {
+                    ew.push_bits(u64::from(pe.multi_id - hot1_end as u32), cold_bits);
+                }
+            }
+            p_cursor += glen;
         }
-        strs.extend_from_slice(&strings);
+        group_bit_offs.push(ew.bit_len() as u32);
+        let (entr_stream, _) = ew.finish();
+
+        // Build Elias-Fano for group_bit_offs and unary bitvector for once_per_group.
+        let ef_bytes = encode_elias_fano_stride(&group_bit_offs, 6);
+        let once_bv_bits = key_count + once_strs.len();
+        let mut once_bv_words = vec![0u64; once_bv_bits.div_ceil(64)];
+        let mut bit_pos = 0usize;
+        for &n_once in &once_per_group {
+            for _ in 0..n_once {
+                once_bv_words[bit_pos >> 6] |= 1u64 << (bit_pos & 63);
+                bit_pos += 1;
+            }
+            bit_pos += 1; // 0-terminator for this group
+        }
+        let once_bv_bytes = encode_bitvec_stride(&once_bv_words, once_bv_bits, false, false, true, 7);
+
+        let ff_t = flag_first_huff.encode_table();
+        let fr_t = flag_rest_huff.encode_table();
+        let ph_t = pair_huff.encode_table();
+        let cf_t = cf_huff.encode_table();
+        let cd_t = cd_huff.encode_table();
+
+        let mut entr = Vec::with_capacity(
+            ENTR_HEADER
+                + flag_first_table.len() * 2
+                + flag_rest_table.len() * 2
+                + pair_base_cost.len() * 2
+                + ff_t.len()
+                + fr_t.len()
+                + ph_t.len()
+                + cf_t.len()
+                + cd_t.len()
+                + ef_bytes.len()
+                + once_bv_bytes.len()
+                + entr_stream.len(),
+        );
+        entr.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        entr.extend_from_slice(&(key_count as u32).to_le_bytes());
+        entr.extend_from_slice(&(multi_strs.len() as u32).to_le_bytes());
+        entr.extend_from_slice(&(hot0_count as u32).to_le_bytes());
+        entr.extend_from_slice(&(hot1_end as u32).to_le_bytes());
+        entr.extend_from_slice(&(entr_stream.len() as u32).to_le_bytes());
+        entr.extend_from_slice(&(flag_first_table.len() as u16).to_le_bytes());
+        entr.extend_from_slice(&(pair_base_cost.len() as u16).to_le_bytes());
+        entr.extend_from_slice(&(COST_FIRST_MAX_HI as u16).to_le_bytes());
+        entr.extend_from_slice(&[pair_bits as u8, hot0_bits as u8, hot1_bits as u8, cold_bits as u8]);
+        entr.extend_from_slice(&(flag_rest_table.len() as u16).to_le_bytes());
+        entr.extend_from_slice(&[0u8; 12]);
+        for &f in &flag_first_table {
+            entr.extend_from_slice(&f.to_le_bytes());
+        }
+        for &f in &flag_rest_table {
+            entr.extend_from_slice(&f.to_le_bytes());
+        }
+        for &c in &pair_base_cost {
+            entr.extend_from_slice(&c.to_le_bytes());
+        }
+        entr.extend_from_slice(&ff_t);
+        entr.extend_from_slice(&fr_t);
+        entr.extend_from_slice(&ph_t);
+        entr.extend_from_slice(&cf_t);
+        entr.extend_from_slice(&cd_t);
+        entr.extend_from_slice(&ef_bytes);
+        entr.extend_from_slice(&once_bv_bytes);
+        entr.extend_from_slice(&entr_stream);
+
+        // 5. Build STRS, POSP, CONN, POSC, POSN, SEGB, COLL, BDRY.
+        let strs = strings::encode(&multi_strs, &once_strs)?;
 
         let mut posp = Vec::with_capacity(4 + pos_pairs.len() * 4);
         posp.extend_from_slice(&(pos_pairs.len() as u32).to_le_bytes());
@@ -1684,19 +2153,6 @@ impl DictionaryBuilder {
             posp.extend_from_slice(&lid.to_le_bytes());
             posp.extend_from_slice(&rid.to_le_bytes());
         }
-
-        // Reading -> first entry index.
-        let mut keys = MapBuilder::memory();
-        let mut i = 0usize;
-        while i < entries.len() {
-            let mut j = i + 1;
-            while j < entries.len() && entries[j].reading == entries[i].reading {
-                j += 1;
-            }
-            keys.insert(entries[i].reading.as_bytes(), i as u64)?;
-            i = j;
-        }
-        let keys = keys.into_inner()?;
 
         if conn.size > u16::MAX as usize {
             return Err(format_err(format!("connection matrix too large: {}", conn.size)));
@@ -1709,15 +2165,7 @@ impl DictionaryBuilder {
             posc.push(PosClass::classify(name) as u8);
         }
 
-        let mut posn = Vec::new();
-        posn.extend_from_slice(&(self.pos_names.len() as u32).to_le_bytes());
-        let mut blob = Vec::new();
-        posn.extend_from_slice(&0u32.to_le_bytes());
-        for name in &self.pos_names {
-            blob.extend_from_slice(name.as_bytes());
-            posn.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-        }
-        posn.extend_from_slice(&blob);
+        let posn = encode_posn(&self.pos_names);
 
         let mut segb = Vec::new();
         if let Some(table) = &self.boundaries {
@@ -1759,7 +2207,7 @@ impl DictionaryBuilder {
         }
 
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
-            (TAG_KEYS, &keys),
+            (TAG_KEYS, &keys_bytes),
             (TAG_POSP, &posp),
             (TAG_ENTR, &entr),
             (TAG_STRS, &strs),
@@ -1801,6 +2249,10 @@ impl DictionaryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn str_off(tail: u32) -> usize {
+        (tail & STR_ID_MASK) as usize
+    }
 
     fn subset() -> Dictionary {
         let mut b = DictionaryBuilder::new();
@@ -1854,8 +2306,8 @@ mod tests {
         assert_eq!(first_surfaces, vec!["点", "天気"]);
     }
 
-    /// Stored surfaces share their pool string when they differ only in a suffix that
-    /// the reading ends with (書く / 書き -> 書), and every accessor sees the full surface.
+    /// Stored surfaces share their pool string when they differ only in a prefix/suffix
+    /// matching the reading (書く / 書き -> 書), and every accessor sees the full surface.
     #[test]
     fn stored_surfaces_share_the_reading_suffix() {
         let words = [
@@ -1867,6 +2319,8 @@ mod tests {
             ("ねこ1", "猫1"),
             ("いっか", "\u{20B9F}か"),
             ("ながいおくりがなのあるごくごくまれなことば", "長いおくりがなのあるごくごくまれなことば"),
+            ("ごーるでんうぃーく", "ゴールデン・ウィーク"),
+            ("てれびをみる", "テレビを見る"),
         ];
         let mut b = DictionaryBuilder::new();
         b.add_entries(
@@ -1913,14 +2367,12 @@ mod tests {
         assert_eq!(offsets[0], offsets[1], "書く and 書き share 書");
     }
 
-    /// More distinct chars than one-byte codes: rare chars get two-byte codes, and a
-    /// corrupt code table is rejected at load.
+    /// Many distinct chars roundtrip cleanly and a corrupt char table is rejected at load.
     #[test]
     fn two_byte_char_codes_roundtrip() {
         let kanji: Vec<char> = (0x4E00u32..0x4E00 + 600).filter_map(char::from_u32).collect();
         let mut entries = Vec::new();
         for (i, pair) in kanji.chunks(2).enumerate() {
-            // Earlier chars repeat more often, so they get the one-byte codes.
             let surface: String = std::iter::repeat_n(pair[0], 1 + (300 - i) / 50).chain([pair[1]]).collect();
             entries.push(RawEntry {
                 reading: format!("か{i:03}"),
@@ -1936,21 +2388,29 @@ mod tests {
         b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
         let bytes = b.build().unwrap();
         let dict = Dictionary::from_bytes(bytes.clone()).unwrap();
-        assert!(dict.str_one_byte < 256, "some codes must be two bytes");
         for e in &entries {
             let tokens = dict.lookup(&e.reading);
             assert_eq!(&*tokens[0].surface, e.surface.as_str(), "{}", e.reading);
         }
 
-        // Corrupt the first code table entry into a surrogate.
+        // Locate STRS section and corrupt the first char table entry into a surrogate.
         let mut bad = bytes;
-        let at = dict.str_codes.start;
+        let sec_count = read_u32(&bad, 12) as usize;
+        let mut strs_off = 0usize;
+        for i in 0..sec_count {
+            let at = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+            if bad[at..at + 4] == TAG_STRS {
+                strs_off = read_u64(&bad, at + 4) as usize;
+                break;
+            }
+        }
+        let at = strs_off + 20; // right after STRS 20-byte header
         bad[at..at + 4].copy_from_slice(&0xD800u32.to_le_bytes());
         assert!(Dictionary::from_bytes(bad).is_err());
     }
 
     /// Packed entry records keep every field: negative costs, many POS pairs, all
-    /// surface kinds and group ends; a truncated ENTR section is rejected.
+    /// surface kinds and group ends; a corrupt ENTR section is rejected.
     #[test]
     fn packed_entries_roundtrip() {
         let mut entries = Vec::new();
@@ -1974,7 +2434,11 @@ mod tests {
         let bytes = b.build().unwrap();
         let dict = Dictionary::from_bytes(bytes.clone()).unwrap();
         assert_eq!(dict.entry_count(), entries.len());
-        assert!(dict.entry_layout.size < 8, "record size {}", dict.entry_layout.size);
+        assert!(
+            dict.entr.stream.len() < entries.len() * 8,
+            "entry stream {} bytes too large",
+            dict.entr.stream.len()
+        );
         for e in &entries {
             let tokens = dict.lookup(&e.reading);
             assert!(
@@ -1989,13 +2453,20 @@ mod tests {
         }
 
         let mut bad = bytes;
-        let entr = dict.entries.start - ENTR_HEADER;
-        bad[entr..entr + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let sec_count = read_u32(&bad, 12) as usize;
+        let mut entr_off = 0usize;
+        for i in 0..sec_count {
+            let at = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+            if bad[at..at + 4] == TAG_ENTR {
+                entr_off = read_u64(&bad, at + 4) as usize;
+                break;
+            }
+        }
+        bad[entr_off + 20..entr_off + 24].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Dictionary::from_bytes(bad).is_err());
     }
 
-    /// The kana jump tables must agree with a plain FST walk, including keys that end
-    /// at a leaf node (FST address 0), such as "いい" and "です" in the test data.
+    /// The kana jump tables must agree with a plain trie walk.
     #[test]
     fn prefix_groups_agree_with_fst_walk() {
         let dict = subset();
@@ -2009,7 +2480,6 @@ mod tests {
                 .collect();
             let mut plain = Vec::new();
             dict.for_each_prefix_group(input, |len, first| plain.push((len, first)));
-            // Twice, so the second walk reads the 2-char slots the first one filled.
             for pass in 0..2 {
                 let mut cached = Vec::new();
                 dict.for_each_prefix_group_cached(input, &mut cache, |len, first| {
@@ -2169,8 +2639,8 @@ mod tests {
         let table = BoundaryTable { size, bits };
         let encoded = encode_segb(&table);
         assert_eq!(read_u32(&encoded, 0), size as u32);
-        assert_eq!(read_u32(&encoded, 4), 1); // R == 1
-        assert_eq!(read_u32(&encoded, 8), 2); // C == 2 (even vs odd columns)
+        assert_eq!(read_u32(&encoded, 4), 1);
+        assert_eq!(read_u32(&encoded, 8), 2);
 
         let mut b = DictionaryBuilder::new();
         b.set_connection(ConnectionMatrix {
@@ -2303,7 +2773,7 @@ mod tests {
 
     #[test]
     fn rejects_older_versions_with_rebuild_hint() {
-        for old_version in [1u32, 2u32] {
+        for old_version in [1u32, 2u32, 3u32, 4u32] {
             let mut bytes = Vec::with_capacity(HEADER_SIZE);
             bytes.extend_from_slice(&MAGIC);
             bytes.extend_from_slice(&old_version.to_le_bytes());
@@ -2323,10 +2793,10 @@ mod tests {
 
     #[test]
     fn surface_kinds_and_varint_roundtrip() {
-        let surface_100 = "漢".repeat(100); // 100 one-byte codes -> 1-byte length varint
-        let surface_200 = "漢".repeat(200); // 200 one-byte codes -> 2-byte length varint
+        let surface_100 = "漢".repeat(100);
+        let surface_200 = "漢".repeat(200);
         assert_eq!(surface_200.encode_utf16().count(), 200);
-        let non_bmp = "𠮷野家"; // outside the BMP
+        let non_bmp = "𠮷野家";
         assert_eq!(non_bmp.encode_utf16().count(), 4);
 
         let mut b = DictionaryBuilder::new();
@@ -2336,49 +2806,49 @@ mod tests {
                 lid: 1,
                 rid: 2,
                 cost: 100,
-                surface: "あいう".into(), // kind 1: reading itself
+                surface: "あいう".into(),
             },
             RawEntry {
                 reading: "あいう".into(),
                 lid: 2,
                 rid: 1,
                 cost: 200,
-                surface: "アイウ".into(), // kind 2: katakana
+                surface: "アイウ".into(),
             },
             RawEntry {
                 reading: "あいう".into(),
                 lid: 1,
                 rid: 1,
                 cost: 300,
-                surface: "愛憂".into(), // kind 0: kanji
+                surface: "愛憂".into(),
             },
             RawEntry {
                 reading: "あいう".into(),
                 lid: 1,
                 rid: 2,
                 cost: 400,
-                surface: surface_100.clone(), // kind 0: 100-unit surface (1-byte varint)
+                surface: surface_100.clone(),
             },
             RawEntry {
                 reading: "あいう".into(),
                 lid: 1,
                 rid: 2,
                 cost: 500,
-                surface: surface_200.clone(), // kind 0: 200-unit surface (2-byte varint)
+                surface: surface_200.clone(),
             },
             RawEntry {
                 reading: "あいう".into(),
                 lid: 1,
                 rid: 2,
                 cost: 600,
-                surface: non_bmp.into(), // kind 0: surrogate pair
+                surface: non_bmp.into(),
             },
             RawEntry {
                 reading: "ゔぁゝゞ".into(),
                 lid: 2,
                 rid: 2,
                 cost: 150,
-                surface: "ヴァヽヾ".into(), // kind 2: ゔ, ゝ, ゞ
+                surface: "ヴァヽヾ".into(),
             },
         ]);
         b.set_connection(ConnectionMatrix {
@@ -2393,7 +2863,6 @@ mod tests {
 
         let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
 
-        // lookup
         let tokens = dict.lookup("あいう");
         assert_eq!(tokens.len(), 6);
         assert_eq!(&*tokens[0].surface, "あいう");
@@ -2426,7 +2895,6 @@ mod tests {
         assert!(matches!(vu_tokens[0].surface, Cow::Owned(_)));
         assert_eq!((vu_tokens[0].lid, vu_tokens[0].rid, vu_tokens[0].cost), (2, 2, 150));
 
-        // common_prefix_search + tokens
         let input = "あいうえお";
         let matches = dict.common_prefix_search(input);
         assert_eq!(matches.len(), 1);
@@ -2436,7 +2904,6 @@ mod tests {
             .collect();
         assert_eq!(cp_tokens, tokens);
 
-        // predictive_search
         let pred = dict.predictive_search("あい", 10);
         assert_eq!(pred.len(), 1);
         assert_eq!(pred[0].0, "あいう");

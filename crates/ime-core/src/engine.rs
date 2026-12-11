@@ -378,9 +378,13 @@ impl Engine {
             .filter_map(|p| dict.find_pos(p))
             .collect();
         let pos_count = dict.pos_count();
-        let adverb_ids = (0..pos_count)
-            .map(|i| dict.pos_name(i as u16).starts_with("副詞,"))
-            .collect();
+        let mut adverb_ids = vec![false; pos_count];
+        dict.for_each_pos_name(|id, name| {
+            let idx = id as usize;
+            if idx < pos_count {
+                adverb_ids[idx] = name.starts_with("副詞,");
+            }
+        });
         let pos_flags = (0..pos_count)
             .map(|i| {
                 let c = dict.pos_class(i as u16);
