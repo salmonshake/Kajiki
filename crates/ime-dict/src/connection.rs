@@ -142,6 +142,8 @@ pub struct ConnectionView {
     row_start_off: usize,
     defaults_off: usize,
     values_off: usize,
+    /// End of the section: every offset computed by `cost` lies below this.
+    end: usize,
 }
 
 impl ConnectionView {
@@ -212,6 +214,27 @@ impl ConnectionView {
                 "connection row_start does not end at total",
             ));
         }
+        // Every row's bits must match its slice of `values`, and every rank must count
+        // the bits before its word; `cost` relies on this to read without bounds checks.
+        for r in 0..n {
+            let start = read_u32(bytes, row_start_off + r * 4);
+            let next = read_u32(bytes, row_start_off + (r + 1) * 4);
+            let mut seen = 0u32;
+            for k in 0..w {
+                let word_idx = r * w + k;
+                if u32::from(read_u16(bytes, ranks_off + word_idx * 2)) != seen {
+                    return Err(format_err("connection rank does not match the bitmap"));
+                }
+                let word = read_u64(bytes, bitmaps_off + word_idx * 8);
+                if k == w - 1 && !n.is_multiple_of(64) && word >> (n % 64) != 0 {
+                    return Err(format_err("connection bitmap has bits past the row end"));
+                }
+                seen += word.count_ones();
+            }
+            if seen != next - start {
+                return Err(format_err("connection bitmap does not match row_start"));
+            }
+        }
 
         Ok(ConnectionView {
             size: n,
@@ -221,6 +244,7 @@ impl ConnectionView {
             row_start_off,
             defaults_off,
             values_off,
+            end: range.end,
         })
     }
 
@@ -229,24 +253,46 @@ impl ConnectionView {
     }
 
     /// Same contract as before: `i16::MAX as i32` when `rid` or `lid >= size`.
+    /// `bytes` must be the buffer the view was parsed from (a shorter one yields
+    /// `i16::MAX`).
     #[inline]
     pub fn cost(&self, bytes: &[u8], rid: u16, lid: u16) -> i32 {
         let r = rid as usize;
         let l = lid as usize;
-        if r >= self.size || l >= self.size {
+        if r >= self.size || l >= self.size || bytes.len() < self.end {
             return i16::MAX as i32;
         }
         let word_idx = r * self.words_per_row + (l >> 6);
         let bit = l & 63;
-        let word = read_u64(bytes, self.bitmaps_off + word_idx * 8);
-        if (word & (1u64 << bit)) == 0 {
-            return read_u16(bytes, self.defaults_off + r * 2) as i16 as i32;
+        let p = bytes.as_ptr();
+        // SAFETY: `parse` checked that all arrays lie within `..self.end` and
+        // `bytes.len() >= self.end`. With r, l < size the bitmap, default, rank and
+        // row_start reads are inside their arrays. For a set bit, `parse` also checked
+        // that ranks count the earlier bits of the row and that the row's bit count
+        // equals row_start[r + 1] - row_start[r], so the value index is below
+        // row_start[r + 1] <= total. All reads are unaligned little-endian loads.
+        unsafe {
+            let word = u64::from_le(std::ptr::read_unaligned(
+                p.add(self.bitmaps_off + word_idx * 8).cast::<u64>(),
+            ));
+            if word & (1u64 << bit) == 0 {
+                let d = u16::from_le(std::ptr::read_unaligned(
+                    p.add(self.defaults_off + r * 2).cast::<u16>(),
+                ));
+                return d as i16 as i32;
+            }
+            let row_start = u32::from_le(std::ptr::read_unaligned(
+                p.add(self.row_start_off + r * 4).cast::<u32>(),
+            )) as usize;
+            let rank = u16::from_le(std::ptr::read_unaligned(
+                p.add(self.ranks_off + word_idx * 2).cast::<u16>(),
+            )) as usize;
+            let before = (word & ((1u64 << bit) - 1)).count_ones() as usize;
+            let v = u16::from_le(std::ptr::read_unaligned(
+                p.add(self.values_off + (row_start + rank + before) * 2).cast::<u16>(),
+            ));
+            v as i16 as i32
         }
-        let row_start = read_u32(bytes, self.row_start_off + r * 4) as usize;
-        let rank = read_u16(bytes, self.ranks_off + word_idx * 2) as usize;
-        let before = (word & ((1u64 << bit) - 1)).count_ones() as usize;
-        let index = row_start + rank + before;
-        read_u16(bytes, self.values_off + index * 2) as i16 as i32
     }
 }
 
@@ -363,6 +409,41 @@ mod tests {
             ConnectionView::parse(&bad, 0..bad.len()),
             Err(DictError::Format(_))
         ));
+    }
+
+    #[test]
+    fn parse_rejects_inconsistent_bitmaps_and_ranks() {
+        // 70 columns: two words per row, so ranks are non-trivial.
+        let n = 70usize;
+        let costs: Vec<i16> = (0..n * n).map(|i| if i % 7 == 0 { 9 } else { 1 }).collect();
+        let encoded = encode(&ConnectionMatrix { size: n, costs });
+        assert!(ConnectionView::parse(&encoded, 0..encoded.len()).is_ok());
+        let w = n.div_ceil(64);
+
+        // An extra bit in row 0, word 0: the row's bit count no longer matches row_start.
+        let mut bad = encoded.clone();
+        let word0 = read_u64(&bad, HEADER_BYTES);
+        let extra = (!word0).trailing_zeros() as u64;
+        bad[HEADER_BYTES..HEADER_BYTES + 8].copy_from_slice(&(word0 | (1 << extra)).to_le_bytes());
+        assert!(matches!(ConnectionView::parse(&bad, 0..bad.len()), Err(DictError::Format(_))));
+
+        // A bit past the last column of row 0.
+        let mut bad = encoded.clone();
+        let at = HEADER_BYTES + 8; // row 0, word 1 (columns 64..69)
+        let word1 = read_u64(&bad, at);
+        bad[at..at + 8].copy_from_slice(&(word1 | (1 << 63)).to_le_bytes());
+        assert!(matches!(ConnectionView::parse(&bad, 0..bad.len()), Err(DictError::Format(_))));
+
+        // A wrong rank for row 0, word 1.
+        let mut bad = encoded.clone();
+        let rank_at = HEADER_BYTES + n * w * 8 + 2;
+        let rank = read_u16(&bad, rank_at);
+        bad[rank_at..rank_at + 2].copy_from_slice(&(rank + 1).to_le_bytes());
+        assert!(matches!(ConnectionView::parse(&bad, 0..bad.len()), Err(DictError::Format(_))));
+
+        // A buffer shorter than the parsed section gives i16::MAX instead of reading out of it.
+        let view = ConnectionView::parse(&encoded, 0..encoded.len()).unwrap();
+        assert_eq!(view.cost(&encoded[..encoded.len() - 2], 0, 0), i16::MAX as i32);
     }
 
     #[test]
