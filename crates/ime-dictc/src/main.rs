@@ -241,8 +241,9 @@ fn info(path: &Path) -> Result<()> {
 fn lookup(path: &Path, reading: &str) -> Result<()> {
     let dict = Dictionary::open(path)?;
     for m in dict.common_prefix_search(reading) {
-        println!("{}", &reading[..m.len]);
-        for t in dict.tokens(m.first, m.count) {
+        let key = &reading[..m.len];
+        println!("{key}");
+        for t in dict.tokens(key, m.first, m.count) {
             println!(
                 "  {}\tcost={}\tlid={} rid={}\t{}",
                 t.surface,

@@ -138,7 +138,7 @@ pub fn single_kanji_candidates(dict: &Dictionary, reading: &str) -> Vec<Candidat
     for token in dict.lookup(reading) {
         let mut chars = token.surface.chars();
         if matches!((chars.next(), chars.next()), (Some(c), None) if is_kanji(c))
-            && seen.insert(token.surface)
+            && seen.insert(token.surface.clone())
         {
             let cost = SINGLE_KANJI_COST + token.cost as i32;
             candidates.push(Candidate::new(

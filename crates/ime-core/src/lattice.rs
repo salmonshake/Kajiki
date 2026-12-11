@@ -221,7 +221,7 @@ fn nodes_at(
     for m in dict.common_prefix_search(rest) {
         let key = &rest[..m.len];
         let end = begin + key.chars().count();
-        for t in dict.tokens(m.first, m.count) {
+        for t in dict.tokens(key, m.first, m.count) {
             let penalty = if t.lid == opts.number_id && t.surface.bytes().any(|b| b.is_ascii_digit()) {
                 opts.arabic_entry_penalty
             } else {
@@ -232,7 +232,7 @@ fn nodes_at(
                 end,
                 lid: t.lid,
                 rid: t.rid,
-                wcost: i32::from(t.cost) + penalty + adjust(key, t.surface),
+                wcost: i32::from(t.cost) + penalty + adjust(key, &t.surface),
                 surface: t.surface.to_string(),
                 source: NodeSource::Dictionary(t.index),
             });

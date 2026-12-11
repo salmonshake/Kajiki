@@ -480,12 +480,12 @@ impl Engine {
         if whole_segment_lookup {
             out.extend(self.dict.lookup(reading).into_iter().map(|t| {
                 let mut c = Candidate::new(
-                    t.surface,
+                    t.surface.as_ref(),
                     reading,
                     LOOKUP_COST + i32::from(t.cost),
                     CandidateSource::Conversion,
                 );
-                c.words = vec![(reading.to_string(), t.surface.to_string())];
+                c.words = vec![(reading.to_string(), t.surface.into_owned())];
                 c
             }));
             out.extend(rewriter::single_kanji_candidates(&self.dict, reading));

@@ -4,13 +4,15 @@
 //! - header: magic (8) | version u32 | section_count u32
 //! - section table: section_count x { tag [u8; 4] | offset u64 | len u64 }
 //! - sections, each aligned to 8 bytes:
-//!   KEYS fst::Map reading -> (first_entry << 32) | entry_count
-//!   ENTR [lid u16 | rid u16 | cost i16 | surface_len u16 | surface_off u32] (12 bytes each)
-//!   STRS UTF-8 string pool
+//!   KEYS fst::Map reading -> first_entry_index
+//!   POSP count u32 | count x (lid u16 | rid u16)
+//!   ENTR [pos_pair u16 | cost i16 | tail u32] (8 bytes each; off:29 | kind:2 | last:1)
+//!   STRS deduplicated UTF-8 string pool (LEB128 varint len + UTF-8 bytes)
 //!   CONN compressed connection matrix (see `connection.rs`)
 //!   POSC count u32 | u8[count] (PosClass)
 //!   POSN count u32 | u32[count + 1] offsets | UTF-8 blob
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -29,9 +31,10 @@ use crate::segmenter::BoundaryTable;
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
 pub const VERSION: u32 = 2;
-pub const ENTRY_SIZE: usize = 12;
+pub const ENTRY_SIZE: usize = 8;
 
 const TAG_KEYS: [u8; 4] = *b"KEYS";
+const TAG_POSP: [u8; 4] = *b"POSP";
 const TAG_ENTR: [u8; 4] = *b"ENTR";
 const TAG_STRS: [u8; 4] = *b"STRS";
 const TAG_CONN: [u8; 4] = *b"CONN";
@@ -47,13 +50,13 @@ const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
 /// A dictionary entry as returned by lookups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token<'a> {
     pub index: u32,
     pub lid: u16,
     pub rid: u16,
     pub cost: i16,
-    pub surface: &'a str,
+    pub surface: Cow<'a, str>,
 }
 
 /// One reading that is a prefix of the searched input.
@@ -111,10 +114,57 @@ fn format_err(msg: impl Into<String>) -> DictError {
     DictError::Format(msg.into())
 }
 
+const MAX_STR_OFFSET: usize = (1 << 29) - 1;
+const KIND_STORED: u32 = 0;
+const KIND_READING: u32 = 1;
+const KIND_KATAKANA: u32 = 2;
+const LAST_IN_GROUP_BIT: u32 = 1 << 31;
+
+fn hiragana_to_katakana(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+            'ゝ' => 'ヽ',
+            'ゞ' => 'ヾ',
+            _ => c,
+        })
+        .collect()
+}
+
+fn write_varint(buf: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint(b: &[u8], mut at: usize) -> Option<(usize, usize)> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let &byte = b.get(at)?;
+        at += 1;
+        let low = ((byte & 0x7f) as usize).checked_shl(shift)?;
+        val |= low;
+        if byte & 0x80 == 0 {
+            return Some((val, at));
+        }
+        shift += 7;
+    }
+}
+
 /// Read-only dictionary over an owned buffer or a memory map.
 pub struct Dictionary {
     data: Arc<Storage>,
     keys: Map<SectionBytes>,
+    posp: Range<usize>,
     entries: Range<usize>,
     strings: Range<usize>,
     conn: ConnectionView,
@@ -182,12 +232,21 @@ impl Dictionary {
                 .ok_or_else(|| format_err(format!("missing section {}", String::from_utf8_lossy(&tag))))
         };
         let keys_range = get(TAG_KEYS)?;
+        let posp_sec = get(TAG_POSP)?;
         let entries = get(TAG_ENTR)?;
         let strings = get(TAG_STRS)?;
         let conn_sec = get(TAG_CONN)?;
         let posc_sec = get(TAG_POSC)?;
         let posn_sec = get(TAG_POSN)?;
 
+        if posp_sec.len() < 4 {
+            return Err(format_err("pos pair section size"));
+        }
+        let posp_count = read_u32(b, posp_sec.start) as usize;
+        let posp_expected = posp_count.checked_mul(4).and_then(|n| n.checked_add(4));
+        if posp_expected != Some(posp_sec.len()) {
+            return Err(format_err("pos pair section size"));
+        }
         if entries.len() % ENTRY_SIZE != 0 {
             return Err(format_err("entry section size"));
         }
@@ -252,6 +311,7 @@ impl Dictionary {
         })?;
         Ok(Dictionary {
             keys,
+            posp: posp_sec.start + 4..posp_sec.end,
             entries,
             strings,
             conn,
@@ -265,6 +325,7 @@ impl Dictionary {
         })
     }
 
+    #[inline]
     fn bytes(&self) -> &[u8] {
         self.data.as_ref().as_ref()
     }
@@ -282,6 +343,7 @@ impl Dictionary {
     }
 
     /// Cost of connecting a word with right id `rid` to a following word with left id `lid`.
+    #[inline]
     pub fn connection_cost(&self, rid: u16, lid: u16) -> i32 {
         self.conn.cost(self.bytes(), rid, lid)
     }
@@ -387,37 +449,80 @@ impl Dictionary {
         })
     }
 
-    pub fn token(&self, index: u32) -> Option<Token<'_>> {
+    fn pos_pair(&self, idx: usize) -> (u16, u16) {
+        let off = idx * 4;
+        if off + 4 > self.posp.len() {
+            return (0, 0);
+        }
+        let b = self.bytes();
+        let at = self.posp.start + off;
+        (read_u16(b, at), read_u16(b, at + 2))
+    }
+
+    fn group_count(&self, first: u32) -> u32 {
+        let total = self.entry_count();
+        let b = self.bytes();
+        let mut i = first as usize;
+        let mut count = 0u32;
+        while i < total {
+            let at = self.entries.start + i * ENTRY_SIZE;
+            let tail = read_u32(b, at + 4);
+            count += 1;
+            if tail & LAST_IN_GROUP_BIT != 0 {
+                break;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    pub fn token<'a>(&'a self, reading: &'a str, index: u32) -> Option<Token<'a>> {
         let i = index as usize;
         if i >= self.entry_count() {
             return None;
         }
         let b = self.bytes();
         let at = self.entries.start + i * ENTRY_SIZE;
-        let surface_len = read_u16(b, at + 6) as usize;
-        let surface_off = read_u32(b, at + 8) as usize;
-        let pool = &b[self.strings.clone()];
-        let surface = pool
-            .get(surface_off..surface_off + surface_len)
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .unwrap_or("");
+        let pair_idx = read_u16(b, at) as usize;
+        let (lid, rid) = self.pos_pair(pair_idx);
+        let cost = read_u16(b, at + 2) as i16;
+        let tail = read_u32(b, at + 4);
+        let kind = (tail >> 29) & 0x3;
+        let surface = match kind {
+            KIND_STORED => {
+                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
+                let pool = &b[self.strings.clone()];
+                let s = read_varint(pool, off)
+                    .and_then(|(len, start)| pool.get(start..start.checked_add(len)?))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .unwrap_or("");
+                Cow::Borrowed(s)
+            }
+            KIND_READING => Cow::Borrowed(reading),
+            KIND_KATAKANA => Cow::Owned(hiragana_to_katakana(reading)),
+            _ => Cow::Borrowed(""),
+        };
         Some(Token {
             index,
-            lid: read_u16(b, at),
-            rid: read_u16(b, at + 2),
-            cost: read_u16(b, at + 4) as i16,
+            lid,
+            rid,
+            cost,
             surface,
         })
     }
 
-    pub fn tokens(&self, first: u32, count: u32) -> impl Iterator<Item = Token<'_>> + '_ {
-        (first..first.saturating_add(count)).filter_map(move |i| self.token(i))
+    pub fn tokens<'a>(&'a self, reading: &'a str, first: u32, count: u32) -> impl Iterator<Item = Token<'a>> + 'a {
+        (first..first.saturating_add(count)).filter_map(move |i| self.token(reading, i))
     }
 
     /// Exact lookup of a reading. Tokens are sorted by cost ascending.
-    pub fn lookup(&self, reading: &str) -> Vec<Token<'_>> {
+    pub fn lookup<'a>(&'a self, reading: &'a str) -> Vec<Token<'a>> {
         match self.keys.get(reading) {
-            Some(v) => self.tokens((v >> 32) as u32, v as u32).collect(),
+            Some(v) => {
+                let first = v as u32;
+                let count = self.group_count(first);
+                self.tokens(reading, first, count).collect()
+            }
             None => Vec::new(),
         }
     }
@@ -436,11 +541,12 @@ impl Dictionary {
             out = out.cat(t.out);
             node = fst.node(t.addr);
             if node.is_final() && input.is_char_boundary(i + 1) {
-                let v = out.cat(node.final_output()).value();
+                let first = out.cat(node.final_output()).value() as u32;
+                let count = self.group_count(first);
                 found.push(PrefixMatch {
                     len: i + 1,
-                    first: (v >> 32) as u32,
-                    count: v as u32,
+                    first,
+                    count,
                 });
             }
         }
@@ -458,12 +564,14 @@ impl Dictionary {
             }
             let reading = String::from_utf8_lossy(key).into_owned();
             let len = reading.len();
+            let first = v as u32;
+            let count = self.group_count(first);
             found.push((
                 reading,
                 PrefixMatch {
                     len,
-                    first: (v >> 32) as u32,
-                    count: v as u32,
+                    first,
+                    count,
                 },
             ));
         }
@@ -536,10 +644,6 @@ impl DictionaryBuilder {
                 bad.reading, bad.surface
             )));
         }
-        if let Some(bad) = entries.iter().find(|e| e.surface.len() > u16::MAX as usize) {
-            return Err(format_err(format!("surface too long: {}", bad.reading)));
-        }
-
         // Drop exact duplicates (keeping the lowest cost), then order by reading and cost.
         entries.par_sort_unstable_by(|a, b| {
             (&a.reading, &a.surface, a.lid, a.rid, a.cost).cmp(&(&b.reading, &b.surface, b.lid, b.rid, b.cost))
@@ -550,28 +654,62 @@ impl DictionaryBuilder {
             return Err(format_err("too many entries"));
         }
 
-        // String pool and entry records.
+        // POS pairs, string pool, and entry records.
+        let mut pos_pairs: Vec<(u16, u16)> = Vec::new();
+        let mut pos_pair_map: HashMap<(u16, u16), u16> = HashMap::new();
         let mut strings: Vec<u8> = Vec::new();
         let mut string_offsets: HashMap<&str, u32> = HashMap::new();
         let mut entr: Vec<u8> = Vec::with_capacity(entries.len() * ENTRY_SIZE);
-        for e in &entries {
-            let off = match string_offsets.get(e.surface.as_str()) {
-                Some(&o) => o,
+        for (idx, e) in entries.iter().enumerate() {
+            let pair = (e.lid, e.rid);
+            let pair_idx = match pos_pair_map.get(&pair) {
+                Some(&p) => p,
                 None => {
-                    let o = u32::try_from(strings.len()).map_err(|_| format_err("string pool too large"))?;
-                    strings.extend_from_slice(e.surface.as_bytes());
-                    string_offsets.insert(e.surface.as_str(), o);
-                    o
+                    let p = u16::try_from(pos_pairs.len())
+                        .map_err(|_| format_err("too many (lid, rid) pairs"))?;
+                    pos_pairs.push(pair);
+                    pos_pair_map.insert(pair, p);
+                    p
                 }
             };
-            entr.extend_from_slice(&e.lid.to_le_bytes());
-            entr.extend_from_slice(&e.rid.to_le_bytes());
+
+            let (kind, off) = if e.surface == e.reading {
+                (KIND_READING, 0u32)
+            } else if e.surface == hiragana_to_katakana(&e.reading) {
+                (KIND_KATAKANA, 0u32)
+            } else {
+                let o = match string_offsets.get(e.surface.as_str()) {
+                    Some(&o) => o,
+                    None => {
+                        if strings.len() > MAX_STR_OFFSET {
+                            return Err(format_err("string pool too large"));
+                        }
+                        let o = strings.len() as u32;
+                        write_varint(&mut strings, e.surface.len());
+                        strings.extend_from_slice(e.surface.as_bytes());
+                        string_offsets.insert(e.surface.as_str(), o);
+                        o
+                    }
+                };
+                (KIND_STORED, o)
+            };
+
+            let is_last = idx + 1 == entries.len() || entries[idx + 1].reading != e.reading;
+            let tail = off | (kind << 29) | if is_last { LAST_IN_GROUP_BIT } else { 0 };
+
+            entr.extend_from_slice(&pair_idx.to_le_bytes());
             entr.extend_from_slice(&e.cost.to_le_bytes());
-            entr.extend_from_slice(&(e.surface.len() as u16).to_le_bytes());
-            entr.extend_from_slice(&off.to_le_bytes());
+            entr.extend_from_slice(&tail.to_le_bytes());
         }
 
-        // Reading -> entry range.
+        let mut posp = Vec::with_capacity(4 + pos_pairs.len() * 4);
+        posp.extend_from_slice(&(pos_pairs.len() as u32).to_le_bytes());
+        for (lid, rid) in pos_pairs {
+            posp.extend_from_slice(&lid.to_le_bytes());
+            posp.extend_from_slice(&rid.to_le_bytes());
+        }
+
+        // Reading -> first entry index.
         let mut keys = MapBuilder::memory();
         let mut i = 0usize;
         while i < entries.len() {
@@ -579,8 +717,7 @@ impl DictionaryBuilder {
             while j < entries.len() && entries[j].reading == entries[i].reading {
                 j += 1;
             }
-            let value = ((i as u64) << 32) | ((j - i) as u64);
-            keys.insert(entries[i].reading.as_bytes(), value)?;
+            keys.insert(entries[i].reading.as_bytes(), i as u64)?;
             i = j;
         }
         let keys = keys.into_inner()?;
@@ -648,6 +785,7 @@ impl DictionaryBuilder {
 
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys),
+            (TAG_POSP, &posp),
             (TAG_ENTR, &entr),
             (TAG_STRS, &strings),
             (TAG_CONN, &conn_bytes),
@@ -709,7 +847,7 @@ mod tests {
     fn lookup_sorted_by_cost() {
         let dict = subset();
         let tokens = dict.lookup("きょう");
-        let surfaces: Vec<&str> = tokens.iter().map(|t| t.surface).collect();
+        let surfaces: Vec<&str> = tokens.iter().map(|t| &*t.surface).collect();
         assert_eq!(surfaces, vec!["今日", "京", "強", "教"]);
         assert_eq!(tokens[0].cost, 3000);
         assert_eq!(tokens[0].lid, 2);
@@ -724,12 +862,19 @@ mod tests {
     #[test]
     fn common_prefix() {
         let dict = subset();
-        let matches = dict.common_prefix_search("てんきです");
+        let input = "てんきです";
+        let matches = dict.common_prefix_search(input);
         let lens: Vec<usize> = matches.iter().map(|m| m.len).collect();
         assert_eq!(lens, vec![6, 9]);
-        let first_surfaces: Vec<&str> = matches
+        let first_surfaces: Vec<String> = matches
             .iter()
-            .map(|m| dict.tokens(m.first, m.count).next().unwrap().surface)
+            .map(|m| {
+                dict.tokens(&input[..m.len], m.first, m.count)
+                    .next()
+                    .unwrap()
+                    .surface
+                    .into_owned()
+            })
             .collect();
         assert_eq!(first_surfaces, vec!["点", "天気"]);
     }
@@ -986,5 +1131,189 @@ mod tests {
             ),
             other => panic!("expected DictError::Format, got {}", other.err().unwrap()),
         }
+    }
+
+    #[test]
+    fn surface_kinds_and_varint_roundtrip() {
+        let long_surface = "漢".repeat(100); // 300 bytes -> 2-byte varint
+        assert_eq!(long_surface.len(), 300);
+
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(vec![
+            RawEntry {
+                reading: "あいう".into(),
+                lid: 1,
+                rid: 2,
+                cost: 100,
+                surface: "あいう".into(), // kind 1: reading itself
+            },
+            RawEntry {
+                reading: "あいう".into(),
+                lid: 2,
+                rid: 1,
+                cost: 200,
+                surface: "アイウ".into(), // kind 2: katakana
+            },
+            RawEntry {
+                reading: "あいう".into(),
+                lid: 1,
+                rid: 1,
+                cost: 300,
+                surface: "愛憂".into(), // kind 0: kanji
+            },
+            RawEntry {
+                reading: "あいう".into(),
+                lid: 1,
+                rid: 2,
+                cost: 400,
+                surface: long_surface.clone(), // kind 0: 300-byte surface
+            },
+            RawEntry {
+                reading: "ゔぁゝゞ".into(),
+                lid: 2,
+                rid: 2,
+                cost: 150,
+                surface: "ヴァヽヾ".into(), // kind 2: ゔ, ゝ, ゞ
+            },
+        ]);
+        b.set_connection(ConnectionMatrix {
+            size: 3,
+            costs: vec![0; 9],
+        });
+        b.set_pos_names(vec![
+            "BOS/EOS,*".into(),
+            "名詞,一般".into(),
+            "名詞,固有名詞".into(),
+        ]);
+
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+
+        // lookup
+        let tokens = dict.lookup("あいう");
+        assert_eq!(tokens.len(), 4);
+        assert_eq!(&*tokens[0].surface, "あいう");
+        assert!(matches!(tokens[0].surface, Cow::Borrowed(_)));
+        assert_eq!((tokens[0].lid, tokens[0].rid, tokens[0].cost), (1, 2, 100));
+
+        assert_eq!(&*tokens[1].surface, "アイウ");
+        assert!(matches!(tokens[1].surface, Cow::Owned(_)));
+        assert_eq!((tokens[1].lid, tokens[1].rid, tokens[1].cost), (2, 1, 200));
+
+        assert_eq!(&*tokens[2].surface, "愛憂");
+        assert!(matches!(tokens[2].surface, Cow::Borrowed(_)));
+        assert_eq!((tokens[2].lid, tokens[2].rid, tokens[2].cost), (1, 1, 300));
+
+        assert_eq!(&*tokens[3].surface, long_surface);
+        assert!(matches!(tokens[3].surface, Cow::Borrowed(_)));
+        assert_eq!((tokens[3].lid, tokens[3].rid, tokens[3].cost), (1, 2, 400));
+
+        let vu_tokens = dict.lookup("ゔぁゝゞ");
+        assert_eq!(vu_tokens.len(), 1);
+        assert_eq!(&*vu_tokens[0].surface, "ヴァヽヾ");
+        assert!(matches!(vu_tokens[0].surface, Cow::Owned(_)));
+        assert_eq!((vu_tokens[0].lid, vu_tokens[0].rid, vu_tokens[0].cost), (2, 2, 150));
+
+        // common_prefix_search + tokens
+        let input = "あいうえお";
+        let matches = dict.common_prefix_search(input);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].count, 4);
+        let cp_tokens: Vec<_> = dict
+            .tokens(&input[..matches[0].len], matches[0].first, matches[0].count)
+            .collect();
+        assert_eq!(cp_tokens, tokens);
+
+        // predictive_search
+        let pred = dict.predictive_search("あい", 10);
+        assert_eq!(pred.len(), 1);
+        assert_eq!(pred[0].0, "あいう");
+        assert_eq!(pred[0].1.count, 4);
+        let pred_tokens: Vec<_> = dict
+            .tokens(&pred[0].0, pred[0].1.first, pred[0].1.count)
+            .collect();
+        assert_eq!(pred_tokens, tokens);
+    }
+
+    #[test]
+    fn single_entry_and_last_reading_counts() {
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(vec![
+            RawEntry {
+                reading: "あ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 100,
+                surface: "亜".into(),
+            },
+            RawEntry {
+                reading: "ん".into(),
+                lid: 1,
+                rid: 1,
+                cost: 200,
+                surface: "ん".into(),
+            },
+            RawEntry {
+                reading: "ん".into(),
+                lid: 1,
+                rid: 1,
+                cost: 300,
+                surface: "ン".into(),
+            },
+        ]);
+        b.set_connection(ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+
+        let cp_a = dict.common_prefix_search("あ");
+        assert_eq!(cp_a.len(), 1);
+        assert_eq!(cp_a[0].count, 1);
+        assert_eq!(dict.lookup("あ").len(), 1);
+
+        let cp_n = dict.common_prefix_search("ん");
+        assert_eq!(cp_n.len(), 1);
+        assert_eq!(cp_n[0].count, 2);
+        let n_tokens = dict.lookup("ん");
+        assert_eq!(n_tokens.len(), 2);
+        assert_eq!(&*n_tokens[0].surface, "ん");
+        assert_eq!(&*n_tokens[1].surface, "ン");
+    }
+
+    #[test]
+    fn shared_pos_pair_stored_once() {
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(vec![
+            RawEntry {
+                reading: "あ".into(),
+                lid: 1,
+                rid: 2,
+                cost: 100,
+                surface: "亜".into(),
+            },
+            RawEntry {
+                reading: "い".into(),
+                lid: 1,
+                rid: 2,
+                cost: 200,
+                surface: "伊".into(),
+            },
+        ]);
+        b.set_connection(ConnectionMatrix {
+            size: 3,
+            costs: vec![0; 9],
+        });
+        b.set_pos_names(vec![
+            "BOS/EOS,*".into(),
+            "名詞,一般".into(),
+            "名詞,固有名詞".into(),
+        ]);
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        assert_eq!(dict.posp.len(), 4);
+        assert_eq!(dict.lookup("あ")[0].lid, 1);
+        assert_eq!(dict.lookup("あ")[0].rid, 2);
+        assert_eq!(dict.lookup("い")[0].lid, 1);
+        assert_eq!(dict.lookup("い")[0].rid, 2);
     }
 }
