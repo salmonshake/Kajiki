@@ -19,7 +19,7 @@ use crate::kana;
 use crate::lattice::{FastLattice, FastNode, HOMOPHONE_BIT, LatticeOptions};
 use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
-use crate::viterbi::{CachedFastConn, ConnCost, FastConn, RowCache, Span, ViterbiScratch};
+use crate::viterbi::{ConnCost, FastConn, Span, ViterbiScratch};
 
 /// Rank cost of dictionary words listed for a segment's exact reading.
 const LOOKUP_COST: i32 = 35_000;
@@ -330,7 +330,6 @@ struct ConvertScratch {
     lattice: FastLattice,
     kana2_cache: Kana2Cache,
     viterbi: ViterbiScratch,
-    row_cache: RowCache,
     surf_cache: NodeSurfCache,
     best_nodes: Vec<u32>,
     spans: Vec<Span>,
@@ -470,12 +469,7 @@ impl Engine {
             scratch.lattice.node_count(),
             scratch.lattice.homophone_count(),
         );
-        let mut conn = CachedFastConn::new(
-            &self.dict,
-            &self.connector,
-            &mut scratch.row_cache,
-            self.engine_id,
-        );
+        let mut conn = FastConn::new(&self.dict, &self.connector);
         let whole = Span {
             begin: 0,
             end: scratch.lattice.len(),

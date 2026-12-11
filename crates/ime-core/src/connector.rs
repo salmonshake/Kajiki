@@ -17,8 +17,6 @@ pub struct Connector {
     noun: Vec<bool>,
     /// By lid: 動詞,自立,*,*,(五段|一段) or 形容詞,自立.
     conjugating: Vec<bool>,
-    /// List of all `lid`s with `conjugating[lid] == true`, for fast row-level bonus application.
-    conjugating_lids: Vec<u16>,
     bonus: i32,
 }
 
@@ -27,22 +25,12 @@ impl Connector {
         let n = dict.pos_count();
         let mut noun = vec![false; n];
         let mut conjugating = vec![false; n];
-        let mut conjugating_lids = Vec::new();
         for id in 0..n {
             let name = dict.pos_name(id as u16);
             noun[id] = is_content_noun_or_pronoun(name);
-            let is_conj = is_content_word_with_conjugation(name);
-            conjugating[id] = is_conj;
-            if is_conj {
-                conjugating_lids.push(id as u16);
-            }
+            conjugating[id] = is_content_word_with_conjugation(name);
         }
-        Connector {
-            noun,
-            conjugating,
-            conjugating_lids,
-            bonus,
-        }
+        Connector { noun, conjugating, bonus }
     }
 
     /// Cost of connecting a word with right id `rid` to a following word with left id `lid`.
@@ -72,11 +60,6 @@ impl Connector {
     #[inline]
     pub(crate) fn is_conjugating(&self, lid: u16) -> bool {
         self.conjugating.get(lid as usize).copied().unwrap_or(false)
-    }
-
-    #[inline]
-    pub(crate) fn conjugating_lids(&self) -> &[u16] {
-        &self.conjugating_lids
     }
 }
 
