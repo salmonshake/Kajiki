@@ -323,62 +323,93 @@ impl Engine {
     }
 
     /// Arabic-numeral variants of the top paths: each run of adjacent number words
-    /// (名詞,数) written in kanji is replaced by its value, half- and full-width.
+    /// (名詞,数) written in kanji is replaced by its value, half- and full-width,
+    /// plus the mixed Arabic + kanji-unit style ("10万") when it differs.
     fn kanji_number_variants(&self, lattice: &Lattice, path: &LatticePath, span: Span) -> Vec<Candidate> {
         let reading = lattice.reading_slice(span.begin, span.end);
-        let mut out = Vec::new();
-        {
-            let mut half = String::new();
-            let mut full = String::new();
-            let mut changed = false;
-            let mut run = String::new();
-            let flush = |run: &mut String, half: &mut String, full: &mut String, changed: &mut bool| {
-                if run.is_empty() {
-                    return;
-                }
-                match kana::parse_kanji_number(run) {
-                    Some(n) => {
-                        let digits = n.to_string();
-                        full.push_str(&kana::to_fullwidth_ascii(&digits));
-                        half.push_str(&digits);
-                        *changed = true;
-                    }
-                    None => {
-                        half.push_str(run);
-                        full.push_str(run);
-                    }
-                }
-                run.clear();
-            };
-            for &i in &path.nodes {
-                let node = lattice.node(i);
-                let is_number = matches!(node.source, NodeSource::Dictionary(_))
-                    && self.dict.pos_class(node.lid) == PosClass::Number;
-                // Mozc stores counter words such as 一人 or 四時 with a number lid,
-                // so only the leading numerals are converted.
-                let numeral_len = if is_number {
-                    node.surface
-                        .char_indices()
-                        .find(|&(_, c)| !"〇零一二三四五六七八九十百千万億兆".contains(c))
-                        .map_or(node.surface.len(), |(i, _)| i)
-                } else {
-                    0
-                };
-                if numeral_len == node.surface.len() && is_number {
-                    run.push_str(&node.surface);
-                } else if numeral_len > 0 {
-                    run.push_str(&node.surface[..numeral_len]);
-                    flush(&mut run, &mut half, &mut full, &mut changed);
-                    half.push_str(&node.surface[numeral_len..]);
-                    full.push_str(&node.surface[numeral_len..]);
-                } else {
-                    flush(&mut run, &mut half, &mut full, &mut changed);
-                    half.push_str(&node.surface);
-                    full.push_str(&node.surface);
-                }
+        let mut half = String::new();
+        let mut full = String::new();
+        let mut mixed_half = String::new();
+        let mut mixed_full = String::new();
+        let mut changed = false;
+        let mut run = String::new();
+
+        let push_literal = |s: &str,
+                            half: &mut String,
+                            full: &mut String,
+                            mixed_half: &mut String,
+                            mixed_full: &mut String| {
+            half.push_str(s);
+            full.push_str(s);
+            mixed_half.push_str(s);
+            mixed_full.push_str(s);
+        };
+
+        let flush = |run: &mut String,
+                     half: &mut String,
+                     full: &mut String,
+                     mixed_half: &mut String,
+                     mixed_full: &mut String,
+                     changed: &mut bool| {
+            if run.is_empty() {
+                return;
             }
-            flush(&mut run, &mut half, &mut full, &mut changed);
-            if changed {
+            match kana::parse_kanji_number(run) {
+                Some(n) => {
+                    let digits = n.to_string();
+                    half.push_str(&digits);
+                    full.push_str(&kana::to_fullwidth_ascii(&digits));
+                    let mixed = kana::number_to_mixed(n);
+                    mixed_half.push_str(&mixed);
+                    mixed_full.push_str(&kana::to_fullwidth_ascii(&mixed));
+                    *changed = true;
+                }
+                None => push_literal(run, half, full, mixed_half, mixed_full),
+            }
+            run.clear();
+        };
+
+        for &i in &path.nodes {
+            let node = lattice.node(i);
+            let is_number = matches!(node.source, NodeSource::Dictionary(_))
+                && self.dict.pos_class(node.lid) == PosClass::Number;
+            // Mozc stores counter words such as 一人 or 四時 with a number lid,
+            // so only the leading numerals are converted.
+            let numeral_len = if is_number {
+                node.surface
+                    .char_indices()
+                    .find(|&(_, c)| !"〇零一二三四五六七八九十百千万億兆".contains(c))
+                    .map_or(node.surface.len(), |(i, _)| i)
+            } else {
+                0
+            };
+            if numeral_len == node.surface.len() && is_number {
+                run.push_str(&node.surface);
+            } else if numeral_len > 0 {
+                run.push_str(&node.surface[..numeral_len]);
+                flush(&mut run, &mut half, &mut full, &mut mixed_half, &mut mixed_full, &mut changed);
+                push_literal(
+                    &node.surface[numeral_len..],
+                    &mut half,
+                    &mut full,
+                    &mut mixed_half,
+                    &mut mixed_full,
+                );
+            } else {
+                flush(&mut run, &mut half, &mut full, &mut mixed_half, &mut mixed_full, &mut changed);
+                push_literal(&node.surface, &mut half, &mut full, &mut mixed_half, &mut mixed_full);
+            }
+        }
+        flush(&mut run, &mut half, &mut full, &mut mixed_half, &mut mixed_full, &mut changed);
+
+        let mut out = Vec::new();
+        if changed {
+            if mixed_half != half {
+                out.push(Candidate::new(mixed_half, reading, path.cost + 1, CandidateSource::Number));
+                out.push(Candidate::new(mixed_full, reading, path.cost + 2, CandidateSource::Number));
+                out.push(Candidate::new(half, reading, path.cost + 3, CandidateSource::Number));
+                out.push(Candidate::new(full, reading, path.cost + 4, CandidateSource::Number));
+            } else {
                 out.push(Candidate::new(half, reading, path.cost + 1, CandidateSource::Number));
                 out.push(Candidate::new(full, reading, path.cost + 2, CandidateSource::Number));
             }
@@ -400,16 +431,40 @@ impl Engine {
     ) -> Vec<Candidate> {
         let reading = lattice.reading_slice(span.begin, span.end);
         let mut seen = std::collections::HashSet::new();
+        let mut in_out = std::collections::HashSet::new();
         let mut out: Vec<Candidate> = Vec::new();
         for path in paths {
             let c = self.path_candidate(lattice, path, span);
-            if !seen.insert(c.surface.clone()) {
-                continue;
-            }
-            out.push(c);
-            out.extend(self.kanji_number_variants(lattice, path, span));
-            if seen.len() >= limit {
-                break;
+            if seen.insert(c.surface.clone()) {
+                in_out.insert(c.surface.clone());
+                out.push(c);
+                for v in self.kanji_number_variants(lattice, path, span) {
+                    if in_out.insert(v.surface.clone()) {
+                        out.push(v);
+                    }
+                }
+                if seen.len() >= limit {
+                    break;
+                }
+            } else {
+                let mut to_insert: Vec<Candidate> = self
+                    .kanji_number_variants(lattice, path, span)
+                    .into_iter()
+                    .filter(|v| in_out.insert(v.surface.clone()))
+                    .collect();
+                if !to_insert.is_empty()
+                    && let Some(pos) = out.iter().position(|x| x.surface == c.surface)
+                {
+                    let base_cost = out[pos].cost;
+                    for (k, v) in to_insert.iter_mut().enumerate() {
+                        v.cost = base_cost + (k as i32 + 1);
+                    }
+                    let mut insert_at = pos + 1;
+                    while insert_at < out.len() && out[insert_at].source == CandidateSource::Number {
+                        insert_at += 1;
+                    }
+                    out.splice(insert_at..insert_at, to_insert);
+                }
             }
         }
         let extra = rewrites(&out, reading, self.today());
@@ -659,6 +714,35 @@ mod tests {
             .collect();
         let at = seg.iter().position(|c| c == "一人").expect("一人");
         assert_eq!(seg[at + 1], "1人", "{seg:?}");
+    }
+
+    #[test]
+    fn duplicate_number_path_variants_follow_top() {
+        let e = engine();
+        let surfaces: Vec<String> = e
+            .convert("ひとり")
+            .candidates
+            .iter()
+            .map(|c| c.surface.clone())
+            .collect();
+        assert_eq!(surfaces[0], "一人", "{surfaces:?}");
+        assert_eq!(surfaces[1], "1人", "{surfaces:?}");
+        assert_eq!(surfaces[2], "１人", "{surfaces:?}");
+    }
+
+    #[test]
+    fn large_numbers_get_mixed_style() {
+        let e = engine();
+        let surfaces: Vec<String> = e
+            .convert("じゅうまん")
+            .candidates
+            .iter()
+            .map(|c| c.surface.clone())
+            .collect();
+        let mixed = surfaces.iter().position(|s| s == "10万").expect("10万");
+        assert!(surfaces.contains(&"１０万".to_string()), "{surfaces:?}");
+        let plain = surfaces.iter().position(|s| s == "100000").expect("100000");
+        assert!(mixed < plain, "{surfaces:?}");
     }
 
     #[test]

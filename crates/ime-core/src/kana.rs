@@ -221,6 +221,35 @@ pub fn number_to_kanji(n: u64) -> String {
     parts.concat()
 }
 
+/// Mozc's "arabic and kanji" number style: 万/億/兆 stay as kanji, each 4-digit group
+/// becomes Arabic digits, zero groups are dropped. Numbers below 10000 return the
+/// plain digits. 100000 -> "10万", 123456789 -> "1億2345万6789", 100000000 -> "1億",
+/// 120005 -> "12万5", 10000 -> "1万", 0 -> "0", 9999 -> "9999".
+pub fn number_to_mixed(n: u64) -> String {
+    if n < 10_000 {
+        return n.to_string();
+    }
+
+    const UNITS: [&str; 5] = ["", "万", "億", "兆", "京"];
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut rem = n;
+    let mut group_idx = 0;
+
+    while rem > 0 {
+        let chunk = rem % 10_000;
+        rem /= 10_000;
+        if chunk > 0 {
+            let unit = UNITS.get(group_idx).copied().unwrap_or("");
+            parts.push(format!("{chunk}{unit}"));
+        }
+        group_idx += 1;
+    }
+
+    parts.reverse();
+    parts.concat()
+}
+
 /// ASCII 数字を 1 桁ずつ 〇一二三四五六七八九 に。数字以外はそのまま。"2026" → "二〇二六"
 pub fn digits_to_kanji(s: &str) -> String {
     s.chars()
@@ -403,6 +432,19 @@ mod tests {
         assert_eq!(number_to_kanji(12_345), "一万二千三百四十五");
         assert_eq!(number_to_kanji(100_000_000), "一億");
         assert_eq!(number_to_kanji(100_010_000), "一億一万");
+    }
+
+    #[test]
+    fn number_to_mixed_cases() {
+        assert_eq!(number_to_mixed(0), "0");
+        assert_eq!(number_to_mixed(9999), "9999");
+        assert_eq!(number_to_mixed(10_000), "1万");
+        assert_eq!(number_to_mixed(100_000), "10万");
+        assert_eq!(number_to_mixed(120_005), "12万5");
+        assert_eq!(number_to_mixed(100_000_000), "1億");
+        assert_eq!(number_to_mixed(123_456_789), "1億2345万6789");
+        assert_eq!(number_to_mixed(1_000_000_000_000), "1兆");
+        assert_eq!(number_to_mixed(10_000_000_000_000_000), "1京");
     }
 
     #[test]
