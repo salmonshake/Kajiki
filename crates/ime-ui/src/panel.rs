@@ -64,6 +64,25 @@ pub fn show_top_left(window: &Window, origin: Point<Pixels>) {
     }
 }
 
+/// The Metal layer's drawable size in device pixels, for tracing.
+pub fn drawable_size(window: &Window) -> Option<(f64, f64)> {
+    let (view, _) = ns_view_and_window(window)?;
+    // SAFETY: `-layer` returns the view's CALayer (GPUI's CAMetalLayer) or nil;
+    // `-drawableSize` is a CGSize getter on CAMetalLayer.
+    unsafe {
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if layer.is_null() {
+            return None;
+        }
+        let responds: Bool = msg_send![layer, respondsToSelector: sel!(drawableSize)];
+        if !responds.as_bool() {
+            return None;
+        }
+        let size: objc2_foundation::NSSize = msg_send![layer, drawableSize];
+        Some((size.width, size.height))
+    }
+}
+
 /// Hides the window (`orderOut:`). It keeps its contents and can be shown again.
 pub fn hide(window: &Window) {
     let Some((_, ns_window)) = ns_view_and_window(window) else {

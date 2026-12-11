@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
-    App, AsyncApp, Bounds, Pixels, Point, Size, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, point, prelude::*, px, size,
+    AnyView, App, AsyncApp, Bounds, Entity, Pixels, Point, Size, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use ime_protocol::{FromUi, ToUi, read_frame, write_frame};
 use ime_ui::candidate_window::CandidateWindow;
@@ -186,8 +186,13 @@ fn show(window: &mut gpui::Window, origin: Point<Pixels>, start: Instant) {
     panel::show_top_left(window, origin);
     if tracing() {
         let shown = start.elapsed();
-        window.on_next_frame(move |_, _| {
-            eprintln!("trace: shown {shown:?} drawn {:?}", start.elapsed());
+        window.on_next_frame(move |window, _| {
+            eprintln!(
+                "trace: shown {shown:?} drawn {:?} viewport {:?} drawable {:?}",
+                start.elapsed(),
+                window.viewport_size(),
+                panel::drawable_size(window)
+            );
         });
     }
 }
@@ -234,10 +239,39 @@ fn offscreen_options(w: f32, h: f32) -> WindowOptions {
     }
 }
 
+/// Which view the panel window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Nothing,
+    Candidates,
+    Prediction,
+    Hud,
+}
+
+/// The one pop-up window. The candidate list, the prediction list and the
+/// mode HUD are never needed at the same time, so they share a window (each
+/// window costs its own Metal drawables and GPUI frame state).
+struct Panel {
+    candidates: Entity<CandidateWindow>,
+    prediction: Entity<PredictionWindow>,
+    hud: Entity<ModeHud>,
+    shown: Shown,
+}
+
+impl Render for Panel {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let view: Option<AnyView> = match self.shown {
+            Shown::Nothing => None,
+            Shown::Candidates => Some(self.candidates.clone().into()),
+            Shown::Prediction => Some(self.prediction.clone().into()),
+            Shown::Hud => Some(self.hud.clone().into()),
+        };
+        div().size_full().children(view)
+    }
+}
+
 struct Panels {
-    candidates: WindowHandle<CandidateWindow>,
-    prediction: WindowHandle<PredictionWindow>,
-    hud: WindowHandle<ModeHud>,
+    window: WindowHandle<Panel>,
     /// The bridge connection, for click reports.
     writer: Rc<RefCell<Option<UnixStream>>>,
     /// Bumped on every HUD show, so only the latest timer hides it.
@@ -245,55 +279,39 @@ struct Panels {
 }
 
 impl Panels {
-    fn hide_candidates(&self, cx: &mut AsyncApp) {
-        let _ = self
-            .candidates
-            .update(cx, |_, window, _| panel::hide(window));
-    }
-
-    fn hide_prediction(&self, cx: &mut AsyncApp) {
-        let _ = self
-            .prediction
-            .update(cx, |_, window, _| panel::hide(window));
-    }
-
-    fn hide_hud(&self, cx: &mut AsyncApp) {
-        let _ = self.hud.update(cx, |_, window, _| panel::hide(window));
+    fn hide(&self, cx: &mut AsyncApp) {
+        let _ = self.window.update(cx, |panel, window, cx| {
+            panel.shown = Shown::Nothing;
+            panel::hide(window);
+            cx.notify();
+        });
     }
 
     fn handle(&self, msg: ToUi, cx: &mut AsyncApp) {
         match msg {
-            ToUi::Candidates {
-                anchor,
-                items,
-                selected,
-                locale: l,
-            } => {
+            ToUi::Candidates { anchor, items, selected, locale: l } => {
                 let l = locale(l);
                 let mut list = CandidateList::new(items.into_iter().map(item).collect());
                 list.select(selected);
                 let panel_size = candidate_size(&list, l);
                 let anchor = bounds(anchor);
-                let area = visible_area(anchor);
-                let origin: Point<Pixels> = place_panel(anchor, panel_size, area);
+                let origin: Point<Pixels> = place_panel(anchor, panel_size, visible_area(anchor));
                 let writer = self.writer.clone();
-                let _ = self.candidates.update(cx, |view, window, cx| {
-                    *view = CandidateWindow::new(list, l).on_select(move |index| {
-                        if let Some(stream) = writer.borrow_mut().as_mut() {
-                            let _ = write_frame(stream, &FromUi::CandidateClicked { index });
-                        }
+                let _ = self.window.update(cx, |panel, window, cx| {
+                    panel.candidates.update(cx, |view, cx| {
+                        *view = CandidateWindow::new(list, l).on_select(move |index| {
+                            if let Some(stream) = writer.borrow_mut().as_mut() {
+                                let _ = write_frame(stream, &FromUi::CandidateClicked { index });
+                            }
+                        });
+                        cx.notify();
                     });
+                    panel.shown = Shown::Candidates;
                     present(window, cx, panel_size, origin);
                     cx.notify();
                 });
-                self.hide_prediction(cx);
             }
-            ToUi::Prediction {
-                anchor,
-                items,
-                selected,
-                locale: l,
-            } => {
+            ToUi::Prediction { anchor, items, selected, locale: l } => {
                 let l = locale(l);
                 let mut list = PredictionList::new(items.into_iter().map(item).collect());
                 if let Some(i) = selected {
@@ -301,42 +319,49 @@ impl Panels {
                 }
                 let panel_size = prediction_size(&list, l);
                 let anchor = bounds(anchor);
-                let area = visible_area(anchor);
-                let origin = place_panel(anchor, panel_size, area);
-                let _ = self.prediction.update(cx, |view, window, cx| {
-                    *view = PredictionWindow::new(list, l);
+                let origin = place_panel(anchor, panel_size, visible_area(anchor));
+                let _ = self.window.update(cx, |panel, window, cx| {
+                    panel.prediction.update(cx, |view, cx| {
+                        *view = PredictionWindow::new(list, l);
+                        cx.notify();
+                    });
+                    panel.shown = Shown::Prediction;
                     present(window, cx, panel_size, origin);
                     cx.notify();
                 });
-                self.hide_candidates(cx);
             }
             ToUi::ModeHud { anchor, mode } => {
                 let panel_size = size(px(HUD_SIZE), px(HUD_SIZE));
                 let anchor = bounds(anchor);
-                let area = visible_area(anchor);
-                let origin = place_panel(anchor, panel_size, area);
-                let _ = self.hud.update(cx, |view, window, cx| {
-                    view.set_mode(input_mode(mode));
+                let origin = place_panel(anchor, panel_size, visible_area(anchor));
+                let _ = self.window.update(cx, |panel, window, cx| {
+                    panel.hud.update(cx, |view, cx| {
+                        view.set_mode(input_mode(mode));
+                        cx.notify();
+                    });
+                    panel.shown = Shown::Hud;
                     present(window, cx, panel_size, origin);
                     cx.notify();
                 });
                 let generation = self.hud_generation.get() + 1;
                 self.hud_generation.set(generation);
                 let current = self.hud_generation.clone();
-                let hud = self.hud;
+                let handle = self.window;
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     cx.background_executor().timer(HUD_DURATION).await;
                     if current.get() == generation {
-                        let _ = hud.update(cx, |_, window, _| panel::hide(window));
+                        let _ = handle.update(cx, |panel, window, cx| {
+                            if panel.shown == Shown::Hud {
+                                panel.shown = Shown::Nothing;
+                                panel::hide(window);
+                                cx.notify();
+                            }
+                        });
                     }
                 })
                 .detach();
             }
-            ToUi::Hide => {
-                self.hide_candidates(cx);
-                self.hide_prediction(cx);
-                self.hide_hud(cx);
-            }
+            ToUi::Hide => self.hide(cx),
         }
     }
 }
@@ -350,30 +375,23 @@ fn main() {
     std::thread::spawn(move || reader_thread(path, tx));
 
     application().run(move |cx: &mut App| {
-        let candidates = cx.open_window(offscreen_options(220.0, 64.0), |_, cx| {
-            cx.new(|_| CandidateWindow::new(CandidateList::new(Vec::new()), Locale::Ja))
-        });
-        let prediction = cx.open_window(offscreen_options(200.0, 64.0), |_, cx| {
-            cx.new(|_| PredictionWindow::new(PredictionList::new(Vec::new()), Locale::Ja))
-        });
-        let hud = cx.open_window(offscreen_options(HUD_SIZE, HUD_SIZE), |_, cx| {
-            cx.new(|_| ModeHud::new(InputMode::Hiragana, Locale::Ja))
+        let window = cx.open_window(offscreen_options(HUD_SIZE, HUD_SIZE), |_, cx| {
+            let candidates = cx.new(|_| CandidateWindow::new(CandidateList::new(Vec::new()), Locale::Ja));
+            let prediction = cx.new(|_| PredictionWindow::new(PredictionList::new(Vec::new()), Locale::Ja));
+            let hud = cx.new(|_| ModeHud::new(InputMode::Hiragana, Locale::Ja));
+            cx.new(|_| Panel { candidates, prediction, hud, shown: Shown::Nothing })
         });
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let (Ok(candidates), Ok(prediction), Ok(hud)) =
-                (candidates.await, prediction.await, hud.await)
-            else {
+            let Ok(window) = window.await else {
                 cx.update(|cx| cx.quit());
                 return;
             };
             let panels = Panels {
-                candidates,
-                prediction,
-                hud,
+                window,
                 writer: Rc::new(RefCell::new(None)),
                 hud_generation: Rc::new(Cell::new(0)),
             };
-            panels.handle(ToUi::Hide, cx);
+            panels.hide(cx);
             while let Some(event) = rx.next().await {
                 match event {
                     Event::Connected(stream) => *panels.writer.borrow_mut() = Some(stream),
