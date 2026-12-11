@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use chrono::NaiveDate;
+use ime_dict::lex::{LEX_TAG_ADV, LEX_TAG_IGNORE, lex_pos_tag, lex_stem};
 use ime_dict::{Dictionary, Kana2Cache, PosClass};
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
@@ -326,6 +327,21 @@ struct AssembleCtx<'a> {
 }
 
 #[derive(Default)]
+struct LexScratch {
+    prev_stem: String,
+    prev_non_adv_stem: String,
+    tmp_nodes: Vec<u32>,
+    buf_nodes: Vec<u32>,
+    buf_ranges: Vec<(u32, u32, i32)>,
+    active_ranges: Vec<(u32, u32, i32)>,
+    seg_cand_idxs: Vec<usize>,
+    seg_cand_offsets: Vec<usize>,
+    dp_costs: Vec<i64>,
+    dp_prev: Vec<usize>,
+    dp_offsets: Vec<usize>,
+}
+
+#[derive(Default)]
 struct ConvertScratch {
     lattice: FastLattice,
     kana2_cache: Kana2Cache,
@@ -341,6 +357,7 @@ struct ConvertScratch {
     knum: KnumScratch,
     cached_today: Option<(std::time::Instant, NaiveDate)>,
     collocation: collocation::CollocationScratch,
+    lex: LexScratch,
 }
 
 thread_local! {
@@ -370,6 +387,8 @@ pub struct Engine {
     predict_ok: Vec<bool>,
     /// Precomputed per-POS bit flags (`POS_FUNCTIONAL`, `POS_NUMBER`, `POS_PREFIX`).
     pos_flags: Vec<u8>,
+    /// Precomputed coarse lexical tag per POS id for `LEXB` bigram reranking.
+    lex_tags: Vec<u8>,
     /// Connection costs with Mozc's particle-omission bonus.
     connector: Connector,
 }
@@ -388,6 +407,7 @@ impl Engine {
         let pos_count = dict.pos_count();
         let mut adverb_ids = vec![false; pos_count];
         let mut predict_ok = vec![true; pos_count];
+        let mut lex_tags = vec![LEX_TAG_IGNORE; pos_count];
         dict.for_each_pos_name(|id, name| {
             let idx = id as usize;
             if idx < pos_count {
@@ -395,6 +415,7 @@ impl Engine {
                 // Field 6 of an IPA POS name is the conjugation form.
                 let form = name.split(',').nth(5).unwrap_or("*");
                 predict_ok[idx] = form == "*" || form == "基本形";
+                lex_tags[idx] = lex_pos_tag(dict.pos_class(id), name);
             }
         });
         for (idx, ok) in predict_ok.iter_mut().enumerate() {
@@ -426,6 +447,7 @@ impl Engine {
             adverb_ids,
             predict_ok,
             pos_flags,
+            lex_tags,
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
@@ -507,7 +529,7 @@ impl Engine {
             .viterbi
             .init_astar(&scratch.lattice, whole, &mut conn);
 
-        let Some(best_cost) = scratch
+        let Some(mut best_cost) = scratch
             .viterbi
             .next_path_into(&scratch.lattice, whole, &mut conn, &mut scratch.best_nodes)
         else {
@@ -519,6 +541,21 @@ impl Engine {
                 segments: Vec::new(),
             };
         };
+
+        scratch.lex.active_ranges.clear();
+        if self.dict.has_lex_bigrams() && reading.chars().count() >= 4 {
+            self.rerank_whole_paths(
+                &scratch.lattice,
+                reading,
+                whole,
+                &mut scratch.viterbi,
+                &mut conn,
+                &mut scratch.best_nodes,
+                &mut best_cost,
+                &mut scratch.surf_cache,
+                &mut scratch.lex,
+            );
+        }
 
         self.segment_spans_into(&scratch.lattice, &scratch.best_nodes, &mut scratch.spans);
 
@@ -574,26 +611,40 @@ impl Engine {
                     small_out = Some(out.clone());
                 }
                 if !done {
+                    let mut buf_iter = scratch.lex.active_ranges.iter();
                     while taken < self.config.nbest_paths {
-                        let Some(cost) = scratch.viterbi.next_path_into(
-                            &scratch.lattice,
-                            whole,
-                            &mut conn,
-                            bufs.path_nodes,
-                        ) else {
-                            break;
+                        let done = if let Some(&(s, e, cost)) = buf_iter.next() {
+                            taken += 1;
+                            self.push_assembled_path(
+                                &ctx,
+                                &scratch.lex.buf_nodes[s as usize..e as usize],
+                                cost,
+                                &mut bufs,
+                                &mut seen_count,
+                                &mut out,
+                            )
+                        } else {
+                            let Some(cost) = scratch.viterbi.next_path_into(
+                                &scratch.lattice,
+                                whole,
+                                &mut conn,
+                                bufs.path_nodes,
+                            ) else {
+                                break;
+                            };
+                            taken += 1;
+                            let nodes = std::mem::take(bufs.path_nodes);
+                            let d = self.push_assembled_path(
+                                &ctx,
+                                &nodes,
+                                cost,
+                                &mut bufs,
+                                &mut seen_count,
+                                &mut out,
+                            );
+                            *bufs.path_nodes = nodes;
+                            d
                         };
-                        taken += 1;
-                        let nodes = std::mem::take(bufs.path_nodes);
-                        let done = self.push_assembled_path(
-                            &ctx,
-                            &nodes,
-                            cost,
-                            &mut bufs,
-                            &mut seen_count,
-                            &mut out,
-                        );
-                        *bufs.path_nodes = nodes;
                         if need_early_snapshot && small_out.is_none() && seen_count >= min_limit {
                             small_out = Some(out.clone());
                         }
@@ -666,6 +717,8 @@ impl Engine {
                 &mut scratch.viterbi,
                 &mut conn,
                 Some((&scratch.best_nodes, best_cost)),
+                &scratch.lex.buf_nodes,
+                &scratch.lex.active_ranges,
                 &mut bufs,
             );
 
@@ -697,6 +750,8 @@ impl Engine {
                     &mut scratch.viterbi,
                     &mut conn,
                     None,
+                    &[],
+                    &[],
                     &mut bufs,
                 );
                 segments.push(Segment {
@@ -718,6 +773,7 @@ impl Engine {
             &mut segments,
             &history,
             &mut scratch.collocation,
+            &mut scratch.lex,
         );
         Conversion {
             reading: reading.to_string(),
@@ -742,7 +798,7 @@ impl Engine {
         viterbi.init_astar(&lattice, whole, &mut conn);
 
         let mut best_nodes = Vec::new();
-        let Some(best_cost) = viterbi.next_path_into(&lattice, whole, &mut conn, &mut best_nodes)
+        let Some(mut best_cost) = viterbi.next_path_into(&lattice, whole, &mut conn, &mut best_nodes)
         else {
             let mut candidates = rewriter::script_candidates(reading);
             history.rerank(&mut candidates);
@@ -752,6 +808,23 @@ impl Engine {
                 segments: Vec::new(),
             };
         };
+
+        let mut lex = LexScratch::default();
+        if self.dict.has_lex_bigrams() && reading.chars().count() >= 4 {
+            let mut surf_cache = NodeSurfCache::default();
+            surf_cache.reset(lattice.node_count(), lattice.homophone_count());
+            self.rerank_whole_paths(
+                &lattice,
+                reading,
+                whole,
+                &mut viterbi,
+                &mut conn,
+                &mut best_nodes,
+                &mut best_cost,
+                &mut surf_cache,
+                &mut lex,
+            );
+        }
 
         let mut spans = Vec::with_capacity(8);
         self.segment_spans_into(&lattice, &best_nodes, &mut spans);
@@ -787,6 +860,8 @@ impl Engine {
                 &mut viterbi,
                 &mut conn,
                 Some((&best_nodes, best_cost)),
+                &lex.buf_nodes,
+                &lex.active_ranges,
                 &mut bufs,
             )
         };
@@ -825,6 +900,8 @@ impl Engine {
                 &mut seg_vit,
                 &mut seg_conn,
                 None,
+                &[],
+                &[],
                 &mut bufs,
             );
             Segment {
@@ -847,6 +924,7 @@ impl Engine {
             &mut segments,
             &history,
             &mut coll_scratch,
+            &mut lex,
         );
         Conversion {
             reading: reading.to_string(),
@@ -862,7 +940,12 @@ impl Engine {
         segments: &mut [Segment],
         history: &UserHistory,
         coll_scratch: &mut collocation::CollocationScratch,
+        lex: &mut LexScratch,
     ) {
+        let mut reranked = false;
+        if self.dict.has_lex_bigrams() && segments.len() > 1 {
+            reranked |= self.lex_rerank_segments(segments, lex);
+        }
         if self.dict.collocation_count() > 0
             && segments.len() > 1
             && collocation::rewrite_dict(
@@ -872,13 +955,249 @@ impl Engine {
                 &self.adverb_ids,
                 coll_scratch,
             )
-            && !history.is_empty()
         {
+            reranked = true;
+        }
+        if reranked && !history.is_empty() {
             for s in segments.iter_mut() {
                 history.rerank(&mut s.candidates);
             }
         }
         compose_segments(reading, candidates, segments, history);
+    }
+
+    #[inline]
+    fn lex_tag_of(&self, lid: u16) -> u8 {
+        self.lex_tags.get(lid as usize).copied().unwrap_or(LEX_TAG_IGNORE)
+    }
+
+    fn path_lex_bonus(
+        &self,
+        lattice: &FastLattice,
+        reading: &str,
+        nodes: &[u32],
+        surf_cache: &mut NodeSurfCache,
+        prev_stem: &mut String,
+        prev_non_adv_stem: &mut String,
+    ) -> i32 {
+        if nodes.len() <= 1 {
+            return 0;
+        }
+        let mut total = 0i32;
+        let mut prev_tag = LEX_TAG_IGNORE;
+        prev_stem.clear();
+        let mut prev_non_adv_tag = LEX_TAG_IGNORE;
+        prev_non_adv_stem.clear();
+
+        for &node_idx in nodes {
+            let node = lattice.node(node_idx);
+            let tag = self.lex_tag_of(node.lid);
+            if tag == LEX_TAG_IGNORE {
+                continue;
+            }
+            let surf = surf_cache.get_or_decode(&self.dict, lattice, reading, node_idx, node);
+            let stem = lex_stem(tag, surf);
+            if prev_tag != LEX_TAG_IGNORE {
+                total += self.dict.lex_bigram_cost(prev_tag, prev_stem, tag, stem);
+                if prev_tag == LEX_TAG_ADV && prev_non_adv_tag != LEX_TAG_IGNORE {
+                    total += self
+                        .dict
+                        .lex_bigram_cost(prev_non_adv_tag, prev_non_adv_stem, tag, stem);
+                }
+            }
+            if prev_tag != LEX_TAG_ADV && prev_tag != LEX_TAG_IGNORE {
+                prev_non_adv_tag = prev_tag;
+                prev_non_adv_stem.clear();
+                prev_non_adv_stem.push_str(prev_stem);
+            }
+            prev_tag = tag;
+            prev_stem.clear();
+            prev_stem.push_str(stem);
+        }
+        total
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rerank_whole_paths<C: ConnCost>(
+        &self,
+        lattice: &FastLattice,
+        reading: &str,
+        whole: Span,
+        viterbi: &mut ViterbiScratch,
+        conn: &mut C,
+        best_nodes: &mut Vec<u32>,
+        best_cost: &mut i32,
+        surf_cache: &mut NodeSurfCache,
+        lex: &mut LexScratch,
+    ) {
+        lex.buf_nodes.clear();
+        lex.buf_ranges.clear();
+        lex.active_ranges.clear();
+
+        let orig_best_cost = *best_cost;
+        let mut best_score = orig_best_cost
+            + self.path_lex_bonus(
+                lattice,
+                reading,
+                best_nodes,
+                surf_cache,
+                &mut lex.prev_stem,
+                &mut lex.prev_non_adv_stem,
+            );
+        let mut best_idx = 0usize;
+
+        while lex.buf_ranges.len() < 11 {
+            let Some(cost) = viterbi.next_path_into(lattice, whole, conn, &mut lex.tmp_nodes) else {
+                break;
+            };
+            let start = lex.buf_nodes.len() as u32;
+            lex.buf_nodes.extend_from_slice(&lex.tmp_nodes);
+            let end = lex.buf_nodes.len() as u32;
+            lex.buf_ranges.push((start, end, cost));
+            if cost > orig_best_cost + 2500 {
+                break;
+            }
+        }
+        for idx in 0..lex.buf_ranges.len() {
+            let (s, e, cost) = lex.buf_ranges[idx];
+            let score = cost
+                + self.path_lex_bonus(
+                    lattice,
+                    reading,
+                    &lex.buf_nodes[s as usize..e as usize],
+                    surf_cache,
+                    &mut lex.prev_stem,
+                    &mut lex.prev_non_adv_stem,
+                );
+            if score < best_score {
+                best_score = score;
+                best_idx = idx + 1;
+            }
+        }
+        if best_idx > 0 {
+            let (cs, ce, chosen_cost) = lex.buf_ranges[best_idx - 1];
+            let old_s = lex.buf_nodes.len() as u32;
+            lex.buf_nodes.extend_from_slice(best_nodes);
+            let old_e = lex.buf_nodes.len() as u32;
+            best_nodes.clear();
+            best_nodes.extend_from_slice(&lex.buf_nodes[cs as usize..ce as usize]);
+            *best_cost = chosen_cost;
+            lex.active_ranges.push((old_s, old_e, orig_best_cost));
+            for (idx, &range) in lex.buf_ranges.iter().enumerate() {
+                if idx != best_idx - 1 {
+                    lex.active_ranges.push(range);
+                }
+            }
+        } else {
+            lex.active_ranges.extend_from_slice(&lex.buf_ranges);
+        }
+    }
+
+    fn lex_rerank_segments(&self, segments: &mut [Segment], lex: &mut LexScratch) -> bool {
+        let m = segments.len();
+        if m < 2 || segments.iter().any(|s| s.candidates.is_empty()) {
+            return false;
+        }
+
+        lex.seg_cand_idxs.clear();
+        lex.seg_cand_offsets.clear();
+        lex.dp_costs.clear();
+        lex.dp_prev.clear();
+        lex.dp_offsets.clear();
+
+        lex.seg_cand_offsets.push(0);
+        for seg in segments.iter() {
+            let top_cost = seg.candidates[0].cost;
+            for (j, c) in seg.candidates.iter().take(12).enumerate() {
+                if j == 0 || c.cost <= top_cost + 3000 {
+                    lex.seg_cand_idxs.push(j);
+                }
+            }
+            lex.seg_cand_offsets.push(lex.seg_cand_idxs.len());
+        }
+
+        lex.dp_offsets.push(0);
+        let s0 = lex.seg_cand_offsets[0];
+        let e0 = lex.seg_cand_offsets[1];
+        for &j in &lex.seg_cand_idxs[s0..e0] {
+            lex.dp_costs.push(i64::from(segments[0].candidates[j].cost));
+            lex.dp_prev.push(0);
+        }
+        lex.dp_offsets.push(lex.dp_costs.len());
+
+        for i in 1..m {
+            let adv_mid = i >= 2
+                && self.lex_tag_of(segments[i - 1].candidates[0].lid) == LEX_TAG_ADV;
+            let si = lex.seg_cand_offsets[i];
+            let ei = lex.seg_cand_offsets[i + 1];
+            let sp = lex.seg_cand_offsets[i - 1];
+            let ep = lex.seg_cand_offsets[i];
+            let dp_prev_off = lex.dp_offsets[i - 1];
+
+            for j_pos in si..ei {
+                let j = lex.seg_cand_idxs[j_pos];
+                let cj = &segments[i].candidates[j];
+                let tag_j = self.lex_tag_of(cj.lid);
+                let stem_j = lex_stem(tag_j, &cj.content);
+                let mut best_total = i64::MAX;
+                let mut best_k = 0usize;
+
+                for (k_pos, &k) in lex.seg_cand_idxs[sp..ep].iter().enumerate() {
+                    let ck = &segments[i - 1].candidates[k];
+                    let tag_k = self.lex_tag_of(ck.lid);
+                    let mut trans = 0i64;
+                    if tag_j != LEX_TAG_IGNORE {
+                        if tag_k != LEX_TAG_IGNORE {
+                            let stem_k = lex_stem(tag_k, &ck.content);
+                            trans += i64::from(
+                                self.dict.lex_bigram_cost(tag_k, stem_k, tag_j, stem_j),
+                            );
+                        }
+                        if adv_mid {
+                            let k2_pos = lex.dp_prev[dp_prev_off + k_pos];
+                            let s2 = lex.seg_cand_offsets[i - 2];
+                            let k2 = lex.seg_cand_idxs[s2 + k2_pos];
+                            let ck2 = &segments[i - 2].candidates[k2];
+                            let tag_k2 = self.lex_tag_of(ck2.lid);
+                            if tag_k2 != LEX_TAG_IGNORE {
+                                let stem_k2 = lex_stem(tag_k2, &ck2.content);
+                                trans += i64::from(
+                                    self.dict.lex_bigram_cost(tag_k2, stem_k2, tag_j, stem_j),
+                                );
+                            }
+                        }
+                    }
+                    let cand = lex.dp_costs[dp_prev_off + k_pos] + trans + i64::from(cj.cost);
+                    if cand < best_total {
+                        best_total = cand;
+                        best_k = k_pos;
+                    }
+                }
+                lex.dp_costs.push(best_total);
+                lex.dp_prev.push(best_k);
+            }
+            lex.dp_offsets.push(lex.dp_costs.len());
+        }
+
+        let last_start = lex.dp_offsets[m - 1];
+        let last_end = lex.dp_offsets[m];
+        let mut cur_pos = lex.dp_costs[last_start..last_end]
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, cost)| *cost)
+            .map_or(0, |(pos, _)| pos);
+
+        let mut reranked = false;
+        for i in (0..m).rev() {
+            let cand_idx = lex.seg_cand_idxs[lex.seg_cand_offsets[i] + cur_pos];
+            if cand_idx != 0 {
+                let chosen = segments[i].candidates.remove(cand_idx);
+                segments[i].candidates.insert(0, chosen);
+                reranked = true;
+            }
+            cur_pos = lex.dp_prev[lex.dp_offsets[i] + cur_pos];
+        }
+        reranked
     }
 
     /// Completions of a partly typed reading, best first, at most `limit`.
@@ -1795,12 +2114,15 @@ impl Engine {
         ctx.history.rerank(out);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble_lazy<C: ConnCost>(
         &self,
         ctx: &AssembleCtx<'_>,
         viterbi: &mut ViterbiScratch,
         conn: &mut C,
         first_path: Option<(&[u32], i32)>,
+        buf_nodes: &[u32],
+        buf_ranges: &[(u32, u32, i32)],
         bufs: &mut AssembleBuffers<'_>,
     ) -> Vec<Candidate> {
         let span_reading = ctx.lattice.reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
@@ -1825,21 +2147,35 @@ impl Engine {
             }
         }
 
+        let mut buf_iter = buf_ranges.iter();
         while taken < self.config.nbest_paths {
-            let Some(cost) = viterbi.next_path_into(ctx.lattice, ctx.span, conn, bufs.path_nodes) else {
-                break;
+            let done = if let Some(&(s, e, cost)) = buf_iter.next() {
+                taken += 1;
+                self.push_assembled_path(
+                    ctx,
+                    &buf_nodes[s as usize..e as usize],
+                    cost,
+                    bufs,
+                    &mut seen_count,
+                    &mut out,
+                )
+            } else {
+                let Some(cost) = viterbi.next_path_into(ctx.lattice, ctx.span, conn, bufs.path_nodes) else {
+                    break;
+                };
+                taken += 1;
+                let nodes = std::mem::take(bufs.path_nodes);
+                let d = self.push_assembled_path(
+                    ctx,
+                    &nodes,
+                    cost,
+                    bufs,
+                    &mut seen_count,
+                    &mut out,
+                );
+                *bufs.path_nodes = nodes;
+                d
             };
-            taken += 1;
-            let nodes = std::mem::take(bufs.path_nodes);
-            let done = self.push_assembled_path(
-                ctx,
-                &nodes,
-                cost,
-                bufs,
-                &mut seen_count,
-                &mut out,
-            );
-            *bufs.path_nodes = nodes;
             if done {
                 break;
             }
@@ -2198,5 +2534,65 @@ mod tests {
         let cands = e.predict("てん", 10);
         assert_eq!(surfaces(&cands), vec!["転機", "天気"]);
         assert_eq!(cands[0].source, CandidateSource::History);
+    }
+
+    fn build_lex_test_dict(with_lex: bool) -> Dictionary {
+        use ime_dict::lex::{LEX_TAG_NOUN, LEX_TAG_VERB, lex_pair_hash};
+        use ime_dict::segmenter::BoundaryTable;
+        use ime_dict::{ConnectionMatrix, DictionaryBuilder, RawEntry};
+
+        // POS ids:
+        // 0: BOS/EOS
+        // 1: 名詞,一般
+        // 2: 助詞,格助詞,一般,*
+        // 3: 副詞,一般,*,*,*,*
+        // 4: 動詞,自立,*,*,五段・ラ行,基本形
+        let pos_names = vec![
+            "BOS/EOS,*,*,*".to_string(),
+            "名詞,一般,*,*,*,*".to_string(),
+            "助詞,格助詞,一般,*".to_string(),
+            "副詞,一般,*,*,*,*".to_string(),
+            "動詞,自立,*,*,五段・ラ行,基本形".to_string(),
+        ];
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(vec![
+            RawEntry { reading: "あめ".into(), lid: 1, rid: 1, cost: 1000, surface: "雨".into() },
+            RawEntry { reading: "が".into(), lid: 2, rid: 2, cost: 500, surface: "が".into() },
+            RawEntry { reading: "よく".into(), lid: 3, rid: 3, cost: 1000, surface: "よく".into() },
+            RawEntry { reading: "ふる".into(), lid: 4, rid: 4, cost: 1000, surface: "振る".into() },
+            RawEntry { reading: "ふる".into(), lid: 4, rid: 4, cost: 1200, surface: "降る".into() },
+        ]);
+        let n = pos_names.len();
+        b.set_connection(ConnectionMatrix { size: n, costs: vec![100; n * n] });
+        // Segment boundaries: split after 助詞(2)->動詞(4), 助詞(2)->副詞(3), 副詞(3)->動詞(4).
+        let mut bits = vec![0u8; (n * n).div_ceil(8)];
+        for (r, l) in [(2, 4), (2, 3), (3, 4)] {
+            let idx = r * n + l;
+            bits[idx / 8] |= 1 << (idx % 8);
+        }
+        b.set_boundaries(BoundaryTable { size: n, bits });
+        b.set_pos_names(pos_names);
+        if with_lex {
+            let h = lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
+            b.set_lex_bigrams(vec![(h, -800)], 16);
+        }
+        Dictionary::from_bytes(b.build().expect("build lex test dict")).expect("load lex test dict")
+    }
+
+    #[test]
+    fn lex_bigram_reranks_homophone_and_skips_adverb() {
+        let base_engine = Engine::new(build_lex_test_dict(false), EngineConfig::default()).unwrap();
+        let lex_engine = Engine::new(build_lex_test_dict(true), EngineConfig::default()).unwrap();
+
+        assert!(!base_engine.dictionary().has_lex_bigrams());
+        assert!(lex_engine.dictionary().has_lex_bigrams());
+
+        // Without LEXB: "振る" (cost 1000) beats "降る" (cost 1200).
+        assert_eq!(base_engine.convert("あめがふる").best().unwrap().surface, "雨が振る");
+        assert_eq!(base_engine.convert("あめがよくふる").best().unwrap().surface, "雨がよく振る");
+
+        // With LEXB: (N,"雨") -> (V,"降") (-800) flips both direct and adverb-skipped cases.
+        assert_eq!(lex_engine.convert("あめがふる").best().unwrap().surface, "雨が降る");
+        assert_eq!(lex_engine.convert("あめがよくふる").best().unwrap().surface, "雨がよく降る");
     }
 }

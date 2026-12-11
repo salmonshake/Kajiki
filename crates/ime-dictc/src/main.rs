@@ -1,11 +1,13 @@
 //! `ime-dictc`: compiles Mozc dictionary sources into a ReMozc binary dictionary.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
+use ime_dict::lex::parse_lex_bigrams_tsv;
+use ime_dict::mozc::{ConnectionMatrix, parse_connection_single_column, parse_dictionary_tsv};
 use ime_dict::mozc_extra::{
     aux_entries, filter_entries, manual_entries, parse_collocations, reading_correction_entries,
 };
@@ -46,6 +48,15 @@ enum Command {
         /// ../dictionary_manual/*.tsv, collocation.txt) found next to --mozc-dir.
         #[arg(long)]
         no_extras: bool,
+        /// TSV of `reading\tlid\trid\tsurface\tdelta` word cost adjustments. May be repeated.
+        #[arg(long = "cost-deltas")]
+        cost_deltas: Vec<PathBuf>,
+        /// TSV of `rid\tlid\tdelta` connection cost adjustments. May be repeated.
+        #[arg(long = "conn-deltas")]
+        conn_deltas: Vec<PathBuf>,
+        /// TSV of `tag1\tstem1\ttag2\tstem2\tcost_delta` lexical stem bigrams.
+        #[arg(long = "lex-bigrams")]
+        lex_bigrams: Option<PathBuf>,
         /// Output file.
         #[arg(short, long)]
         output: PathBuf,
@@ -65,8 +76,22 @@ fn main() -> Result<()> {
             id_def,
             segmenter,
             no_extras,
+            cost_deltas,
+            conn_deltas,
+            lex_bigrams,
             output,
-        } => build(mozc_dir.as_deref(), dicts, connection, id_def, segmenter, no_extras, &output),
+        } => build(
+            mozc_dir.as_deref(),
+            dicts,
+            connection,
+            id_def,
+            segmenter,
+            no_extras,
+            &cost_deltas,
+            &conn_deltas,
+            lex_bigrams.as_deref(),
+            &output,
+        ),
         Command::Info { dictionary } => info(&dictionary),
         Command::Lookup {
             dictionary,
@@ -93,6 +118,7 @@ fn mozc_dictionary_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     mozc_dir: Option<&Path>,
     mut dicts: Vec<PathBuf>,
@@ -100,6 +126,9 @@ fn build(
     id_def: Option<PathBuf>,
     segmenter: Option<PathBuf>,
     no_extras: bool,
+    cost_deltas: &[PathBuf],
+    conn_deltas: &[PathBuf],
+    lex_bigrams: Option<&Path>,
     output: &Path,
 ) -> Result<()> {
     let start = Instant::now();
@@ -141,7 +170,7 @@ fn build(
         },
     );
     let parsed = parsed?;
-    let matrix = matrix?;
+    let mut matrix = matrix?;
     let pos_names = pos_names?;
 
     let mut builder = DictionaryBuilder::new();
@@ -194,8 +223,16 @@ fn build(
         eprintln!("{}: {} collocations", path.display(), collocations.len());
         builder.set_collocations(collocations);
     }
+    if !cost_deltas.is_empty() {
+        let adjusted = apply_cost_deltas(&mut base, &mut added, cost_deltas)?;
+        eprintln!("cost-deltas: {} entries adjusted", adjusted);
+    }
     builder.add_entries(base);
     builder.add_entries(added);
+    if !conn_deltas.is_empty() {
+        let adjusted = apply_conn_deltas(&mut matrix, conn_deltas)?;
+        eprintln!("conn-deltas: {} cells adjusted", adjusted);
+    }
     eprintln!("connection: {}x{}, pos: {}", matrix.size, matrix.size, pos_names.len());
     if let Some(path) = &segmenter {
         let rules = parse_segmenter_def(&read(path)?)?;
@@ -212,19 +249,121 @@ fn build(
     }
     builder.set_connection(matrix);
     builder.set_pos_names(pos_names);
+    if let Some(path) = lex_bigrams {
+        let entries = parse_lex_bigrams_tsv(&read(path)?)?;
+        eprintln!("{}: {} lex bigrams", path.display(), entries.len());
+        builder.set_lex_bigrams(entries, 16);
+    }
     let bytes = builder.build()?;
     std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
 
     let dict = Dictionary::open(output)?;
     eprintln!(
-        "wrote {} ({:.1} MiB, {} entries, {} readings) in {:.2?}",
+        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams) in {:.2?}",
         output.display(),
         bytes.len() as f64 / (1024.0 * 1024.0),
         dict.entry_count(),
         dict.key_count(),
+        dict.lex_bigram_count(),
         start.elapsed()
     );
     Ok(())
+}
+
+fn apply_cost_deltas(
+    base: &mut [RawEntry],
+    added: &mut [RawEntry],
+    paths: &[PathBuf],
+) -> Result<usize> {
+    let mut by_reading: HashMap<String, Vec<(u16, u16, String, i64)>> = HashMap::new();
+    for path in paths {
+        let text = read(path)?;
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 5 {
+                bail!("{}:{}: expected reading\\tlid\\trid\\tsurface\\tdelta", path.display(), idx + 1);
+            }
+            let reading = cols[0];
+            let lid: u16 = cols[1]
+                .parse()
+                .with_context(|| format!("{}:{}: invalid lid", path.display(), idx + 1))?;
+            let rid: u16 = cols[2]
+                .parse()
+                .with_context(|| format!("{}:{}: invalid rid", path.display(), idx + 1))?;
+            let surface = cols[3];
+            let delta: i32 = cols[4]
+                .parse()
+                .with_context(|| format!("{}:{}: invalid delta", path.display(), idx + 1))?;
+
+            let list = by_reading.entry(reading.to_string()).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|(l, r, s, _)| *l == lid && *r == rid && s == surface)
+            {
+                existing.3 += i64::from(delta);
+            } else {
+                list.push((lid, rid, surface.to_string(), i64::from(delta)));
+            }
+        }
+    }
+
+    let mut adjusted = 0usize;
+    for entry in base.iter_mut().chain(added.iter_mut()) {
+        if let Some(list) = by_reading.get(entry.reading.as_str())
+            && let Some((_, _, _, delta)) = list
+                .iter()
+                .find(|(l, r, s, _)| *l == entry.lid && *r == entry.rid && s == &entry.surface)
+        {
+            entry.cost = (i64::from(entry.cost) + *delta)
+                .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            adjusted += 1;
+        }
+    }
+    Ok(adjusted)
+}
+
+fn apply_conn_deltas(matrix: &mut ConnectionMatrix, paths: &[PathBuf]) -> Result<usize> {
+    let mut adjusted = 0usize;
+    for path in paths {
+        let text = read(path)?;
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 3 {
+                bail!("{}:{}: expected rid\\tlid\\tdelta", path.display(), idx + 1);
+            }
+            let rid: usize = cols[0]
+                .parse()
+                .with_context(|| format!("{}:{}: invalid rid", path.display(), idx + 1))?;
+            let lid: usize = cols[1]
+                .parse()
+                .with_context(|| format!("{}:{}: invalid lid", path.display(), idx + 1))?;
+            let delta: i32 = cols[2]
+                .parse()
+                .with_context(|| format!("{}:{}: invalid delta", path.display(), idx + 1))?;
+            if rid >= matrix.size || lid >= matrix.size {
+                bail!(
+                    "{}:{}: (rid={}, lid={}) out of bounds for {}x{} matrix",
+                    path.display(),
+                    idx + 1,
+                    rid,
+                    lid,
+                    matrix.size,
+                    matrix.size
+                );
+            }
+            let cell = &mut matrix.costs[rid * matrix.size + lid];
+            *cell = (i32::from(*cell) + delta)
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            adjusted += 1;
+        }
+    }
+    Ok(adjusted)
 }
 
 fn info(path: &Path) -> Result<()> {
@@ -235,6 +374,7 @@ fn info(path: &Path) -> Result<()> {
     println!("connection: {}x{}", dict.connection_size(), dict.connection_size());
     println!("segmenter:  {}", if dict.has_segmenter() { "yes" } else { "no" });
     println!("penalties:  {}", if dict.has_penalties() { "yes" } else { "no" });
+    println!("lex_bigrams: {}", dict.lex_bigram_count());
     Ok(())
 }
 

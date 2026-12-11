@@ -60,6 +60,7 @@ const TAG_SEGB: [u8; 4] = *b"SEGB";
 const TAG_COLL: [u8; 4] = *b"COLL";
 /// Optional: boundary.def prefix/suffix penalties (count u32 | prefix u16[count] | suffix u16[count]).
 const TAG_BDRY: [u8; 4] = *b"BDRY";
+const TAG_LEXB: [u8; 4] = *b"LEXB";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -940,6 +941,8 @@ pub struct Dictionary {
     coll_first_chars: [u64; 16],
     /// (count, payload range) when the dictionary carries boundary.def penalties.
     bdry: Option<(usize, Range<usize>)>,
+    /// Compact open-addressed lexical stem-bigram table, when present.
+    lexb: Option<crate::lex::LexBigramTable>,
 }
 
 impl Dictionary {
@@ -1113,6 +1116,11 @@ impl Dictionary {
             .as_ref()
             .map_or([0u64; 16], build_collocation_first_char_filter);
 
+        let lexb = match sections.get(&TAG_LEXB) {
+            None => None,
+            Some(r) => Some(crate::lex::LexBigramTable::parse(b, r.clone())?),
+        };
+
         Ok(Dictionary {
             keys,
             posp: posp_sec.start + 4..posp_sec.end,
@@ -1128,6 +1136,7 @@ impl Dictionary {
             collocations,
             coll_first_chars,
             bdry,
+            lexb,
             data,
         })
     }
@@ -1149,6 +1158,27 @@ impl Dictionary {
     #[inline]
     pub fn raw_bytes(&self) -> &[u8] {
         self.bytes()
+    }
+
+    #[inline]
+    pub fn has_lex_bigrams(&self) -> bool {
+        self.lexb.is_some()
+    }
+
+    #[inline]
+    pub fn lex_bigram_count(&self) -> usize {
+        self.lexb.as_ref().map_or(0, |t| t.count())
+    }
+
+    #[inline]
+    pub fn lex_bigram_cost(&self, tag1: u8, stem1: &str, tag2: u8, stem2: &str) -> i32 {
+        match &self.lexb {
+            Some(table) => {
+                let hash = crate::lex::lex_pair_hash(tag1, stem1, tag2, stem2);
+                table.get(self.bytes(), hash)
+            }
+            None => 0,
+        }
     }
 
     #[inline]
@@ -1683,6 +1713,7 @@ pub struct DictionaryBuilder {
     boundaries: Option<BoundaryTable>,
     collocations: Vec<String>,
     penalties: Option<PenaltyTable>,
+    lex_bigrams: Option<(Vec<(u64, i32)>, i16)>,
 }
 
 impl DictionaryBuilder {
@@ -1712,6 +1743,10 @@ impl DictionaryBuilder {
 
     pub fn set_penalties(&mut self, table: PenaltyTable) {
         self.penalties = Some(table);
+    }
+
+    pub fn set_lex_bigrams(&mut self, entries: Vec<(u64, i32)>, scale: i16) {
+        self.lex_bigrams = Some((entries, scale));
     }
 
     pub fn entry_count(&self) -> usize {
@@ -2206,6 +2241,11 @@ impl DictionaryBuilder {
             }
         }
 
+        let mut lexb = Vec::new();
+        if let Some((entries, scale)) = &self.lex_bigrams {
+            lexb = crate::lex::encode_lex_bigrams(entries, *scale);
+        }
+
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys_bytes),
             (TAG_POSP, &posp),
@@ -2223,6 +2263,9 @@ impl DictionaryBuilder {
         }
         if self.penalties.is_some() {
             sections.push((TAG_BDRY, &bdry));
+        }
+        if self.lex_bigrams.is_some() {
+            sections.push((TAG_LEXB, &lexb));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
