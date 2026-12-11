@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ime-dict", "crates/ime-dictc", "crates/ime-core", "crates/ime-ui", "crates/ime-protocol", "crates/ime-session", "crates/ime-bridge"]
+members = ["crates/ime-dict", "crates/ime-dictc", "crates/ime-core", "crates/ime-session", "crates/ime-bridge"]
 
 [workspace.package]
 version = "0.1.0"

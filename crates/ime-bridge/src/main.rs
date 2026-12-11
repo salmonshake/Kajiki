@@ -3,35 +3,30 @@
 //! macOS starts it when the user picks ReMozc as the input source. It creates
 //! an `IMKServer` under the connection name from Info.plist; IMK then makes one
 //! `ReMozcInputController` per text client. The conversion engine is loaded
-//! once and shared. Candidates are drawn by the helper app
-//! (`Contents/Helpers/ReMozcCandidates.app`) over a Unix socket.
+//! once and shared. Candidates are drawn in this process with AppKit (`ui`).
 //!
-//! Environment overrides (for development): `REMOZC_DIC` (dictionary path),
-//! `REMOZC_UI` (helper executable).
+//! Environment override (for development): `REMOZC_DIC` (dictionary path).
 
 mod controller;
 mod keys;
-mod main_queue;
-mod ui_link;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ime_core::{Engine, EngineConfig};
-use ime_protocol::Locale;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AllocAnyThread, ClassType, MainThreadMarker, msg_send};
 use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSBundle, NSRect, NSString};
+use objc2_foundation::{NSBundle, NSString};
 use objc2_input_method_kit::IMKServer;
 
 use crate::controller::Controller;
-use crate::ui_link::UiLink;
+use crate::ui::Locale;
 
 static ENGINE: OnceLock<Option<Arc<Engine>>> = OnceLock::new();
-static UI: OnceLock<Option<UiLink>> = OnceLock::new();
 static LOCALE: OnceLock<Locale> = OnceLock::new();
 
 fn resource_path(name: &str) -> Option<PathBuf> {
@@ -77,18 +72,6 @@ pub(crate) fn save_history_soon() {
     }
 }
 
-pub(crate) fn ui() -> Option<&'static UiLink> {
-    UI.get_or_init(|| {
-        let helper = std::env::var_os("REMOZC_UI").map(PathBuf::from).or_else(|| {
-            let bundle = NSBundle::mainBundle().bundlePath().to_string();
-            let path = PathBuf::from(bundle)
-                .join("Contents/Helpers/ReMozcCandidates.app/Contents/MacOS/remozc-candidates");
-            path.exists().then_some(path)
-        });
-        UiLink::start(helper).ok()
-    })
-    .as_ref()
-}
 
 /// Japanese UI when the first preferred language is Japanese.
 pub(crate) fn locale() -> Locale {
@@ -104,30 +87,10 @@ pub(crate) fn locale() -> Locale {
                 first.as_ref().map(|s| s.to_string())
             }
         });
-        match first {
-            Some(lang) if !lang.starts_with("ja") => Locale::En,
-            _ => Locale::Ja,
-        }
+        Locale::from_first_language(first.as_deref())
     })
 }
 
-/// Height of the primary screen, for converting AppKit coordinates.
-pub(crate) fn primary_screen_height() -> f64 {
-    let Some(class) = AnyClass::get(c"NSScreen") else { return 0.0 };
-    // SAFETY: `+[NSScreen screens]` returns an NSArray of NSScreen.
-    unsafe {
-        let screens: *mut AnyObject = msg_send![class, screens];
-        if screens.is_null() {
-            return 0.0;
-        }
-        let first: *mut AnyObject = msg_send![screens, firstObject];
-        if first.is_null() {
-            return 0.0;
-        }
-        let frame: NSRect = msg_send![first, frame];
-        frame.size.height
-    }
-}
 
 /// Appends panics to ~/Library/Logs/ReMozc/bridge.log: an input method has no
 /// terminal, and a panic inside an Objective-C callback aborts the process.
@@ -150,9 +113,43 @@ fn install_panic_log() {
     }));
 }
 
+/// `ime-bridge --demo-panel`: shows the candidate list, the prediction list and
+/// the HUD for two seconds each near (300, 700) on screen, then exits. For
+/// checking the panel without going through a text client.
+fn demo_panel(mtm: MainThreadMarker) {
+    use crate::ui::{Annotation, Content, Item, Locale, Panel, Rect};
+    use objc2_foundation::{NSDate, NSRunLoop};
+    let _app = NSApplication::sharedApplication(mtm);
+    let panel = Panel::new(mtm);
+    let anchor = Rect::new(300.0, 700.0, 1.0, 18.0);
+    let item = |t: &str, a: Option<Annotation>| Item { text: t.to_string(), annotation: a };
+    let mut candidates: Vec<Item> =
+        ["記者", "汽車", "帰社", "貴社", "喜捨", "騎射", "キシャ", "きしゃ"].iter().map(|t| item(t, None)).collect();
+    candidates.push(item("ｷｼｬ", Some(Annotation::HalfWidth)));
+    candidates.extend((10..=12).map(|i| item(&format!("候補{i}"), None)));
+    let predictions = ["ありがとう", "ありがとうございます", "有難う", "国際連合教育科学文化機関憲章第一条に基づく"]
+        .iter()
+        .map(|t| item(t, None))
+        .collect();
+    let steps = [
+        Content::Candidates { items: candidates, selected: 1, locale: locale() },
+        Content::Prediction { items: predictions, selected: Some(1), locale: Locale::En },
+        Content::Hud { symbol: "あ" },
+    ];
+    for content in steps {
+        panel.show(content, anchor);
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(2.0));
+    }
+    panel.hide();
+}
+
 fn main() {
     install_panic_log();
     let mtm = MainThreadMarker::new().expect("ime-bridge must start on the main thread");
+    if std::env::args().any(|a| a == "--demo-panel") {
+        demo_panel(mtm);
+        return;
+    }
     // IMK looks the controller class up by name: register it first.
     let _ = Controller::class();
 
@@ -167,12 +164,9 @@ fn main() {
     let _server: Option<Retained<IMKServer>> = unsafe {
         msg_send![IMKServer::alloc(), initWithName: &*connection, bundleIdentifier: bundle_id.as_deref()]
     };
-    // Load the dictionary and start the UI helper now rather than on the
-    // first key.
+    // Load the dictionary and build the panel now rather than on the first key.
     let _ = engine();
-    if let Some(ui) = ui() {
-        ui.warm_up();
-    }
+    controller::warm_up(mtm);
 
     NSApplication::sharedApplication(mtm).run();
 }

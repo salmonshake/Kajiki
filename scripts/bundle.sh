@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds ReMozc.app (the input method) with its candidate-window helper and the
-# dictionary, and signs it ad hoc. Does not install; see scripts/install.sh.
+# Builds ReMozc.app (the input method) with the dictionary and signs it ad
+# hoc. Does not install; see scripts/install.sh.
 #
 #   scripts/bundle.sh            # -> target/dist/ReMozc.app (or $CARGO_TARGET_DIR/dist)
 #
@@ -11,19 +11,16 @@ cd "$(dirname "$0")/.."
 TARGET=${CARGO_TARGET_DIR:-target}
 DIC=${REMOZC_DIC:-data/mozc/remozc.dic}
 APP=$TARGET/dist/ReMozc.app
-HELPER=$APP/Contents/Helpers/ReMozcCandidates.app
 BUNDLE_ID=dev.remozc.inputmethod.ReMozc
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 [ -f "$DIC" ] || { echo "missing dictionary: $DIC" >&2; exit 1; }
 
 cargo build --release -p ime-bridge
-cargo build --release -p ime-ui --bin remozc-candidates
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HELPER/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$TARGET/release/ime-bridge" "$APP/Contents/MacOS/"
-cp "$TARGET/release/remozc-candidates" "$HELPER/Contents/MacOS/"
 cp "$DIC" "$APP/Contents/Resources/remozc.dic"
 swift scripts/make-icon.swift "$APP/Contents/Resources/icon.tiff"
 
@@ -68,22 +65,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-cat > "$HELPER/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleIdentifier</key><string>dev.remozc.ReMozcCandidates</string>
-  <key>CFBundleName</key><string>ReMozcCandidates</string>
-  <key>CFBundleExecutable</key><string>remozc-candidates</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>LSUIElement</key><true/>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
-</dict>
-</plist>
-PLIST
 
 # Display names for the input source list and the input menu (without them
 # macOS shows the raw input-mode ID).
@@ -93,9 +74,7 @@ for lang in ja en; do
     "$BUNDLE_ID" "$BUNDLE_ID" > "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
 done
 
-plutil -lint "$APP/Contents/Info.plist" "$HELPER/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
-# Sign inside out: the helper first, then the app around it.
-codesign --force --sign - "$HELPER"
+plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "built $APP"

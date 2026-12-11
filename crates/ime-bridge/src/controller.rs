@@ -1,16 +1,16 @@
 //! The IMKInputController subclass: one per client text view. It feeds key
 //! events to an `ime_session::Session` and writes the result back to the client
-//! (marked text, committed text) and to the UI helper (candidates, mode HUD).
+//! (marked text, committed text) and to the panel (candidates, predictions,
+//! mode HUD).
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use ime_core::{CandidateSource, Engine};
-use ime_protocol::{Annotation, InputMode, Item, Rect, ToUi};
 use ime_session::{Mode, Response, SegmentStyle, Session};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, Message, define_class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSPoint, NSRange,
@@ -19,7 +19,8 @@ use objc2_foundation::{
 use objc2_input_method_kit::{IMKInputController, IMKServer};
 
 use crate::keys::{Modifiers, map_key};
-use crate::{engine, locale, primary_screen_height, ui};
+use crate::ui::{Annotation, Content, Item, Panel, Rect};
+use crate::{engine, locale};
 
 // TSM highlight styles for `markForStyle:atRange:` (AERegistry.h).
 const HILITE_RAW_TEXT: isize = 2;
@@ -28,12 +29,25 @@ const HILITE_SELECTED_CONVERTED_TEXT: isize = 5;
 
 thread_local! {
     /// The controller whose candidate window is showing (main thread only), so
-    /// a click from the UI helper reaches the right session and client.
+    /// a click on the panel reaches the right session and client.
     static ACTIVE: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
+    /// The one panel (main thread only), made on first use.
+    static PANEL: std::cell::OnceCell<Panel> = const { std::cell::OnceCell::new() };
+}
+
+/// Runs `f` with the panel, creating it first if needed.
+fn with_panel(f: impl FnOnce(&Panel)) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    PANEL.with(|cell| f(cell.get_or_init(|| Panel::new(mtm))));
+}
+
+/// Builds the panel ahead of the first key.
+pub fn warm_up(_mtm: MainThreadMarker) {
+    with_panel(|_| {});
 }
 
 /// Applies a click on candidate `index` to the controller that showed the
-/// window. Runs on the main thread.
+/// window. Runs on the main thread (from the panel's mouseDown:).
 pub fn candidate_clicked(index: usize) {
     let Some(controller) = ACTIVE.with(|a| a.borrow().clone()) else { return };
     // SAFETY: `-[IMKInputController client]` returns the current client, which
@@ -134,11 +148,14 @@ impl Controller {
     }
 
     fn hide_ui(&self) {
-        if self.ivars().ui_shown.replace(false)
-            && let Some(ui) = ui()
-        {
-            ui.send(&ToUi::Hide);
+        if self.ivars().ui_shown.replace(false) {
+            with_panel(|panel| panel.hide());
         }
+    }
+
+    fn show_ui(&self, content: Content, anchor: Rect) {
+        with_panel(|panel| panel.show(content, anchor));
+        self.ivars().ui_shown.set(true);
     }
 
     fn apply(&self, response: &Response, client: &AnyObject) {
@@ -150,20 +167,14 @@ impl Controller {
         }
         if let Some(view) = &response.candidates {
             let anchor = caret_rect(client, response.preedit.focus_utf16());
-            let items = view.items.iter().map(|c| Item { text: c.surface.clone(), annotation: annotation(c.source) }).collect();
-            if let Some(ui) = ui() {
-                ui.send(&ToUi::Candidates { anchor, items, selected: view.selected, locale: locale() });
-                self.ivars().ui_shown.set(true);
-                ACTIVE.with(|a| *a.borrow_mut() = Some(self.retain()));
-            }
+            let items = view.items.iter().map(item).collect();
+            self.show_ui(Content::Candidates { items, selected: view.selected, locale: locale() }, anchor);
+            ACTIVE.with(|a| *a.borrow_mut() = Some(self.retain()));
         } else if let Some(view) = &response.predictions {
             // Predictions hang under the start of the composition.
             let anchor = caret_rect(client, 0);
-            let items = view.items.iter().map(|c| Item { text: c.surface.clone(), annotation: annotation(c.source) }).collect();
-            if let Some(ui) = ui() {
-                ui.send(&ToUi::Prediction { anchor, items, selected: view.selected, locale: locale() });
-                self.ivars().ui_shown.set(true);
-            }
+            let items = view.items.iter().map(item).collect();
+            self.show_ui(Content::Prediction { items, selected: view.selected, locale: locale() }, anchor);
         } else {
             self.hide_ui();
         }
@@ -171,13 +182,11 @@ impl Controller {
             crate::save_history_soon();
         }
         if let Some(mode) = response.mode_changed {
-            let mode = match mode {
-                Mode::Hiragana => InputMode::Hiragana,
-                Mode::Direct => InputMode::HalfWidthAlphanumeric,
+            let symbol = match mode {
+                Mode::Hiragana => "あ",
+                Mode::Direct => "A",
             };
-            if let Some(ui) = ui() {
-                ui.send(&ToUi::ModeHud { anchor: caret_rect(client, 0), mode });
-            }
+            self.show_ui(Content::Hud { symbol }, caret_rect(client, 0));
         }
     }
 
@@ -222,14 +231,18 @@ fn insert_text(client: &AnyObject, text: &str) {
     }
 }
 
-/// The screen rectangle of marked-text character `index`, in the protocol's
-/// top-left coordinates.
+/// The screen rectangle of marked-text character `index`, in AppKit screen
+/// coordinates (what the panel placement uses).
 fn caret_rect(client: &AnyObject, index: usize) -> Rect {
     let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
     // SAFETY: the client conforms to IMKTextInput; the method fills `rect`.
     let _: Option<Retained<AnyObject>> =
         unsafe { msg_send![client, attributesForCharacterIndex: index, lineHeightRectangle: &mut rect] };
-    Rect::from_appkit(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, primary_screen_height())
+    Rect::new(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+}
+
+fn item(c: &ime_core::Candidate) -> Item {
+    Item { text: c.surface.clone(), annotation: annotation(c.source) }
 }
 
 fn annotation(source: CandidateSource) -> Option<Annotation> {

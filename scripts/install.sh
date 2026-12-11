@@ -14,7 +14,6 @@ DEST="$HOME/Library/Input Methods/ReMozc.app"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 pkill -f 'ReMozc.app/Contents/MacOS/ime-bridge' 2>/dev/null || true
-pkill -f 'ReMozcCandidates.app/Contents/MacOS/remozc-candidates' 2>/dev/null || true
 
 if [ "${1:-}" = "--remove" ]; then
   "$LSREGISTER" -u "$DEST" 2>/dev/null || true

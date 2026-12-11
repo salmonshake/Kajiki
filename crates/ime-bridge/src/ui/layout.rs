@@ -1,0 +1,325 @@
+//! What the candidate panel shows and where: pages, labels, sizes, placement
+//! and hit testing. No AppKit here, so it is unit tested.
+//!
+//! Screen geometry is in AppKit coordinates (points, bottom-left origin of the
+//! primary screen, y up), the same space the text client reports the caret in
+//! and NSScreen / NSWindow use, so nothing needs converting. Inside the panel
+//! the view is flipped (y down from the top edge).
+
+/// Candidates per page.
+pub const PAGE_SIZE: usize = 9;
+
+// Metrics from design/candidate-window (points).
+pub const PADDING: f64 = 4.0;
+pub const ROW_HEIGHT: f64 = 28.0;
+pub const ROW_PADDING_X: f64 = 8.0;
+pub const INDEX_WIDTH: f64 = 18.0;
+pub const INDEX_GAP: f64 = 6.0;
+pub const ANNOTATION_GAP: f64 = 12.0;
+pub const ANNOTATION_MAX_WIDTH: f64 = 96.0;
+pub const FOOTER_HEIGHT: f64 = 26.0;
+pub const HEADER_HEIGHT: f64 = 22.0;
+/// Gap between the prediction header and the first row (holds the divider).
+pub const HEADER_GAP: f64 = 3.0;
+pub const PANEL_RADIUS: f64 = 10.0;
+pub const ROW_RADIUS: f64 = 6.0;
+pub const CANDIDATE_MIN_WIDTH: f64 = 220.0;
+pub const CANDIDATE_MAX_WIDTH: f64 = 420.0;
+pub const PREDICTION_MIN_WIDTH: f64 = 200.0;
+pub const PREDICTION_MAX_WIDTH: f64 = 360.0;
+pub const HUD_SIZE: f64 = 48.0;
+pub const FONT_TEXT: f64 = 14.0;
+pub const FONT_INDEX: f64 = 12.0;
+pub const FONT_SMALL: f64 = 11.0;
+pub const FONT_HUD: f64 = 22.0;
+/// Gap between the caret line and the panel.
+pub const ANCHOR_GAP: f64 = 4.0;
+/// Distance kept from the screen's side edges.
+pub const EDGE_MARGIN: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locale {
+    Ja,
+    En,
+}
+
+impl Locale {
+    /// Japanese when the first preferred language is Japanese (or unknown).
+    pub fn from_first_language(lang: Option<&str>) -> Self {
+        match lang {
+            Some(l) if !l.starts_with("ja") => Locale::En,
+            _ => Locale::Ja,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Annotation {
+    FullWidth,
+    HalfWidth,
+    Date,
+}
+
+impl Annotation {
+    pub fn label(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Annotation::FullWidth, Locale::Ja) => "[全]",
+            (Annotation::FullWidth, Locale::En) => "Full-width",
+            (Annotation::HalfWidth, Locale::Ja) => "[半]",
+            (Annotation::HalfWidth, Locale::En) => "Half-width",
+            (Annotation::Date, Locale::Ja) => "日付",
+            (Annotation::Date, Locale::En) => "Date",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub text: String,
+    pub annotation: Option<Annotation>,
+}
+
+pub fn footer_hint(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ja => "Space 次へ",
+        Locale::En => "Space Next",
+    }
+}
+
+pub fn prediction_title(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ja => "予測",
+        Locale::En => "Prediction",
+    }
+}
+
+pub fn prediction_hint(locale: Locale, selected: bool) -> &'static str {
+    match (locale, selected) {
+        (Locale::Ja, false) => "Tab で選択",
+        (Locale::Ja, true) => "Enter で確定",
+        (Locale::En, false) => "Tab to select",
+        (Locale::En, true) => "Enter to commit",
+    }
+}
+
+/// The page that holds `selected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    /// Index of the page's first item.
+    pub first: usize,
+    /// Items on the page.
+    pub len: usize,
+    /// Row of `selected` within the page.
+    pub selected_row: usize,
+}
+
+pub fn page(total: usize, selected: usize) -> Page {
+    if total == 0 {
+        return Page { first: 0, len: 0, selected_row: 0 };
+    }
+    let selected = selected.min(total - 1);
+    let first = selected / PAGE_SIZE * PAGE_SIZE;
+    Page { first, len: (total - first).min(PAGE_SIZE), selected_row: selected - first }
+}
+
+/// The footer appears when there is more than one page.
+pub fn show_footer(total: usize) -> bool {
+    total > PAGE_SIZE
+}
+
+/// "3/27": the selected candidate's number and the total.
+pub fn position_label(total: usize, selected: usize) -> String {
+    format!("{}/{}", selected.min(total.saturating_sub(1)) + 1, total)
+}
+
+/// Width a row needs, from its measured text and annotation widths.
+pub fn row_width(text_width: f64, annotation_width: Option<f64>) -> f64 {
+    let annotation = annotation_width.map_or(0.0, |w| ANNOTATION_GAP + w.min(ANNOTATION_MAX_WIDTH));
+    PADDING * 2.0 + ROW_PADDING_X * 2.0 + INDEX_WIDTH + INDEX_GAP + text_width + annotation
+}
+
+/// Candidate panel size for a page of `rows` (each the `row_width` of an item).
+pub fn candidate_size(row_widths: &[f64], footer: bool) -> (f64, f64) {
+    let widest = row_widths.iter().copied().fold(0.0, f64::max);
+    let width = widest.clamp(CANDIDATE_MIN_WIDTH, CANDIDATE_MAX_WIDTH).ceil();
+    let footer = if footer { FOOTER_HEIGHT + PADDING } else { 0.0 };
+    (width, PADDING * 2.0 + row_widths.len() as f64 * ROW_HEIGHT + footer)
+}
+
+/// Prediction panel size. Rows have no index column.
+pub fn prediction_size(row_widths: &[f64]) -> (f64, f64) {
+    let widest = row_widths.iter().copied().fold(0.0, f64::max) - INDEX_WIDTH - INDEX_GAP;
+    let width = widest.clamp(PREDICTION_MIN_WIDTH, PREDICTION_MAX_WIDTH).ceil();
+    (width, PADDING * 2.0 + HEADER_HEIGHT + HEADER_GAP + row_widths.len() as f64 * ROW_HEIGHT)
+}
+
+/// A rectangle in AppKit screen coordinates (origin = bottom-left corner).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Rect { x, y, width, height }
+    }
+
+    fn max_x(&self) -> f64 {
+        self.x + self.width
+    }
+
+    fn max_y(&self) -> f64 {
+        self.y + self.height
+    }
+
+    fn center(&self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    /// Squared distance from `p` to this rectangle (0 inside).
+    fn distance2(&self, (px, py): (f64, f64)) -> f64 {
+        let dx = (self.x - px).max(px - self.max_x()).max(0.0);
+        let dy = (self.y - py).max(py - self.max_y()).max(0.0);
+        dx * dx + dy * dy
+    }
+}
+
+/// A screen's frame and usable area (without menu bar and Dock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Screen {
+    pub frame: Rect,
+    pub visible: Rect,
+}
+
+/// The usable area of the screen showing `anchor` (by its center; the nearest
+/// screen when it is on none).
+pub fn screen_for(screens: &[Screen], anchor: Rect) -> Option<Rect> {
+    let c = anchor.center();
+    screens
+        .iter()
+        .min_by(|a, b| a.frame.distance2(c).total_cmp(&b.frame.distance2(c)))
+        .map(|s| s.visible)
+}
+
+/// Bottom-left corner for a `width` × `height` panel next to `anchor` (the
+/// caret line or focused segment): below it, or above when it does not fit
+/// below; kept inside `visible` horizontally (and vertically if it fits nowhere).
+pub fn place(anchor: Rect, width: f64, height: f64, visible: Rect) -> (f64, f64) {
+    let below = anchor.y - ANCHOR_GAP - height;
+    let y = if below >= visible.y {
+        below
+    } else {
+        let above = anchor.max_y() + ANCHOR_GAP;
+        if above + height <= visible.max_y() { above } else { visible.y.max(below) }
+    };
+    let mut x = anchor.x;
+    if x + width > visible.max_x() - EDGE_MARGIN {
+        x = visible.max_x() - EDGE_MARGIN - width;
+    }
+    if x < visible.x + EDGE_MARGIN {
+        x = visible.x + EDGE_MARGIN;
+    }
+    (x, y)
+}
+
+/// The candidate row under `y` (view y, from the top), if any.
+pub fn candidate_row_at(y: f64, rows: usize) -> Option<usize> {
+    row_at(y - PADDING, rows)
+}
+
+fn row_at(offset: f64, rows: usize) -> Option<usize> {
+    if offset < 0.0 {
+        return None;
+    }
+    let row = (offset / ROW_HEIGHT) as usize;
+    (row < rows).then_some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_hold_nine() {
+        assert_eq!(page(27, 0), Page { first: 0, len: 9, selected_row: 0 });
+        assert_eq!(page(27, 10), Page { first: 9, len: 9, selected_row: 1 });
+        assert_eq!(page(12, 11), Page { first: 9, len: 3, selected_row: 2 });
+        assert_eq!(page(3, 7), Page { first: 0, len: 3, selected_row: 2 });
+        assert_eq!(page(0, 0), Page { first: 0, len: 0, selected_row: 0 });
+        assert!(show_footer(10) && !show_footer(9));
+        assert_eq!(position_label(27, 2), "3/27");
+    }
+
+    #[test]
+    fn labels_in_both_languages() {
+        assert_eq!(Annotation::HalfWidth.label(Locale::Ja), "[半]");
+        assert_eq!(Annotation::Date.label(Locale::En), "Date");
+        assert_eq!(footer_hint(Locale::En), "Space Next");
+        assert_eq!(prediction_hint(Locale::Ja, true), "Enter で確定");
+        assert_eq!(Locale::from_first_language(Some("en-JP")), Locale::En);
+        assert_eq!(Locale::from_first_language(Some("ja-JP")), Locale::Ja);
+        assert_eq!(Locale::from_first_language(None), Locale::Ja);
+    }
+
+    #[test]
+    fn sizes_clamp_and_stack() {
+        let narrow = row_width(28.0, None);
+        assert_eq!(candidate_size(&[narrow, narrow, narrow], false), (220.0, 8.0 + 84.0));
+        assert_eq!(candidate_size(&[narrow; 9], true), (220.0, 8.0 + 252.0 + 30.0));
+        let wide = row_width(600.0, Some(200.0));
+        assert_eq!(candidate_size(&[wide], false).0, 420.0);
+        // Annotations count at most 96 pt.
+        assert_eq!(row_width(100.0, Some(500.0)) - row_width(100.0, None), ANNOTATION_GAP + 96.0);
+        assert_eq!(prediction_size(&[narrow; 5]), (200.0, 8.0 + 22.0 + 3.0 + 140.0));
+    }
+
+    fn screens() -> [Screen; 2] {
+        // A 1800x1169 primary screen with a 2560x1440 one above it (AppKit
+        // coordinates), as on the machine this was tested on.
+        [
+            Screen { frame: Rect::new(0.0, 0.0, 1800.0, 1169.0), visible: Rect::new(0.0, 0.0, 1800.0, 1130.0) },
+            Screen {
+                frame: Rect::new(-273.0, 1169.0, 2560.0, 1440.0),
+                visible: Rect::new(-273.0, 1169.0, 2560.0, 1440.0),
+            },
+        ]
+    }
+
+    #[test]
+    fn picks_the_caret_screen() {
+        let s = screens();
+        assert_eq!(screen_for(&s, Rect::new(651.0, 1222.0, 1.0, 18.0)), Some(s[1].visible));
+        assert_eq!(screen_for(&s, Rect::new(100.0, 500.0, 1.0, 18.0)), Some(s[0].visible));
+        assert_eq!(screen_for(&s, Rect::new(1900.0, 300.0, 1.0, 18.0)), Some(s[0].visible));
+        assert_eq!(screen_for(&[], Rect::new(0.0, 0.0, 1.0, 1.0)), None);
+    }
+
+    #[test]
+    fn places_below_then_above_and_inside() {
+        let s = screens();
+        // Mid-screen: below the caret.
+        let caret = Rect::new(300.0, 600.0, 1.0, 18.0);
+        assert_eq!(place(caret, 220.0, 100.0, s[0].visible), (300.0, 600.0 - 4.0 - 100.0));
+        // Near the bottom of the upper screen: above, not on the lower screen.
+        let low = Rect::new(651.0, 1180.0, 1.0, 18.0);
+        let (_, y) = place(low, 220.0, 100.0, s[1].visible);
+        assert_eq!(y, 1180.0 + 18.0 + 4.0);
+        // Right edge: shifted left, 8 pt inside.
+        let right = Rect::new(1750.0, 600.0, 1.0, 18.0);
+        assert_eq!(place(right, 220.0, 100.0, s[0].visible).0, 1800.0 - 8.0 - 220.0);
+        // Left edge: clamped 8 pt inside.
+        let left = Rect::new(2.0, 600.0, 1.0, 18.0);
+        assert_eq!(place(left, 220.0, 100.0, s[0].visible).0, 8.0);
+    }
+
+    #[test]
+    fn hit_tests_rows() {
+        assert_eq!(candidate_row_at(2.0, 3), None);
+        assert_eq!(candidate_row_at(5.0, 3), Some(0));
+        assert_eq!(candidate_row_at(4.0 + 28.0 * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(candidate_row_at(4.0 + 28.0 * 3.0 + 1.0, 3), None);
+    }
+}
