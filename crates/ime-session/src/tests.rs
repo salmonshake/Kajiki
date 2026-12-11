@@ -247,3 +247,143 @@ fn focus_utf16_points_at_focused_part() {
     };
     assert_eq!(p.focus_utf16(), 2);
 }
+
+#[test]
+fn second_space_opens_window_at_second_candidate() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Space]);
+    let view = resp.candidates.expect("candidate window should be open");
+    assert_eq!(view.selected, 1);
+    let surfaces: Vec<&str> = view.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["記者", "汽車", "帰社"]);
+    assert_eq!(resp.preedit.text(), "汽車");
+}
+
+#[test]
+fn space_wraps_around() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Space, Key::Space, Key::Space]);
+    let view = resp.candidates.expect("candidate window should be open");
+    assert_eq!(view.selected, 0);
+}
+
+#[test]
+fn up_moves_back_and_wraps() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    press(&mut s, &[Key::Space, Key::Space]);
+    let resp1 = s.handle(Key::Up);
+    assert_eq!(resp1.candidates.unwrap().selected, 0);
+    let resp2 = s.handle(Key::Up);
+    assert_eq!(resp2.candidates.unwrap().selected, 2);
+}
+
+#[test]
+fn digit_selects_and_commits_last_segment() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Space, Key::Char('3')]);
+    assert_eq!(resp.commit, Some("帰社".to_string()));
+    assert_eq!(*s.converter.learned.borrow(), vec!["帰社"]);
+    assert!(resp.preedit.is_empty());
+}
+
+#[test]
+fn digit_moves_to_next_segment() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    let resp = press(&mut s, &[Key::Space, Key::Space, Key::Char('2')]);
+    assert_eq!(resp.commit, None);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "汽車に".to_string(),
+                style: SegmentStyle::Converted,
+            },
+            PreeditPart {
+                text: "乗る".to_string(),
+                style: SegmentStyle::Focused,
+            },
+        ]
+    );
+    assert!(resp.candidates.is_none());
+}
+
+#[test]
+fn digit_out_of_page_is_ignored() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Space, Key::Char('7')]);
+    assert!(resp.handled);
+    assert_eq!(resp.candidates.unwrap().selected, 1);
+}
+
+#[test]
+fn left_right_move_focus() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    let resp1 = press(&mut s, &[Key::Space, Key::Right]);
+    assert_eq!(resp1.preedit.parts[1].style, SegmentStyle::Focused);
+
+    let resp2 = s.handle(Key::Right);
+    assert_eq!(resp2.preedit.parts[1].style, SegmentStyle::Focused);
+
+    let resp3 = s.handle(Key::Left);
+    assert_eq!(resp3.preedit.parts[0].style, SegmentStyle::Focused);
+}
+
+#[test]
+fn escape_closes_window_then_cancels() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp1 = press(&mut s, &[Key::Space, Key::Space, Key::Escape]);
+    assert!(resp1.candidates.is_none());
+    assert_eq!(resp1.preedit.text(), "汽車");
+
+    let resp2 = s.handle(Key::Escape);
+    assert_eq!(
+        resp2.preedit.parts,
+        vec![PreeditPart {
+            text: "きしゃ".to_string(),
+            style: SegmentStyle::Input,
+        }]
+    );
+}
+
+#[test]
+fn typing_commits_conversion() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Char('a')]);
+    assert_eq!(resp.commit, Some("記者".to_string()));
+    assert_eq!(
+        resp.preedit.parts,
+        vec![PreeditPart {
+            text: "あ".to_string(),
+            style: SegmentStyle::Input,
+        }]
+    );
+}
+
+#[test]
+fn digit_with_closed_window_commits_and_types() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Char('1')]);
+    assert_eq!(resp.commit, Some("記者".to_string()));
+    assert_eq!(resp.preedit.text(), "1");
+}
+
+#[test]
+fn select_candidate_by_click() {
+    let mut s = Session::new(fake());
+    assert!(!s.select_candidate(0).handled);
+
+    type_str(&mut s, "kisha");
+    press(&mut s, &[Key::Space, Key::Space]);
+    let resp = s.select_candidate(2);
+    assert_eq!(resp.commit, Some("帰社".to_string()));
+}

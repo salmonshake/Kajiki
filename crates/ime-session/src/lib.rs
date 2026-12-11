@@ -218,12 +218,119 @@ impl<C: Converter> Session<C> {
         }
     }
 
+    /// The user clicked candidate `index` of the focused segment in the window.
+    /// Same as pressing its digit: select it and close the window (see below).
+    /// Out of range or not converting → `handled: false`, nothing changes.
+    pub fn select_candidate(&mut self, index: usize) -> Response {
+        self.choose_candidate(index)
+            .unwrap_or_else(|| self.respond(false, None))
+    }
+
+    fn is_window_open(&self) -> bool {
+        matches!(&self.state, State::Converting(conv) if conv.window_open)
+    }
+
+    fn choose_candidate(&mut self, index: usize) -> Option<Response> {
+        let State::Converting(conv) = &mut self.state else {
+            return None;
+        };
+        let seg = conv.segments.get_mut(conv.focus)?;
+        if index >= seg.candidates.len() {
+            return None;
+        }
+        seg.selected = index;
+        conv.window_open = false;
+        if conv.focus + 1 < conv.segments.len() {
+            conv.focus += 1;
+            Some(self.respond(true, None))
+        } else {
+            let commit = self.commit_all();
+            Some(self.respond(true, commit))
+        }
+    }
+
     fn handle_converting(&mut self, key: Key) -> Response {
         match key {
+            Key::Space | Key::Down => {
+                if let State::Converting(conv) = &mut self.state {
+                    conv.window_open = true;
+                    if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                        seg.selected = (seg.selected + 1) % seg.candidates.len();
+                    }
+                }
+                self.respond(true, None)
+            }
+            Key::Up => {
+                if let State::Converting(conv) = &mut self.state {
+                    if conv.window_open {
+                        if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                            if seg.selected == 0 {
+                                seg.selected = seg.candidates.len() - 1;
+                            } else {
+                                seg.selected -= 1;
+                            }
+                        }
+                    } else {
+                        conv.window_open = true;
+                    }
+                }
+                self.respond(true, None)
+            }
+            Key::Char(c @ '1'..='9') if self.is_window_open() => {
+                let page = match &self.state {
+                    State::Converting(conv) => {
+                        conv.segments.get(conv.focus).map_or(0, |s| s.selected / 9)
+                    }
+                    _ => 0,
+                };
+                let idx = page * 9 + (c as usize - '1' as usize);
+                self.choose_candidate(idx)
+                    .unwrap_or_else(|| self.respond(true, None))
+            }
+            Key::Left => {
+                if let State::Converting(conv) = &mut self.state {
+                    conv.window_open = false;
+                    conv.focus = conv.focus.saturating_sub(1);
+                }
+                self.respond(true, None)
+            }
+            Key::Right => {
+                if let State::Converting(conv) = &mut self.state {
+                    conv.window_open = false;
+                    if conv.focus + 1 < conv.segments.len() {
+                        conv.focus += 1;
+                    }
+                }
+                self.respond(true, None)
+            }
             Key::Enter => {
                 let commit = self.commit_all();
                 self.respond(true, commit)
             }
+            Key::Escape | Key::Backspace => {
+                if self.is_window_open() {
+                    if let State::Converting(conv) = &mut self.state {
+                        conv.window_open = false;
+                    }
+                } else if let State::Converting(conv) = &self.state {
+                    let mut composer = Composer::new();
+                    for seg in &conv.segments {
+                        for c in seg.reading.chars() {
+                            composer.push(c);
+                        }
+                    }
+                    self.state = State::Composing(composer);
+                }
+                self.respond(true, None)
+            }
+            Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                let commit = self.commit_all();
+                let mut composer = Composer::new();
+                composer.push(c);
+                self.state = State::Composing(composer);
+                self.respond(true, commit)
+            }
+            Key::ShiftLeft | Key::ShiftRight | Key::Eisu | Key::Kana => self.respond(true, None),
             _ => self.respond(true, None),
         }
     }
