@@ -36,17 +36,60 @@ fn resource_path(name: &str) -> Option<PathBuf> {
 
 /// The shared engine; None when the dictionary cannot be opened (keys then
 /// pass through untouched).
+/// Creates `dir` (and parents) and makes `dir` itself readable by the user
+/// only, also when it already existed with looser permissions.
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+}
+
+/// Appends one line to ~/Library/Logs/ReMozc/bridge.log (user-only). Never
+/// pass typed text here.
+pub(crate) fn log_line(message: &str) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = PathBuf::from(home).join("Library/Logs/ReMozc");
+    private_dir(&dir);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(mut f) =
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("bridge.log"))
+    {
+        let _ = writeln!(f, "[{secs}] {message}");
+    }
+}
+
+/// The shared engine; None when the dictionary cannot be opened (keys then
+/// pass through untouched). Failures and history problems go to the log.
 pub(crate) fn engine() -> Option<Arc<Engine>> {
     ENGINE
         .get_or_init(|| {
-            let dic = std::env::var_os("REMOZC_DIC").map(PathBuf::from).or_else(|| resource_path("remozc.dic"))?;
+            let Some(dic) = std::env::var_os("REMOZC_DIC").map(PathBuf::from).or_else(|| resource_path("remozc.dic"))
+            else {
+                log_line("no dictionary path (bundle resources not found); conversion is off");
+                return None;
+            };
             let history = std::env::var_os("HOME")
                 .map(|home| PathBuf::from(home).join("Library/Application Support/ReMozc/history.json"));
             if let Some(dir) = history.as_ref().and_then(|p| p.parent()) {
-                let _ = std::fs::create_dir_all(dir);
+                private_dir(dir);
             }
             let config = EngineConfig { history_path: history, ..EngineConfig::default() };
-            Engine::open(&dic, config).ok().map(Arc::new)
+            match Engine::open(&dic, config) {
+                Ok(engine) => {
+                    if let Some(warning) = engine.history_warning() {
+                        log_line(warning);
+                    }
+                    Some(Arc::new(engine))
+                }
+                Err(e) => {
+                    log_line(&format!("could not open the dictionary {} ({e}); conversion is off", dic.display()));
+                    None
+                }
+            }
         })
         .clone()
 }
@@ -65,7 +108,9 @@ pub(crate) fn save_history_soon() {
     let spawned = std::thread::Builder::new().name("save-history".into()).spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(2));
         PENDING.store(false, Ordering::Release);
-        let _ = engine.save_history();
+        if let Err(e) = engine.save_history() {
+            log_line(&format!("could not save the history ({e})"));
+        }
     });
     if spawned.is_err() {
         PENDING.store(false, Ordering::Release);
@@ -92,23 +137,15 @@ pub(crate) fn locale() -> Locale {
 }
 
 
-/// Appends panics to ~/Library/Logs/ReMozc/bridge.log: an input method has no
+/// Logs panics to ~/Library/Logs/ReMozc/bridge.log: an input method has no
 /// terminal, and a panic inside an Objective-C callback aborts the process.
-/// Only the panic message and location are written, never typed text.
+/// Only the location and a backtrace (function names) are written: a panic
+/// message can quote the text being processed (e.g. a bad string slice).
 fn install_panic_log() {
-    let Some(home) = std::env::var_os("HOME") else { return };
-    let dir = PathBuf::from(home).join("Library/Logs/ReMozc");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("bridge.log");
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let _ = writeln!(f, "[{secs}] panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
-        }
+        let location = info.location().map_or_else(|| "unknown location".to_string(), |l| l.to_string());
+        log_line(&format!("panic at {location}\n{}", std::backtrace::Backtrace::force_capture()));
         default(info);
     }));
 }

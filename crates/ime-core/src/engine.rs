@@ -357,6 +357,8 @@ pub struct Engine {
     dict: Arc<Dictionary>,
     lattice_opts: LatticeOptions,
     history: RwLock<UserHistory>,
+    /// What went wrong loading the history, if anything (the engine still starts).
+    history_warning: Option<String>,
     config: EngineConfig,
     pool: OnceLock<rayon::ThreadPool>,
     /// POS ids of family and given names (skipped by the collocation rewriter).
@@ -374,9 +376,9 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(dict: Dictionary, config: EngineConfig) -> std::io::Result<Self> {
-        let history = match &config.history_path {
-            Some(path) => UserHistory::load(path)?,
-            None => UserHistory::default(),
+        let (history, history_warning) = match &config.history_path {
+            Some(path) => UserHistory::load_or_recover(path),
+            None => (UserHistory::default(), None),
         };
         let lattice_opts = LatticeOptions::for_dictionary(&dict);
         let name_ids = ["名詞,固有名詞,人名,姓", "名詞,固有名詞,人名,名"]
@@ -427,6 +429,7 @@ impl Engine {
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
+            history_warning,
             config,
             pool: OnceLock::new(),
         })
@@ -929,6 +932,12 @@ impl Engine {
         results.retain(|c| seen.insert(c.surface.clone()));
         results.truncate(limit);
         results
+    }
+
+    /// A problem met while loading the user history (the engine started with an
+    /// empty one), for the caller to log.
+    pub fn history_warning(&self) -> Option<&str> {
+        self.history_warning.as_deref()
     }
 
     /// Records a committed candidate (sentence or segment) and its words.

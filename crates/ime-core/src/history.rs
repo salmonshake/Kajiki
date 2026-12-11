@@ -147,6 +147,8 @@ impl UserHistory {
 
     /// JSON で保存する。親ディレクトリが無ければ作る。path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に書いてから rename する。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -157,7 +159,18 @@ impl UserHistory {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp_path = PathBuf::from(tmp);
-        std::fs::write(&tmp_path, &bytes)?;
+        // The history is what the user typed: readable by the user only. Flush
+        // it to disk before the rename, so a crash or power loss right after
+        // leaves either the old file or the complete new one, never a torn one.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
@@ -170,6 +183,31 @@ impl UserHistory {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Loads the history for an engine that must start regardless. A missing
+    /// file gives an empty history. A file that cannot be parsed is renamed to
+    /// `<name>.corrupt-<unix seconds>` (kept for inspection, not overwritten by
+    /// the next save) and an empty history is used. Any other read error also
+    /// gives an empty history. The second value says what happened, for the log.
+    pub fn load_or_recover(path: &Path) -> (Self, Option<String>) {
+        match Self::load(path) {
+            Ok(history) => (history, None),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let mut backup = path.as_os_str().to_owned();
+                backup.push(format!(".corrupt-{secs}"));
+                let moved = std::fs::rename(path, &backup);
+                let note = match moved {
+                    Ok(()) => format!("history was unreadable ({e}); moved it to {}", PathBuf::from(&backup).display()),
+                    Err(m) => format!("history was unreadable ({e}) and could not be moved aside ({m})"),
+                };
+                (Self::default(), Some(note))
+            }
+            Err(e) => (Self::default(), Some(format!("history could not be read ({e}); starting empty"))),
         }
     }
 }
@@ -293,6 +331,34 @@ mod tests {
         let loaded = UserHistory::load(&path).unwrap();
         assert!(loaded.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_history_is_moved_aside_and_saves_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("corrupt_recover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        std::fs::write(&path, b"{\"entries\":{\"x").unwrap();
+        let (h, note) = UserHistory::load_or_recover(&path);
+        assert!(h.is_empty());
+        assert!(note.unwrap().contains("moved it to"));
+        assert!(!path.exists());
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("history.json.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        // A missing file is not a problem.
+        let (_, note) = UserHistory::load_or_recover(&path);
+        assert!(note.is_none());
+        // Saved files are readable by the owner only.
+        let mut h = UserHistory::new();
+        h.record("きょう", "今日");
+        h.save(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
