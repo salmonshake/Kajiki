@@ -11,11 +11,13 @@ cd "$(dirname "$0")/.."
 
 APP=${CARGO_TARGET_DIR:-target}/dist/ReMozc.app
 DEST="$HOME/Library/Input Methods/ReMozc.app"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 pkill -f 'ReMozc.app/Contents/MacOS/ime-bridge' 2>/dev/null || true
 pkill -f 'ReMozcCandidates.app/Contents/MacOS/remozc-candidates' 2>/dev/null || true
 
 if [ "${1:-}" = "--remove" ]; then
+  "$LSREGISTER" -u "$DEST" 2>/dev/null || true
   rm -rf "$DEST"
   echo "removed $DEST (remove ReMozc from Input Sources in System Settings)"
   exit 0
@@ -25,6 +27,11 @@ fi
 mkdir -p "$HOME/Library/Input Methods"
 rm -rf "$DEST"
 cp -R "$APP" "$DEST"
+# Only the copy under Input Methods may be known to LaunchServices: when the
+# build copy (same bundle ID) is registered too, the input source does not
+# show up in System Settings.
+"$LSREGISTER" -u "$APP" 2>/dev/null || true
+"$LSREGISTER" -f "$DEST"
 
 swift - "$DEST" <<'SWIFT'
 import Carbon
