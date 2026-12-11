@@ -99,6 +99,10 @@ Sections:
   背景は NSVisualEffectView（popover、角丸 10pt）、中身は上下反転した NSView に NSAttributedString で描く。色はシステムカラー
   （選択行は `selectedContentBackgroundColor`）なので、ライト/ダークとアクセントカラーは OS に従う。長い候補は末尾を「…」で省く。
 - 入力モードの HUD は 1 秒で消す（`performSelector:withObject:afterDelay:`）。
+- メモリ（2026-12-11 計測）: IME のプロセス全体で約 21〜22 MB。うち約 9.4 MB は AppKit と InputMethodKit そのもの（辞書なしで起動しても同じ）、
+  使用中のヒープが約 7.7 MB、残り約 6 MB はメモリ割り当て（xzone malloc）が手元に残す分と AppKit・CoreText の文字描画のキャッシュ。
+  パネルを 90 回出し入れしても 20〜26 MB で頭打ちになる。`malloc_zone_pressure_relief` は 0 KB しか返さず、文字属性の使い回しも効果がなかった（どちらも採らなかった）。
+  変換エンジンは 200 語の打鍵をまねても 6.8 MB（ほぼ断片化なし）。パネルを最初に出した直後だけ一時的に約 92 MB になり 1〜2 秒で戻る（すりガラスを外しても同じ。macOS 側の GPU の初期化とみている）。
 - `ime-bridge --demo-panel` で、候補・予測・HUD を 2 秒ずつ画面に出して確かめられる。
 
 ## 6. OS 統合（ime-bridge, フェーズ 3）
