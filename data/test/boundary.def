@@ -1,0 +1,3 @@
+# Subset of Mozc boundary.def for tests.
+PREFIX 助詞,                     3000
+SUFFIX 名詞,一般,                 300

@@ -123,6 +123,9 @@ pub struct LatticeOptions {
     /// Added to Arabic-numeral dictionary entries (e.g. いち → 1) so a kana reading
     /// prefers kanji numerals; the Arabic form is still offered by the number rewriter.
     pub arabic_entry_penalty: i32,
+    /// Add the dictionary's boundary.def penalties (Mozc's prefix penalty on nodes that
+    /// begin the reading, suffix penalty on nodes that end it).
+    pub boundary_penalties: bool,
 }
 
 impl LatticeOptions {
@@ -143,6 +146,7 @@ impl LatticeOptions {
             unknown_run_cost: i16::MAX as i32 / 2,
             number_cost: 3_000,
             arabic_entry_penalty: 2_000,
+            boundary_penalties: true,
         }
     }
 }
@@ -171,7 +175,18 @@ pub fn build_lattice(
         (0..len).map(at).collect()
     };
 
-    Lattice::from_nodes(reading, per_position.into_iter().flatten().collect())
+    let mut nodes: Vec<Node> = per_position.into_iter().flatten().collect();
+    if opts.boundary_penalties && dict.has_penalties() {
+        for node in &mut nodes {
+            if node.begin == 0 {
+                node.wcost += dict.prefix_penalty(node.lid);
+            }
+            if node.end == len {
+                node.wcost += dict.suffix_penalty(node.rid);
+            }
+        }
+    }
+    Lattice::from_nodes(reading, nodes)
 }
 
 fn nodes_at(
@@ -276,6 +291,28 @@ mod tests {
 
     fn no_adjust(_: &str, _: &str) -> i32 {
         0
+    }
+
+    #[test]
+    fn boundary_penalties_apply_at_both_ends() {
+        let dict = subset_dictionary();
+        let mut opts = LatticeOptions::for_dictionary(&dict);
+        let cost = |l: &Lattice, begin: usize, surface: &str| {
+            l.nodes()
+                .iter()
+                .find(|n| n.begin == begin && n.surface == surface)
+                .map(|n| n.wcost)
+        };
+        // は(助詞) 1000 at the start gets PREFIX 助詞 3000; 葉(名詞,一般) 5000 at the
+        // end gets SUFFIX 名詞,一般 300.
+        let start = build_lattice(&dict, "はきょう", &opts, &no_adjust, false);
+        assert_eq!(cost(&start, 0, "は"), Some(4000));
+        let end = build_lattice(&dict, "きょうは", &opts, &no_adjust, false);
+        assert_eq!(cost(&end, 3, "は"), Some(1000));
+        assert_eq!(cost(&end, 3, "葉"), Some(5300));
+        opts.boundary_penalties = false;
+        let off = build_lattice(&dict, "はきょう", &opts, &no_adjust, false);
+        assert_eq!(cost(&off, 0, "は"), Some(1000));
     }
 
     #[test]

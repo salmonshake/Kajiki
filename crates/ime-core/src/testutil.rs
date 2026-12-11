@@ -1,6 +1,7 @@
 //! Test helpers: the Mozc-format subset dictionary under `data/test/`.
 
 use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
+use ime_dict::boundary::parse_boundary_def;
 use ime_dict::mozc_extra::parse_collocations;
 use ime_dict::pos::parse_id_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
@@ -24,6 +25,10 @@ pub fn subset_dictionary() -> Dictionary {
     let rules = parse_segmenter_def(include_str!("../../../data/test/segmenter.def"))
         .expect("test segmenter.def");
     b.set_boundaries(compile_boundaries(&rules, &pos_names).expect("test boundaries"));
+    b.set_penalties(
+        parse_boundary_def(include_str!("../../../data/test/boundary.def"), &pos_names)
+            .expect("test boundary.def"),
+    );
     b.set_pos_names(pos_names);
     b.set_collocations(parse_collocations(include_str!("../../../data/test/collocation.txt")));
     Dictionary::from_bytes(b.build().expect("build test dictionary")).expect("load test dictionary")

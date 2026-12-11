@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
 use ime_dict::mozc_extra::{aux_entries, filter_entries, manual_entries, parse_collocations};
 use ime_dict::pos::parse_id_def;
+use ime_dict::boundary::parse_boundary_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
 use ime_dict::{Dictionary, DictionaryBuilder, RawEntry};
 use rayon::prelude::*;
@@ -191,6 +192,13 @@ fn build(
         let table = compile_boundaries(&rules, &pos_names)?;
         eprintln!("{}: {} rules", path.display(), rules.len());
         builder.set_boundaries(table);
+        // boundary.def (prefix/suffix penalties) lives next to segmenter.def.
+        let boundary = path.with_file_name("boundary.def");
+        if boundary.exists() {
+            let table = parse_boundary_def(&read(&boundary)?, &pos_names)?;
+            eprintln!("{}: penalties for {} pos ids", boundary.display(), table.prefix.len());
+            builder.set_penalties(table);
+        }
     }
     builder.set_connection(matrix);
     builder.set_pos_names(pos_names);
@@ -216,6 +224,7 @@ fn info(path: &Path) -> Result<()> {
     println!("pos ids:    {}", dict.pos_count());
     println!("connection: {}x{}", dict.connection_size(), dict.connection_size());
     println!("segmenter:  {}", if dict.has_segmenter() { "yes" } else { "no" });
+    println!("penalties:  {}", if dict.has_penalties() { "yes" } else { "no" });
     Ok(())
 }
 
