@@ -9,29 +9,30 @@
 /// Candidates per page.
 pub const PAGE_SIZE: usize = 9;
 
-// Metrics from design/candidate-window (points).
+// Metrics (points). design/candidate-window had 14 pt text and 28 pt rows;
+// in use that read too small, so text is 17 pt and rows 32 pt.
 pub const PADDING: f64 = 4.0;
-pub const ROW_HEIGHT: f64 = 28.0;
-pub const ROW_PADDING_X: f64 = 8.0;
-pub const INDEX_WIDTH: f64 = 18.0;
-pub const INDEX_GAP: f64 = 6.0;
+pub const ROW_HEIGHT: f64 = 32.0;
+pub const ROW_PADDING_X: f64 = 10.0;
+pub const INDEX_WIDTH: f64 = 20.0;
+pub const INDEX_GAP: f64 = 8.0;
 pub const ANNOTATION_GAP: f64 = 12.0;
-pub const ANNOTATION_MAX_WIDTH: f64 = 96.0;
-pub const FOOTER_HEIGHT: f64 = 26.0;
-pub const HEADER_HEIGHT: f64 = 22.0;
+pub const ANNOTATION_MAX_WIDTH: f64 = 110.0;
+pub const FOOTER_HEIGHT: f64 = 28.0;
+pub const HEADER_HEIGHT: f64 = 26.0;
 /// Gap between the prediction header and the first row (holds the divider).
 pub const HEADER_GAP: f64 = 3.0;
 pub const PANEL_RADIUS: f64 = 10.0;
 pub const ROW_RADIUS: f64 = 6.0;
-pub const CANDIDATE_MIN_WIDTH: f64 = 220.0;
-pub const CANDIDATE_MAX_WIDTH: f64 = 420.0;
-pub const PREDICTION_MIN_WIDTH: f64 = 200.0;
-pub const PREDICTION_MAX_WIDTH: f64 = 360.0;
-pub const HUD_SIZE: f64 = 48.0;
-pub const FONT_TEXT: f64 = 14.0;
-pub const FONT_INDEX: f64 = 12.0;
-pub const FONT_SMALL: f64 = 11.0;
-pub const FONT_HUD: f64 = 22.0;
+pub const CANDIDATE_MIN_WIDTH: f64 = 250.0;
+pub const CANDIDATE_MAX_WIDTH: f64 = 480.0;
+pub const PREDICTION_MIN_WIDTH: f64 = 230.0;
+pub const PREDICTION_MAX_WIDTH: f64 = 420.0;
+pub const HUD_SIZE: f64 = 56.0;
+pub const FONT_TEXT: f64 = 17.0;
+pub const FONT_INDEX: f64 = 14.0;
+pub const FONT_SMALL: f64 = 13.0;
+pub const FONT_HUD: f64 = 26.0;
 /// Gap between the caret line and the panel.
 pub const ANCHOR_GAP: f64 = 4.0;
 /// Distance kept from the screen's side edges.
@@ -267,13 +268,17 @@ mod tests {
     #[test]
     fn sizes_clamp_and_stack() {
         let narrow = row_width(28.0, None);
-        assert_eq!(candidate_size(&[narrow, narrow, narrow], false), (220.0, 8.0 + 84.0));
-        assert_eq!(candidate_size(&[narrow; 9], true), (220.0, 8.0 + 252.0 + 30.0));
+        let rows = |n: f64| PADDING * 2.0 + n * ROW_HEIGHT;
+        assert_eq!(candidate_size(&[narrow, narrow, narrow], false), (CANDIDATE_MIN_WIDTH, rows(3.0)));
+        assert_eq!(candidate_size(&[narrow; 9], true), (CANDIDATE_MIN_WIDTH, rows(9.0) + FOOTER_HEIGHT + PADDING));
         let wide = row_width(600.0, Some(200.0));
-        assert_eq!(candidate_size(&[wide], false).0, 420.0);
-        // Annotations count at most 96 pt.
-        assert_eq!(row_width(100.0, Some(500.0)) - row_width(100.0, None), ANNOTATION_GAP + 96.0);
-        assert_eq!(prediction_size(&[narrow; 5]), (200.0, 8.0 + 22.0 + 3.0 + 140.0));
+        assert_eq!(candidate_size(&[wide], false).0, CANDIDATE_MAX_WIDTH);
+        // Annotations count at most ANNOTATION_MAX_WIDTH.
+        assert_eq!(row_width(100.0, Some(500.0)) - row_width(100.0, None), ANNOTATION_GAP + ANNOTATION_MAX_WIDTH);
+        assert_eq!(
+            prediction_size(&[narrow; 5]),
+            (PREDICTION_MIN_WIDTH, rows(5.0) + HEADER_HEIGHT + HEADER_GAP)
+        );
     }
 
     fn screens() -> [Screen; 2] {
@@ -302,7 +307,7 @@ mod tests {
         let s = screens();
         // Mid-screen: below the caret.
         let caret = Rect::new(300.0, 600.0, 1.0, 18.0);
-        assert_eq!(place(caret, 220.0, 100.0, s[0].visible), (300.0, 600.0 - 4.0 - 100.0));
+        assert_eq!(place(caret, 220.0, 100.0, s[0].visible), (300.0, 600.0 - ANCHOR_GAP - 100.0));
         // Near the bottom of the upper screen: above, not on the lower screen.
         let low = Rect::new(651.0, 1180.0, 1.0, 18.0);
         let (_, y) = place(low, 220.0, 100.0, s[1].visible);
@@ -317,9 +322,9 @@ mod tests {
 
     #[test]
     fn hit_tests_rows() {
-        assert_eq!(candidate_row_at(2.0, 3), None);
-        assert_eq!(candidate_row_at(5.0, 3), Some(0));
-        assert_eq!(candidate_row_at(4.0 + 28.0 * 2.0 + 1.0, 3), Some(2));
-        assert_eq!(candidate_row_at(4.0 + 28.0 * 3.0 + 1.0, 3), None);
+        assert_eq!(candidate_row_at(PADDING - 1.0, 3), None);
+        assert_eq!(candidate_row_at(PADDING + 1.0, 3), Some(0));
+        assert_eq!(candidate_row_at(PADDING + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(candidate_row_at(PADDING + ROW_HEIGHT * 3.0 + 1.0, 3), None);
     }
 }
