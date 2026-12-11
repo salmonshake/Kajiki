@@ -155,6 +155,23 @@ impl<C: Converter> Session<C> {
     }
 
     pub fn handle(&mut self, key: Key) -> Response {
+        match key {
+            Key::Eisu => {
+                let commit = self.commit_all();
+                self.mode = Mode::Direct;
+                let mut resp = self.respond(true, commit);
+                resp.mode_changed = Some(Mode::Direct);
+                return resp;
+            }
+            Key::Kana => {
+                self.mode = Mode::Hiragana;
+                let mut resp = self.respond(true, None);
+                resp.mode_changed = Some(Mode::Hiragana);
+                return resp;
+            }
+            _ => {}
+        }
+
         if self.mode == Mode::Direct {
             return self.respond(false, None);
         }
@@ -330,7 +347,8 @@ impl<C: Converter> Session<C> {
                 self.state = State::Composing(composer);
                 self.respond(true, commit)
             }
-            Key::ShiftLeft | Key::ShiftRight | Key::Eisu | Key::Kana => self.respond(true, None),
+            Key::ShiftLeft => self.resize_segment(false),
+            Key::ShiftRight => self.resize_segment(true),
             _ => self.respond(true, None),
         }
     }
@@ -352,17 +370,75 @@ impl<C: Converter> Session<C> {
         seg
     }
 
-    fn start_conversion(&mut self, reading: String) -> Response {
-        let conversion = self.converter.convert(&reading);
-        let segments = if conversion.segments.is_empty() {
-            vec![Self::make_seg(reading, conversion.candidates)]
+    fn segs_from(conv: Conversion, reading: &str) -> Vec<Seg> {
+        if conv.segments.is_empty() {
+            vec![Self::make_seg(reading.to_string(), conv.candidates)]
         } else {
-            conversion
-                .segments
+            conv.segments
                 .into_iter()
                 .map(|s| Self::make_seg(s.reading, s.candidates))
                 .collect()
+        }
+    }
+
+    fn resize_segment(&mut self, extend: bool) -> Response {
+        let State::Converting(conv) = &mut self.state else {
+            return self.respond(true, None);
         };
+        let focus = conv.focus;
+        let (new_focused, rest) = if extend {
+            if focus + 1 >= conv.segments.len() {
+                return self.respond(true, None);
+            }
+            let next_reading = &conv.segments[focus + 1].reading;
+            let Some(moved) = next_reading.chars().next() else {
+                return self.respond(true, None);
+            };
+            let mut new_focused = conv.segments[focus].reading.clone();
+            new_focused.push(moved);
+            let mut rest = String::from(&next_reading[moved.len_utf8()..]);
+            for seg in &conv.segments[focus + 2..] {
+                rest.push_str(&seg.reading);
+            }
+            (new_focused, rest)
+        } else {
+            if conv.segments[focus].reading.chars().count() < 2 {
+                return self.respond(true, None);
+            }
+            let mut new_focused = conv.segments[focus].reading.clone();
+            let moved = new_focused.pop().expect("reading has at least 2 chars");
+            let mut rest = String::new();
+            rest.push(moved);
+            for seg in &conv.segments[focus + 1..] {
+                rest.push_str(&seg.reading);
+            }
+            (new_focused, rest)
+        };
+
+        let mut focused_conv = self.converter.convert(&new_focused);
+        let cands = if focused_conv.segments.len() == 1 {
+            focused_conv.segments.remove(0).candidates
+        } else {
+            focused_conv.candidates
+        };
+        let focused_seg = Self::make_seg(new_focused, cands);
+        let tail = if rest.is_empty() {
+            Vec::new()
+        } else {
+            let tail_conv = self.converter.convert(&rest);
+            Self::segs_from(tail_conv, &rest)
+        };
+
+        conv.segments.truncate(focus);
+        conv.segments.push(focused_seg);
+        conv.segments.extend(tail);
+        conv.window_open = false;
+        self.respond(true, None)
+    }
+
+    fn start_conversion(&mut self, reading: String) -> Response {
+        let conversion = self.converter.convert(&reading);
+        let segments = Self::segs_from(conversion, &reading);
         self.state = State::Converting(Converting {
             segments,
             focus: 0,

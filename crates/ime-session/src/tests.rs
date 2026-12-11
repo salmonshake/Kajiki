@@ -387,3 +387,153 @@ fn select_candidate_by_click() {
     let resp = s.select_candidate(2);
     assert_eq!(resp.commit, Some("帰社".to_string()));
 }
+
+#[test]
+fn shift_left_shrinks_focused_segment() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    let resp = press(&mut s, &[Key::Space, Key::ShiftLeft]);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "記者".to_string(),
+                style: SegmentStyle::Focused,
+            },
+            PreeditPart {
+                text: "に乗る".to_string(),
+                style: SegmentStyle::Converted,
+            },
+        ]
+    );
+
+    let resp2 = press(&mut s, &[Key::Space, Key::Space]);
+    let view = resp2.candidates.expect("candidate window should be open");
+    let surfaces: Vec<&str> = view.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["記者", "汽車", "帰社"]);
+}
+
+#[test]
+fn shift_right_extends_back() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    press(&mut s, &[Key::Space, Key::ShiftLeft]);
+    let resp = s.handle(Key::ShiftRight);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "記者に".to_string(),
+                style: SegmentStyle::Focused,
+            },
+            PreeditPart {
+                text: "乗る".to_string(),
+                style: SegmentStyle::Converted,
+            },
+        ]
+    );
+}
+
+#[test]
+fn shift_left_until_one_char() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp1 = press(&mut s, &[Key::Space, Key::ShiftLeft]);
+    assert_eq!(
+        resp1.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "岸".to_string(),
+                style: SegmentStyle::Focused,
+            },
+            PreeditPart {
+                text: "ゃ".to_string(),
+                style: SegmentStyle::Converted,
+            },
+        ]
+    );
+
+    let resp2 = s.handle(Key::ShiftLeft);
+    assert_eq!(
+        resp2.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "き".to_string(),
+                style: SegmentStyle::Focused,
+            },
+            PreeditPart {
+                text: "しゃ".to_string(),
+                style: SegmentStyle::Converted,
+            },
+        ]
+    );
+
+    let resp3 = s.handle(Key::ShiftLeft);
+    assert!(resp3.handled);
+    assert_eq!(resp3.preedit.parts, resp2.preedit.parts);
+}
+
+#[test]
+fn shift_right_on_last_segment_is_noop() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let before = s.handle(Key::Space);
+    let after = s.handle(Key::ShiftRight);
+    assert!(after.handled);
+    assert_eq!(after.preedit.parts, before.preedit.parts);
+}
+
+#[test]
+fn shift_closes_window() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    let resp = press(&mut s, &[Key::Space, Key::Space, Key::ShiftLeft]);
+    assert!(resp.candidates.is_none());
+}
+
+#[test]
+fn eisu_commits_and_switches_to_direct() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = s.handle(Key::Eisu);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("きしゃ".to_string()));
+    assert_eq!(resp.mode_changed, Some(Mode::Direct));
+    assert_eq!(s.mode(), Mode::Direct);
+
+    let resp2 = s.handle(Key::Char('a'));
+    assert!(!resp2.handled);
+}
+
+#[test]
+fn kana_switches_back() {
+    let mut s = Session::new(fake());
+    s.mode = Mode::Direct;
+    let resp = s.handle(Key::Kana);
+    assert!(resp.handled);
+    assert_eq!(resp.mode_changed, Some(Mode::Hiragana));
+    assert_eq!(s.mode(), Mode::Hiragana);
+
+    let resp2 = type_str(&mut s, "ka");
+    assert_eq!(resp2.preedit.text(), "か");
+}
+
+#[test]
+fn kana_keeps_composition() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "ka");
+    let resp = s.handle(Key::Kana);
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "か");
+    assert_eq!(resp.mode_changed, Some(Mode::Hiragana));
+}
+
+#[test]
+fn eisu_in_direct_reports_mode() {
+    let mut s = Session::new(fake());
+    s.mode = Mode::Direct;
+    let resp = s.handle(Key::Eisu);
+    assert!(resp.handled);
+    assert_eq!(resp.mode_changed, Some(Mode::Direct));
+    assert_eq!(resp.commit, None);
+}
