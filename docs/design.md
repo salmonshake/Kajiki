@@ -130,12 +130,16 @@ Sections:
 | GPUI のパネルを表示中に動かす（NSWindow `setFrameOrigin:`） | 動く。6 回動かし、GPUI 側の `window.bounds()` も指定どおりの位置になった |
 | 別スレッド → GPUI メインスレッドへのメッセージ（`futures` の mpsc） | 20 通で平均 82µs、最悪 116µs |
 | objc2 で `IMKInputController` のサブクラスを定義し、`.app` にして起動 | ビルド・ad-hoc 署名・起動とも成功し、`IMKServer` が作れた（接続名とバンドル ID も Info.plist から読めた） |
-| 実際のアプリでのキー入力 | 未検証。`~/Library/Input Methods/` へのインストールと、入力ソースへの追加が必要 |
+| 実際のアプリでのキー入力（TextEdit、`~/Library/Input Methods/` に入れて入力ソースに追加） | 動く。`handleEvent:client:` にキーが届き、`setMarkedText:` で未確定文字列、Return の `insertText:` で確定できた。確定後は次の未確定文字列の位置が確定した分だけ右へ動いた |
+| 未確定文字列の位置（`attributesForCharacterIndex:lineHeightRectangle:`） | 取れる。AppKit の座標（左下原点・全画面共通）で返る。メインの画面の上に置いた外部ディスプレイでは y=1222（メインの高さ 1169 より上）だった |
 
 試作で分かった注意点:
 - objc2 0.6 では、ivar を持つクラスは `#[unsafe(method_id(initWithServer:delegate:client:))]` で init を上書きし、そこで `set_ivars` する（IMK がコントローラを作るため）。
 - `IMKServer` を作る前に `Controller::class()` を呼んでクラスを登録しておく。
 - `define_class!` の中で `Retained` を返すメソッドは `method_id` を使う（`method` では Encode エラーになる）。
+- 矩形を GPUI の座標（メインの画面の左上原点、y は下向き）に直すときは `y_gpui = メインの画面の高さ − (rect.y + rect.height)`。外部ディスプレイ上では負になる。
+- アプリのウィンドウを切り替えると、IMK は別のコントローラを作る。未確定のまま残さないよう `commitComposition:` で確定させる（試作では入力途中の文字が消えた）。
+- TIS への登録は `TISRegisterInputSource`（Carbon）で、ログアウトせずに入力ソースの一覧に出せる。有効化はユーザーがシステム設定で行う。
 
 ## 7. フェーズ 1 の結果と、精度を上げるための次の手
 
