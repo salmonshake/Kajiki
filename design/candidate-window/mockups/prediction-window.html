@@ -138,9 +138,14 @@
     }
 
     .prediction-annotation {
+      flex: 0 0 auto;
       margin-left: var(--space-4);
       font-size: var(--font-size-xs);
       color: var(--color-text-muted);
+      max-width: 96px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .is-selected .prediction-annotation {
@@ -202,6 +207,35 @@
           <button type="button" class="prediction-row" role="option" aria-selected="false">
             <span class="prediction-text">2026/12/11</span>
             <span class="prediction-annotation">日付</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">令和8年12月11日</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">よろしくお願いいたします</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 状態3: 英語 UI 表記例 -->
+    <section class="state-block">
+      <div class="state-label">英語 UI 表記例（macOS 優先言語が英語の場合）</div>
+      <div class="preedit-context">
+        <span class="preedit-typing">きょ</span>
+      </div>
+      <div class="prediction-panel" role="listbox" aria-label="Prediction candidates">
+        <div class="prediction-header">
+          <span>Prediction</span>
+          <span>Tab to select</span>
+        </div>
+        <div class="prediction-list">
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">今日はいい天気ですね</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">2026/12/11</span>
+            <span class="prediction-annotation">Date</span>
           </button>
           <button type="button" class="prediction-row" role="option" aria-selected="false">
             <span class="prediction-text">令和8年12月11日</span>
