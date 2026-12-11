@@ -1,6 +1,7 @@
 //! ReMozc binary dictionary: Mozc source parsers, builder, and mmap reader.
 
 pub mod boundary;
+pub mod connection;
 pub mod error;
 pub mod format;
 pub mod mozc;

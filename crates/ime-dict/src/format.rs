@@ -7,7 +7,7 @@
 //!   KEYS fst::Map reading -> (first_entry << 32) | entry_count
 //!   ENTR [lid u16 | rid u16 | cost i16 | surface_len u16 | surface_off u32] (12 bytes each)
 //!   STRS UTF-8 string pool
-//!   CONN size u32 | i16[size * size]  (index = rid * size + lid)
+//!   CONN compressed connection matrix (see `connection.rs`)
 //!   POSC count u32 | u8[count] (PosClass)
 //!   POSN count u32 | u32[count + 1] offsets | UTF-8 blob
 
@@ -21,13 +21,14 @@ use fst::{IntoStreamer, Map, MapBuilder, Set, Streamer};
 use rayon::slice::ParallelSliceMut;
 
 use crate::boundary::PenaltyTable;
+use crate::connection::{self, ConnectionView};
 use crate::error::{DictError, Result};
 use crate::mozc::{ConnectionMatrix, RawEntry};
 use crate::pos::PosClass;
 use crate::segmenter::BoundaryTable;
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const ENTRY_SIZE: usize = 12;
 
 const TAG_KEYS: [u8; 4] = *b"KEYS";
@@ -116,8 +117,7 @@ pub struct Dictionary {
     keys: Map<SectionBytes>,
     entries: Range<usize>,
     strings: Range<usize>,
-    conn_size: usize,
-    conn: Range<usize>,
+    conn: ConnectionView,
     posc: Range<usize>,
     posn_offsets: Range<usize>,
     posn_blob: Range<usize>,
@@ -149,6 +149,11 @@ impl Dictionary {
             return Err(format_err("bad magic"));
         }
         let version = read_u32(b, 8);
+        if version == 1 {
+            return Err(format_err(
+                "unsupported dictionary version 1; please rebuild the dictionary with ime-dictc",
+            ));
+        }
         if version != VERSION {
             return Err(format_err(format!("unsupported version {version}")));
         }
@@ -186,13 +191,8 @@ impl Dictionary {
         if entries.len() % ENTRY_SIZE != 0 {
             return Err(format_err("entry section size"));
         }
-        if conn_sec.len() < 4 {
-            return Err(format_err("connection section size"));
-        }
-        let conn_size = read_u32(b, conn_sec.start) as usize;
-        if conn_sec.len() != 4 + conn_size * conn_size * 2 {
-            return Err(format_err("connection section size"));
-        }
+        let conn = ConnectionView::parse(b, conn_sec)?;
+        let conn_size = conn.size();
         if posc_sec.len() < 4 {
             return Err(format_err("pos class section size"));
         }
@@ -254,8 +254,7 @@ impl Dictionary {
             keys,
             entries,
             strings,
-            conn_size,
-            conn: conn_sec.start + 4..conn_sec.end,
+            conn,
             posc: posc_sec.start + 4..posc_sec.end,
             posn_offsets: posn_sec.start + 4..offsets_end,
             posn_blob: offsets_end..posn_sec.end,
@@ -279,17 +278,12 @@ impl Dictionary {
     }
 
     pub fn connection_size(&self) -> usize {
-        self.conn_size
+        self.conn.size()
     }
 
     /// Cost of connecting a word with right id `rid` to a following word with left id `lid`.
     pub fn connection_cost(&self, rid: u16, lid: u16) -> i32 {
-        let (r, l) = (rid as usize, lid as usize);
-        if r >= self.conn_size || l >= self.conn_size {
-            return i16::MAX as i32;
-        }
-        let at = self.conn.start + (r * self.conn_size + l) * 2;
-        read_u16(self.bytes(), at) as i16 as i32
+        self.conn.cost(self.bytes(), rid, lid)
     }
 
     /// Number of collocations (0 when the dictionary has none).
@@ -591,11 +585,10 @@ impl DictionaryBuilder {
         }
         let keys = keys.into_inner()?;
 
-        let mut conn_bytes = Vec::with_capacity(4 + conn.costs.len() * 2);
-        conn_bytes.extend_from_slice(&(conn.size as u32).to_le_bytes());
-        for c in &conn.costs {
-            conn_bytes.extend_from_slice(&c.to_le_bytes());
+        if conn.size > u16::MAX as usize {
+            return Err(format_err(format!("connection matrix too large: {}", conn.size)));
         }
+        let conn_bytes = connection::encode(&conn);
 
         let mut posc = Vec::with_capacity(4 + self.pos_names.len());
         posc.extend_from_slice(&(self.pos_names.len() as u32).to_le_bytes());
@@ -978,5 +971,20 @@ mod tests {
             suffix: vec![0, 1],
         });
         assert!(matches!(b.build(), Err(DictError::Format(_))));
+    }
+
+    #[test]
+    fn rejects_version_1_with_rebuild_hint() {
+        let mut bytes = Vec::with_capacity(HEADER_SIZE);
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        match Dictionary::from_bytes(bytes) {
+            Err(DictError::Format(msg)) => assert!(
+                msg.contains("ime-dictc"),
+                "expected rebuild hint mentioning ime-dictc, got: {msg}"
+            ),
+            other => panic!("expected DictError::Format, got {}", other.err().unwrap()),
+        }
     }
 }
