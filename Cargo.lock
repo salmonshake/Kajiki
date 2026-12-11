@@ -2378,6 +2378,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ime-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ime-session"
+version = "0.1.0"
+dependencies = [
+ "ime-core",
+]
+
+[[package]]
 name = "ime-ui"
 version = "0.1.0"
 dependencies = [

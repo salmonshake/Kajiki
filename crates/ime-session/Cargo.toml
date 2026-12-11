@@ -1,0 +1,9 @@
+[package]
+name = "ime-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Input session state machine between key events and the text client"
+
+[dependencies]
+ime-core = { version = "0.1.0", path = "../ime-core" }
