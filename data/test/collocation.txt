@@ -1,0 +1,2 @@
+# Test subset of Mozc's collocation.txt
+機械が止まる

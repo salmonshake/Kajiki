@@ -8,6 +8,7 @@ use ime_dict::{Dictionary, PosClass};
 use rayon::prelude::*;
 
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
+use crate::collocation;
 use crate::history::UserHistory;
 use crate::kana;
 use crate::lattice::{Lattice, LatticeOptions, NodeSource, build_lattice};
@@ -88,6 +89,8 @@ pub struct Engine {
     history: RwLock<UserHistory>,
     config: EngineConfig,
     pool: rayon::ThreadPool,
+    /// POS ids of family and given names (skipped by the collocation rewriter).
+    name_ids: Vec<u16>,
 }
 
 impl Engine {
@@ -102,7 +105,12 @@ impl Engine {
             .thread_name(|i| format!("remozc-engine-{i}"))
             .build()
             .map_err(std::io::Error::other)?;
+        let name_ids = ["名詞,固有名詞,人名,姓", "名詞,固有名詞,人名,名"]
+            .iter()
+            .filter_map(|p| dict.find_pos(p))
+            .collect();
         Ok(Engine {
+            name_ids,
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
@@ -163,6 +171,26 @@ impl Engine {
         } else {
             (sentence(), spans.iter().map(segment).collect())
         };
+        let mut segments = segments;
+        if self.dict.collocation_count() > 0 && segments.len() > 1 {
+            let exists = |l: &str, r: &str| self.dict.has_collocation(l, r);
+            let is_name = |c: &Candidate| c.lid != 0 && self.name_ids.contains(&c.lid);
+            let is_adverb = |c: &Candidate| {
+                self.dict.pos_name(c.lid).starts_with("副詞,")
+                    && self.dict.pos_name(c.rid).starts_with("副詞,")
+            };
+            let ctx = collocation::Collocations {
+                exists: &exists,
+                is_name: &is_name,
+                is_adverb: &is_adverb,
+            };
+            if collocation::rewrite(&mut segments, &ctx) {
+                // Learned choices still win, as in Mozc (history runs after collocations).
+                for s in &mut segments {
+                    history.rerank(&mut s.candidates);
+                }
+            }
+        }
         compose_segments(reading, &mut candidates, &segments, &history);
         Conversion {
             reading: reading.to_string(),
@@ -656,6 +684,30 @@ mod tests {
         let mut a = a;
         a.candidates.retain(|c| c.source != CandidateSource::Date);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn collocation_flips_segment_choice() {
+        let e = engine();
+        // 機会 is cheaper on its own; the collocation 機械が止まる wins in context.
+        assert_eq!(e.convert("きかいが").candidates[0].surface, "機会が");
+        let conv = e.convert("きかいがとまる");
+        assert_eq!(conv.candidates[0].surface, "機械が止まる");
+        assert_eq!(conv.segments[0].candidates[0].surface, "機械が");
+    }
+
+    #[test]
+    fn learning_beats_collocation() {
+        let e = engine();
+        let kikai = e.convert("きかいがとまる").segments[0]
+            .candidates
+            .iter()
+            .find(|c| c.surface == "機会が")
+            .expect("機会が")
+            .clone();
+        e.learn(&kikai);
+        let conv = e.convert("きかいがとまる");
+        assert_eq!(conv.segments[0].candidates[0].surface, "機会が");
     }
 
     #[test]

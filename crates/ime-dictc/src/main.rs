@@ -6,6 +6,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
+use ime_dict::mozc_extra::{aux_entries, filter_entries, manual_entries, parse_collocations};
 use ime_dict::pos::parse_id_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
 use ime_dict::{Dictionary, DictionaryBuilder, RawEntry};
@@ -38,6 +39,10 @@ enum Command {
         /// segmenter.def (bunsetsu rules). Defaults to <mozc-dir>/../rules/segmenter.def when present.
         #[arg(long)]
         segmenter: Option<PathBuf>,
+        /// Skip Mozc's extra data (aux_dictionary.tsv, dictionary_filter.tsv,
+        /// ../dictionary_manual/*.tsv, collocation.txt) found next to --mozc-dir.
+        #[arg(long)]
+        no_extras: bool,
         /// Output file.
         #[arg(short, long)]
         output: PathBuf,
@@ -56,8 +61,9 @@ fn main() -> Result<()> {
             connection,
             id_def,
             segmenter,
+            no_extras,
             output,
-        } => build(mozc_dir.as_deref(), dicts, connection, id_def, segmenter, &output),
+        } => build(mozc_dir.as_deref(), dicts, connection, id_def, segmenter, no_extras, &output),
         Command::Info { dictionary } => info(&dictionary),
         Command::Lookup {
             dictionary,
@@ -90,6 +96,7 @@ fn build(
     connection: Option<PathBuf>,
     id_def: Option<PathBuf>,
     segmenter: Option<PathBuf>,
+    no_extras: bool,
     output: &Path,
 ) -> Result<()> {
     let start = Instant::now();
@@ -135,15 +142,49 @@ fn build(
     let pos_names = pos_names?;
 
     let mut builder = DictionaryBuilder::new();
-    for (path, entries, skipped) in parsed {
+    let mut base: Vec<RawEntry> = Vec::new();
+    for (path, mut entries, skipped) in parsed {
         eprintln!(
             "{}: {} entries{}",
             path.display(),
             entries.len(),
             if skipped > 0 { format!(", {skipped} lines skipped") } else { String::new() }
         );
-        builder.add_entries(entries);
+        base.append(&mut entries);
     }
+
+    // Mozc's extra data, merged the way Mozc's own build does: aux and manual words
+    // are derived from the unfiltered base, then the filter removes base entries.
+    let extra = |name: &str| {
+        mozc_dir
+            .filter(|_| !no_extras)
+            .map(|d| d.join(name))
+            .filter(|p| p.exists())
+    };
+    let mut added: Vec<RawEntry> = Vec::new();
+    if let Some(path) = extra("aux_dictionary.tsv") {
+        let aux = aux_entries(&base, &read(&path)?)?;
+        eprintln!("{}: {} entries", path.display(), aux.len());
+        added.extend(aux);
+    }
+    for name in ["../dictionary_manual/places.tsv", "../dictionary_manual/words.tsv"] {
+        if let Some(path) = extra(name) {
+            let words = manual_entries(&base, &added, &read(&path)?, &pos_names)?;
+            eprintln!("{}: {} entries", path.display(), words.len());
+            added.extend(words);
+        }
+    }
+    if let Some(path) = extra("dictionary_filter.tsv") {
+        let removed = filter_entries(&mut base, &read(&path)?)?;
+        eprintln!("{}: {} entries removed", path.display(), removed);
+    }
+    if let Some(path) = extra("collocation.txt") {
+        let collocations = parse_collocations(&read(&path)?);
+        eprintln!("{}: {} collocations", path.display(), collocations.len());
+        builder.set_collocations(collocations);
+    }
+    builder.add_entries(base);
+    builder.add_entries(added);
     eprintln!("connection: {}x{}, pos: {}", matrix.size, matrix.size, pos_names.len());
     if let Some(path) = &segmenter {
         let rules = parse_segmenter_def(&read(path)?)?;
