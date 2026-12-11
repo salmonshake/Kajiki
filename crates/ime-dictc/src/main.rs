@@ -6,7 +6,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ime_dict::mozc::{parse_connection_single_column, parse_dictionary_tsv};
-use ime_dict::mozc_extra::{aux_entries, filter_entries, manual_entries, parse_collocations};
+use ime_dict::mozc_extra::{
+    aux_entries, filter_entries, manual_entries, parse_collocations, reading_correction_entries,
+};
 use ime_dict::pos::parse_id_def;
 use ime_dict::boundary::parse_boundary_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
@@ -178,6 +180,14 @@ fn build(
     if let Some(path) = extra("dictionary_filter.tsv") {
         let removed = filter_entries(&mut base, &read(&path)?)?;
         eprintln!("{}: {} entries removed", path.display(), removed);
+    }
+    // Mozc's system dictionary input is the filtered base followed by the aux words;
+    // reading corrections look at both.
+    if let Some(path) = extra("reading_correction.tsv") {
+        let all: Vec<RawEntry> = base.iter().chain(&added).cloned().collect();
+        let corrections = reading_correction_entries(&all, &read(&path)?)?;
+        eprintln!("{}: {} entries", path.display(), corrections.len());
+        added.extend(corrections);
     }
     if let Some(path) = extra("collocation.txt") {
         let collocations = parse_collocations(&read(&path)?);
