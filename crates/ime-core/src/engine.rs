@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::collocation;
+use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
 use crate::history::UserHistory;
 use crate::kana;
 use crate::lattice::{Lattice, LatticeOptions, NodeSource, build_lattice};
@@ -39,6 +40,8 @@ pub struct EngineConfig {
     /// Readings at least this many characters long are converted in parallel;
     /// shorter ones run on the calling thread, which is faster and uses less CPU.
     pub parallel_min_chars: usize,
+    /// Mozc's particle_omission_transition_cost_bonus (0 turns it off).
+    pub particle_omission_bonus: i32,
 }
 
 impl Default for EngineConfig {
@@ -52,6 +55,7 @@ impl Default for EngineConfig {
             fullwidth_digits: true,
             threads: 4,
             parallel_min_chars: 24,
+            particle_omission_bonus: PARTICLE_OMISSION_BONUS,
         }
     }
 }
@@ -91,6 +95,8 @@ pub struct Engine {
     pool: rayon::ThreadPool,
     /// POS ids of family and given names (skipped by the collocation rewriter).
     name_ids: Vec<u16>,
+    /// Connection costs with Mozc's particle-omission bonus.
+    connector: Connector,
 }
 
 impl Engine {
@@ -109,7 +115,9 @@ impl Engine {
             .iter()
             .filter_map(|p| dict.find_pos(p))
             .collect();
+        let connector = Connector::new(&dict, config.particle_omission_bonus);
         Ok(Engine {
+            connector,
             name_ids,
             dict: Arc::new(dict),
             lattice_opts,
@@ -149,7 +157,7 @@ impl Engine {
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
         let adjust = |r: &str, s: &str| history.cost_adjustment(r, s);
         let lattice = build_lattice(&self.dict, reading, &self.lattice_opts, &adjust, parallel);
-        let conn = |rid: u16, lid: u16| self.dict.connection_cost(rid, lid);
+        let conn = |rid: u16, lid: u16| self.connector.cost(&self.dict, rid, lid);
 
         let paths = nbest(&lattice, Span::whole(&lattice), self.config.nbest_paths, &conn);
         let Some(best) = paths.first() else {
