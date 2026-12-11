@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use ime_core::{CandidateSource, Engine};
 use ime_session::{Mode, Response, SegmentStyle, Session};
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::{Allocated, Retained, Weak};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, Message, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSPoint, NSRange,
@@ -30,7 +30,8 @@ const HILITE_SELECTED_CONVERTED_TEXT: isize = 5;
 thread_local! {
     /// The controller whose candidate window is showing (main thread only), so
     /// a click on the panel reaches the right session and client.
-    static ACTIVE: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
+    /// Held weakly: a controller whose client went away is freed as usual.
+    static ACTIVE: RefCell<Option<Weak<Controller>>> = const { RefCell::new(None) };
     /// The one panel (main thread only), made on first use.
     static PANEL: std::cell::OnceCell<Panel> = const { std::cell::OnceCell::new() };
 }
@@ -49,7 +50,7 @@ pub fn warm_up(_mtm: MainThreadMarker) {
 /// Applies a click on candidate `index` to the controller that showed the
 /// window. Runs on the main thread (from the panel's mouseDown:).
 pub fn candidate_clicked(index: usize) {
-    let Some(controller) = ACTIVE.with(|a| a.borrow().clone()) else { return };
+    let Some(controller) = ACTIVE.with(|a| a.borrow().as_ref().and_then(Weak::load)) else { return };
     // SAFETY: `-[IMKInputController client]` returns the current client, which
     // conforms to IMKTextInput.
     let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
@@ -125,7 +126,8 @@ define_class!(
             self.commit_pending(sender);
             ACTIVE.with(|a| {
                 let mut active = a.borrow_mut();
-                if active.as_deref().is_some_and(|c| std::ptr::eq(c, self)) {
+                let is_self = active.as_ref().and_then(Weak::load).is_some_and(|c| std::ptr::eq(&*c, self));
+                if is_self {
                     *active = None;
                 }
             });
@@ -169,7 +171,7 @@ impl Controller {
             let anchor = caret_rect(client, response.preedit.focus_utf16());
             let items = view.items.iter().map(item).collect();
             self.show_ui(Content::Candidates { items, selected: view.selected, locale: locale() }, anchor);
-            ACTIVE.with(|a| *a.borrow_mut() = Some(self.retain()));
+            ACTIVE.with(|a| *a.borrow_mut() = Some(Weak::new(self)));
         } else if let Some(view) = &response.predictions {
             // Predictions hang under the start of the composition.
             let anchor = caret_rect(client, 0);
