@@ -11,6 +11,7 @@
 
 mod controller;
 mod keys;
+mod main_queue;
 mod ui_link;
 
 use std::path::PathBuf;

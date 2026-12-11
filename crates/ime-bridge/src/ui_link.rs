@@ -101,9 +101,10 @@ impl Drop for UiLink {
     }
 }
 
-/// Reads the helper's frames so its socket buffer never fills.
-/// Candidate clicks are not acted on yet (they need a hop to the main thread
-/// and the active controller).
+/// Reads the helper's frames and hands candidate clicks to the main thread,
+/// where the active controller applies them.
 fn drain_clicks(mut reader: UnixStream) {
-    while let Ok(Some(FromUi::CandidateClicked { .. })) = read_frame::<_, FromUi>(&mut reader) {}
+    while let Ok(Some(FromUi::CandidateClicked { index })) = read_frame::<_, FromUi>(&mut reader) {
+        crate::main_queue::run_on_main(move || crate::controller::candidate_clicked(index));
+    }
 }

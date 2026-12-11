@@ -10,7 +10,7 @@ use ime_protocol::{Annotation, InputMode, Item, Rect, ToUi};
 use ime_session::{Mode, Response, SegmentStyle, Session};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSPoint, NSRange,
@@ -25,6 +25,30 @@ use crate::{engine, locale, primary_screen_height, ui};
 const HILITE_RAW_TEXT: isize = 2;
 const HILITE_CONVERTED_TEXT: isize = 4;
 const HILITE_SELECTED_CONVERTED_TEXT: isize = 5;
+
+thread_local! {
+    /// The controller whose candidate window is showing (main thread only), so
+    /// a click from the UI helper reaches the right session and client.
+    static ACTIVE: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
+}
+
+/// Applies a click on candidate `index` to the controller that showed the
+/// window. Runs on the main thread.
+pub fn candidate_clicked(index: usize) {
+    let Some(controller) = ACTIVE.with(|a| a.borrow().clone()) else { return };
+    // SAFETY: `-[IMKInputController client]` returns the current client, which
+    // conforms to IMKTextInput.
+    let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
+    let Some(client) = client else { return };
+    let response = {
+        let mut session = controller.ivars().session.borrow_mut();
+        let Some(session) = session.as_mut() else { return };
+        session.select_candidate(index)
+    };
+    if response.handled {
+        controller.apply(&response, &client);
+    }
+}
 
 pub struct Ivars {
     session: RefCell<Option<Session<Arc<Engine>>>>,
@@ -85,6 +109,12 @@ define_class!(
         #[unsafe(method(deactivateServer:))]
         fn deactivate_server(&self, sender: Option<&AnyObject>) {
             self.commit_pending(sender);
+            ACTIVE.with(|a| {
+                let mut active = a.borrow_mut();
+                if active.as_deref().is_some_and(|c| std::ptr::eq(c, self)) {
+                    *active = None;
+                }
+            });
             unsafe { msg_send![super(self), deactivateServer: sender] }
         }
     }
@@ -123,6 +153,7 @@ impl Controller {
             if let Some(ui) = ui() {
                 ui.send(&ToUi::Candidates { anchor, items, selected: view.selected, locale: locale() });
                 self.ivars().ui_shown.set(true);
+                ACTIVE.with(|a| *a.borrow_mut() = Some(self.retain()));
             }
         } else {
             self.hide_ui();
