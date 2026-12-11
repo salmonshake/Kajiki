@@ -106,7 +106,29 @@ pub(crate) fn primary_screen_height() -> f64 {
     }
 }
 
+/// Appends panics to ~/Library/Logs/ReMozc/bridge.log: an input method has no
+/// terminal, and a panic inside an Objective-C callback aborts the process.
+/// Only the panic message and location are written, never typed text.
+fn install_panic_log() {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = PathBuf::from(home).join("Library/Logs/ReMozc");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("bridge.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(f, "[{secs}] panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    install_panic_log();
     let mtm = MainThreadMarker::new().expect("ime-bridge must start on the main thread");
     // IMK looks the controller class up by name: register it first.
     let _ = Controller::class();

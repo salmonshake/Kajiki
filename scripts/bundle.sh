@@ -85,7 +85,15 @@ cat > "$HELPER/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-plutil -lint "$APP/Contents/Info.plist" "$HELPER/Contents/Info.plist" >/dev/null
+# Display names for the input source list and the input menu (without them
+# macOS shows the raw input-mode ID).
+for lang in ja en; do
+  mkdir -p "$APP/Contents/Resources/$lang.lproj"
+  printf '"CFBundleName" = "ReMozc";\n"CFBundleDisplayName" = "ReMozc";\n"%s.Japanese" = "ReMozc";\n"%s" = "ReMozc";\n' \
+    "$BUNDLE_ID" "$BUNDLE_ID" > "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+done
+
+plutil -lint "$APP/Contents/Info.plist" "$HELPER/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
 # Sign inside out: the helper first, then the app around it.
 codesign --force --sign - "$HELPER"
 codesign --force --sign - "$APP"
