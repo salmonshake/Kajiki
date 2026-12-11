@@ -3,25 +3,23 @@
 macOS (Apple Silicon) 向け日本語 IME。Mozc の OSS 辞書データを使い、変換エンジン・UI・OS 統合は Rust で新しく設計する。
 LLM／AI 推論は使わない。
 
-## 1. 全体アーキテクチャ（プロセス分離）
+## 1. 全体アーキテクチャ（1 プロセス）
 
 ```
-┌──────────────────────── ReMozc.app（/Library/Input Methods/） ────────────────────────┐
-│  ime-bridge（メイン実行ファイル, objc2）                                                │
-│   ├ NSApplication + IMKServer + IMKInputController サブクラス                           │
-│   ├ キーイベント → Composer（ローマ字→かな）→ ime-core Engine（同一プロセス・mmap 辞書）  │
-│   └ 候補表示は UDS（ime-protocol）で UI プロセスへ送る                                  │
-│                                                                                         │
-│  Contents/Helpers/ReMozcCandidates.app（ime-ui, GPUI, LSUIElement）                     │
-│   └ NonactivatingPanel 候補ウィンドウ。描画だけを担当し、状態は bridge が持つ           │
-└─────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────── ReMozc.app（~/Library/Input Methods/） ────────────────┐
+│  ime-bridge（実行ファイル, objc2）                                      │
+│   ├ NSApplication + IMKServer + IMKInputController サブクラス           │
+│   ├ キー → ime-session（状態機械）→ ime-core Engine（mmap した辞書）     │
+│   └ 候補・予測・入力モード HUD は同じプロセスの NSPanel に AppKit で描く  │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **GPUI と IMK を別プロセスにする理由**: どちらも NSApplication のメインループを握る前提で設計されている。GPUI の `Application::run` と IMKServer の
-  ライフサイクル（クライアントごとのコントローラ生成・破棄）を 1 つのループに同居させると、片方の前提が崩れる。UI プロセスが落ちても入力は止まらない（候補が出ないだけ）。
-- **変換エンジンは bridge と同じプロセスに置く**: キー入力ごとの変換は数 ms 以内に返す必要がある。IPC を挟まず、mmap した辞書を直接引く。
+- **変換エンジンは同じプロセスに置く**: キー入力ごとの変換は数 ms 以内に返す必要がある。IPC を挟まず、mmap した辞書を直接引く。
   エンジンの API は `Send + Sync` にしておく。こうすれば、将来 Mozc の mozc_server のような別プロセスに分けたくなっても移せる。
-- IPC: Unix Domain Socket。フレームは長さ（u32 LE）＋JSON。候補ウィンドウ向けのメッセージは小さく、頻度も 120Hz 未満なので JSON で十分で、デバッグしやすい。
+- **候補ウィンドウも同じプロセスで AppKit で描く**（2026-12-11 に GPUI から切り替え）: 当初は GPUI で描き、GPUI と IMK がそれぞれ
+  NSApplication のループを握るため UI を別プロセス（ヘルパー＋Unix ソケット）にしていた。GPUI の Metal 描画は、描画中に約 97 MB
+  （待機中でも 19〜25 MB）を使い、プロセスと通信も 1 つずつ増える。小さなパネルには AppKit の文字描画とシステムの部品で足りるので、
+  IME 本体の中で NSPanel に描く形に変えた。IME のプロセス全体で約 14 MB になった。
 
 ## 2. クレート構成
 
@@ -31,9 +29,7 @@ LLM／AI 推論は使わない。
 | `crates/ime-dictc` | bin | 辞書コンパイラ CLI（Mozc の `data/dictionary_oss` → `remozc.dic`） | 1 |
 | `crates/ime-core` | lib | ローマ字→かな、ラティス、Viterbi＋N-best、文節化、リライタ、学習、Engine | 1 |
 | `crates/ime-session` | lib | 入力の状態機械（入力中・変換中・文節・候補選択）。macOS 非依存 | 3 |
-| `crates/ime-protocol` | lib | bridge ⇔ UI の IPC メッセージ（serde）とフレーミング | 3 |
-| `crates/ime-ui` | lib + bin | GPUI 候補ウィンドウ・入力モード HUD・予測候補（NonactivatingPanel、ライト/ダーク追従）。bin `remozc-candidates` は UI ヘルパー | 2〜3 |
-| `crates/ime-bridge` | bin | objc2 による IMKServer / IMKInputController | 3 |
+| `crates/ime-bridge` | bin | objc2 による IMKServer / IMKInputController と、候補・予測・HUD の NSPanel（`ui/`） | 3 |
 | `scripts/bundle.sh` | script | `.app` バンドル生成・ad-hoc 署名（インストールは別手順） | 3 |
 
 ## 3. バイナリ辞書 `remozc.dic`（ime-dict）
@@ -93,11 +89,17 @@ Sections:
 - **学習**: 確定した（読み, 表層）と文節の組を、頻度と最終使用時刻つきで保存する（JSON、`~/Library/Application Support/ReMozc/`）。次回からラティスのコストと候補順の両方に反映する。
 - **精度の評価**: 精度は「Mozc 同等以上」を目標にする。フル辞書を取り込んだ後、読みと期待表層の評価セットで正解率を測る回帰テスト（`ime-core/tests/quality.rs`）を作り、Mozc の結果と比べながら改善する。
 
-## 5. UI（ime-ui, フェーズ 2）
+## 5. UI（ime-bridge の `ui/`）
 
-- GPUI のウィンドウを NSPanel（`NSWindowStyleMaskNonactivatingPanel`）として作り、フォーカスを奪わずに最前面に表示する。
-- 背景は NSVisualEffectView（material: popover/menu）による透過（すりガラス）。角丸 10pt、0.5pt のヘアラインボーダー、SF Pro（システムフォント）。
-- `NSApp.effectiveAppearance` を監視し、ライトとダークに追従する。選択ハイライトは accent color を使い、アニメーションで移動させる。ProMotion では 120Hz。
+- デザインは `design/candidate-window/`（GPUI で作った当時のモックアップと寸法。寸法と文言はそのまま使っている）。
+- `ui/layout.rs`（純粋なロジック、テストあり）: 9 件ずつのページ、文言（日本語/英語）、パネルの大きさ、置く場所、クリックした行。
+  画面の座標は AppKit のまま（左下原点）。クライアントのカーソル矩形も NSScreen も NSWindow も同じ座標なので変換しない。
+  カーソルの下に置き、入りきらなければ上に出す。左右は画面の端から 8pt 内側に収める。カーソルがある画面（無ければ一番近い画面）を使う。
+- `ui/panel.rs`: 枠なし・フォーカスを奪わない NSPanel（`NSPopUpMenuWindowLevel`、全スペース・フルスクリーンでも出る）。
+  背景は NSVisualEffectView（popover、角丸 10pt）、中身は上下反転した NSView に NSAttributedString で描く。色はシステムカラー
+  （選択行は `selectedContentBackgroundColor`）なので、ライト/ダークとアクセントカラーは OS に従う。長い候補は末尾を「…」で省く。
+- 入力モードの HUD は 1 秒で消す（`performSelector:withObject:afterDelay:`）。
+- `ime-bridge --demo-panel` で、候補・予測・HUD を 2 秒ずつ画面に出して確かめられる。
 
 ## 6. OS 統合（ime-bridge, フェーズ 3）
 
@@ -108,19 +110,15 @@ Sections:
            ime-session（状態機械。ime-core の Engine で変換）
               │ Response { handled, commit, preedit, candidates, mode }
               ├─▶ client.insertText / setMarkedText（下線つきの未確定文字列）
-              └─▶ ime-protocol（UDS）─▶ ReMozcCandidates.app（ime-ui）─▶ GPUI パネル
+              └─▶ ui::Panel（同じプロセスの NSPanel）
 ```
 
 - **ime-session**（lib、macOS に依存しない）: 入力の状態機械。状態は「空」「入力中（ローマ字→かな）」「変換中（文節・注目文節・候補の選択）」。
   変換は `Converter` トレイト越しに呼ぶので、テストでは辞書なしの偽物を使える。1 キーごとに `Response` を返し、bridge はそれを画面に写すだけにする。
-- **ime-protocol**（lib）: bridge → UI は表示したい状態をまるごと送る（候補・選択位置・注目文節の画面上の矩形）。差分を送らないので、UI が途中で落ちて再起動しても次のキーで元に戻る。
-  UI → bridge は候補のクリックだけ。フレームは長さ（u32 LE）＋JSON。
 - **ime-bridge**（bin、objc2）: `IMKInputController` を `define_class!` でサブクラス化し、`initWithServer:delegate:client:` で状態を初期化、`handleEvent:client:` でキーを受ける。
   クライアント（`IMKTextInput`）の `insertText:replacementRange:`・`setMarkedText:selectionRange:replacementRange:`・`attributesForCharacterIndex:lineHeightRectangle:` は `msg_send!` で呼ぶ（objc2-input-method-kit にバインディングがない）。
   IMK の候補ウィンドウ（`IMKCandidates`）は使わない。
-- **UI ヘルパー**（ime-ui の bin `remozc-candidates`）: ソケットを読むスレッドから `futures::channel::mpsc` で GPUI のメインスレッドへ渡し、パネルの中身・大きさ・位置を更新する。
-  gpui 0.3 にはウィンドウを動かす API がないので、`HasWindowHandle` で NSView を取り、その NSWindow の `setFrameOrigin:` を呼ぶ（AppKit は左下原点なので y を反転する）。
-- **バンドル**: `ReMozc.app/Contents/MacOS/ime-bridge`、`Contents/Helpers/ReMozcCandidates.app`、`Contents/Resources/remozc.dic`。Info.plist に
+- **バンドル**: `ReMozc.app/Contents/MacOS/ime-bridge`、`Contents/Resources/remozc.dic`（と表示名の `*.lproj/InfoPlist.strings`）。Info.plist に
   `InputMethodConnectionName`・`InputMethodServerControllerClass`・`ComponentInputModeDict`（`tsInputModeListKey`）・`LSBackgroundOnly`・`TISIntendedLanguage`。
   バンドル ID には `.inputmethod.` を含める。ad-hoc 署名して `~/Library/Input Methods/` に置き、システム設定の「入力ソース」で追加する。
 
@@ -136,7 +134,7 @@ Sections:
   `com.apple.macl` で保護され、`defaults` でも `TISEnableInputSource` でも変えられない（後者はエラーを返さずに無視される）。
 - **中身を消すと外せなくなる**: 有効にしたまま `.app` を消すと、システム設定で灰色になり「−」で外せない。
   一度戻して外してから消す（`install.sh --remove` の前に、システム設定から外しておく）。
-- **候補ウィンドウを出す画面**: GPUI の `PlatformDisplay::bounds` は画面ごとの原点 0 から測った値なので、カーソルがどの画面にあるか判別できない。
+- **候補ウィンドウを出す画面**（GPUI 版のとき）: GPUI の `PlatformDisplay::bounds` は画面ごとの原点 0 から測った値なので、カーソルがどの画面にあるか判別できない。
   画面の範囲は NSScreen から全画面共通の座標で取る（上下に並べたモニターで、上の画面の下端の候補が下の画面に出ていた）。
 - 候補ウィンドウは最初の Space で開く（Mozc は 2 回目。実際に使って 1 回目で開くほうにした）。
 

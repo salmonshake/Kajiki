@@ -10,11 +10,9 @@ macOS (Apple Silicon) 向けの日本語 IME を Rust で作るプロジェク�
 | `crates/ime-dictc` | 辞書コンパイラ CLI |
 | `crates/ime-core` | ローマ字→かな、並列ラティス構築、Viterbi＋A* N-best、文節分割、リライタ、学習、`Engine` |
 | `crates/ime-session` | 入力の状態機械（入力中・変換中・文節の移動と伸縮・候補の選択・英数/かな） |
-| `crates/ime-protocol` | IME 本体と UI ヘルパーの間のメッセージ（長さ付き JSON） |
-| `crates/ime-ui` | GPUI の候補ウィンドウ・入力モード HUD・予測候補と、UI ヘルパー `remozc-candidates` |
-| `crates/ime-bridge` | InputMethodKit のサーバ（ReMozc.app の実行ファイル） |
+| `crates/ime-bridge` | InputMethodKit のサーバ（ReMozc.app の実行ファイル）と、AppKit で描く候補・予測・入力モードのパネル |
 
-まだ無いもの: 候補のクリックでの選択（UI からは届くが反映していない）、予測候補の表示、入力中の HUD 以外の設定画面。
+まだ無いもの: 設定画面、予測候補のクリックでの選択、絵文字・記号などの変換。
 
 ## 使い方
 
