@@ -30,10 +30,11 @@ LLM／AI 推論は使わない。
 | `crates/ime-dict` | lib | バイナリ辞書の形式定義・Mozc ソースのパース・ビルダ・mmap リーダ | 1 |
 | `crates/ime-dictc` | bin | 辞書コンパイラ CLI（Mozc の `data/dictionary_oss` → `remozc.dic`） | 1 |
 | `crates/ime-core` | lib | ローマ字→かな、ラティス、Viterbi＋N-best、文節化、リライタ、学習、Engine | 1 |
-| `crates/ime-protocol` | lib | bridge ⇔ UI の IPC メッセージ（serde）とフレーミング | 2 |
-| `crates/ime-ui` | bin | GPUI 候補ウィンドウ（NonactivatingPanel、すりガラス、ライト/ダーク追従） | 2 |
+| `crates/ime-session` | lib | 入力の状態機械（入力中・変換中・文節・候補選択）。macOS 非依存 | 3 |
+| `crates/ime-protocol` | lib | bridge ⇔ UI の IPC メッセージ（serde）とフレーミング | 3 |
+| `crates/ime-ui` | lib + bin | GPUI 候補ウィンドウ・入力モード HUD・予測候補（NonactivatingPanel、ライト/ダーク追従）。bin `remozc-candidates` は UI ヘルパー | 2〜3 |
 | `crates/ime-bridge` | bin | objc2 による IMKServer / IMKInputController | 3 |
-| `xtask` | bin | `.app` バンドル生成・署名・インストール | 3 |
+| `scripts/bundle.sh` | script | `.app` バンドル生成・ad-hoc 署名（インストールは別手順） | 3 |
 
 ## 3. バイナリ辞書 `remozc.dic`（ime-dict）
 
@@ -99,9 +100,42 @@ Sections:
 
 ## 6. OS 統合（ime-bridge, フェーズ 3）
 
-- objc2 / objc2-input-method-kit で IMKInputController をサブクラス化する（`handleEvent:client:`、`commitComposition:`、`candidates:` は使わず、自前 UI を使う）。
-- Info.plist: `InputMethodConnectionName`、`InputMethodServerControllerClass`、`tsInputModeListKey`、`LSBackgroundOnly`。
-- `xtask bundle` で `.app` を組み立て、ad-hoc 署名して `~/Library/Input Methods/`（または `/Library/Input Methods/`）にインストールする。
+```
+キー入力 ─▶ ime-bridge（IMKInputController.handleEvent:client:）
+              │ NSEvent → ime_session::Key
+              ▼
+           ime-session（状態機械。ime-core の Engine で変換）
+              │ Response { handled, commit, preedit, candidates, mode }
+              ├─▶ client.insertText / setMarkedText（下線つきの未確定文字列）
+              └─▶ ime-protocol（UDS）─▶ ReMozcCandidates.app（ime-ui）─▶ GPUI パネル
+```
+
+- **ime-session**（lib、macOS に依存しない）: 入力の状態機械。状態は「空」「入力中（ローマ字→かな）」「変換中（文節・注目文節・候補の選択）」。
+  変換は `Converter` トレイト越しに呼ぶので、テストでは辞書なしの偽物を使える。1 キーごとに `Response` を返し、bridge はそれを画面に写すだけにする。
+- **ime-protocol**（lib）: bridge → UI は表示したい状態をまるごと送る（候補・選択位置・注目文節の画面上の矩形）。差分を送らないので、UI が途中で落ちて再起動しても次のキーで元に戻る。
+  UI → bridge は候補のクリックだけ。フレームは長さ（u32 LE）＋JSON。
+- **ime-bridge**（bin、objc2）: `IMKInputController` を `define_class!` でサブクラス化し、`initWithServer:delegate:client:` で状態を初期化、`handleEvent:client:` でキーを受ける。
+  クライアント（`IMKTextInput`）の `insertText:replacementRange:`・`setMarkedText:selectionRange:replacementRange:`・`attributesForCharacterIndex:lineHeightRectangle:` は `msg_send!` で呼ぶ（objc2-input-method-kit にバインディングがない）。
+  IMK の候補ウィンドウ（`IMKCandidates`）は使わない。
+- **UI ヘルパー**（ime-ui の bin `remozc-candidates`）: ソケットを読むスレッドから `futures::channel::mpsc` で GPUI のメインスレッドへ渡し、パネルの中身・大きさ・位置を更新する。
+  gpui 0.3 にはウィンドウを動かす API がないので、`HasWindowHandle` で NSView を取り、その NSWindow の `setFrameOrigin:` を呼ぶ（AppKit は左下原点なので y を反転する）。
+- **バンドル**: `ReMozc.app/Contents/MacOS/ime-bridge`、`Contents/Helpers/ReMozcCandidates.app`、`Contents/Resources/remozc.dic`。Info.plist に
+  `InputMethodConnectionName`・`InputMethodServerControllerClass`・`ComponentInputModeDict`（`tsInputModeListKey`）・`LSBackgroundOnly`・`TISIntendedLanguage`。
+  バンドル ID には `.inputmethod.` を含める。ad-hoc 署名して `~/Library/Input Methods/` に置き、システム設定の「入力ソース」で追加する。
+
+### フェーズ 3 に入る前の検証（2026-12-11、試作はリポジトリに入れていない）
+
+| 確かめたこと | 結果 |
+|---|---|
+| GPUI のパネルを表示中に動かす（NSWindow `setFrameOrigin:`） | 動く。6 回動かし、GPUI 側の `window.bounds()` も指定どおりの位置になった |
+| 別スレッド → GPUI メインスレッドへのメッセージ（`futures` の mpsc） | 20 通で平均 82µs、最悪 116µs |
+| objc2 で `IMKInputController` のサブクラスを定義し、`.app` にして起動 | ビルド・ad-hoc 署名・起動とも成功し、`IMKServer` が作れた（接続名とバンドル ID も Info.plist から読めた） |
+| 実際のアプリでのキー入力 | 未検証。`~/Library/Input Methods/` へのインストールと、入力ソースへの追加が必要 |
+
+試作で分かった注意点:
+- objc2 0.6 では、ivar を持つクラスは `#[unsafe(method_id(initWithServer:delegate:client:))]` で init を上書きし、そこで `set_ivars` する（IMK がコントローラを作るため）。
+- `IMKServer` を作る前に `Controller::class()` を呼んでクラスを登録しておく。
+- `define_class!` の中で `Retained` を返すメソッドは `method_id` を使う（`method` では Encode エラーになる）。
 
 ## 7. フェーズ 1 の結果と、精度を上げるための次の手
 
