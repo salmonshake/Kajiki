@@ -239,6 +239,64 @@ pub fn parse_collocations(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Mozc's reading-correction penalty: -log(1/100) * 500.
+pub const READING_CORRECTION_PENALTY: i16 = 2302;
+
+/// reading_correction.tsv (`value\terror\tcorrect`): adds `error` as a reading of
+/// `value`, copying lid/rid from the highest-cost entry with that surface and adding
+/// READING_CORRECTION_PENALTY to its cost (saturating at i16::MAX).
+/// `entries` are all dictionary entries (filtered base + aux/manual), in input order.
+pub fn reading_correction_entries(entries: &[RawEntry], tsv: &str) -> Result<Vec<RawEntry>> {
+    let mut existing: HashSet<(&str, &str)> = HashSet::with_capacity(entries.len());
+    let mut by_surface: HashMap<&str, Vec<&RawEntry>> = HashMap::new();
+    for entry in entries {
+        existing.insert((entry.surface.as_str(), entry.reading.as_str()));
+        by_surface
+            .entry(entry.surface.as_str())
+            .or_default()
+            .push(entry);
+    }
+    for group in by_surface.values_mut() {
+        group.sort_by(|a, b| a.reading.cmp(&b.reading));
+    }
+
+    let mut out = Vec::new();
+    for (line_no, line) in iter_lines(tsv) {
+        let mut fields = line.split('\t');
+        let (Some(value), Some(error)) = (fields.next(), fields.next()) else {
+            return Err(DictError::Parse {
+                line: line_no,
+                msg: format!("expected at least 2 fields in reading correction line: '{line}'"),
+            });
+        };
+
+        if existing.contains(&(value, error)) {
+            continue;
+        }
+        let Some(group) = by_surface.get(value) else {
+            continue;
+        };
+        let Some(mut best) = group.first().copied() else {
+            continue;
+        };
+        for &entry in &group[1..] {
+            if entry.cost > best.cost {
+                best = entry;
+            }
+        }
+
+        out.push(RawEntry {
+            reading: error.to_string(),
+            lid: best.lid,
+            rid: best.rid,
+            cost: best.cost.saturating_add(READING_CORRECTION_PENALTY),
+            surface: value.to_string(),
+        });
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +407,51 @@ mod tests {
     fn collocations_parse() {
         let res = parse_collocations("# c\n機械が止まる\n\n 風邪をひく \n");
         assert_eq!(res, vec!["機械が止まる", "風邪をひく"]);
+    }
+
+    #[test]
+    fn reading_correction_basic_and_skips() {
+        let entries = vec![
+            e("よねづけんし", 1921, 1921, 3054, "米津玄師"),
+            e("ふいんき", 1851, 1851, 4000, "雰囲気"),
+            e("ふんいき", 1851, 1851, 3500, "雰囲気"),
+            e("ふんいき", 1852, 1852, 3900, "雰囲気"),
+        ];
+        let tsv = "\
+# value\terror\tcorrect
+米津玄師\tよねずけんし\tよねづけんし
+雰囲気\tふいんき\tふんいき
+存在しない\tなし\tなし
+";
+        let res = reading_correction_entries(&entries, tsv).unwrap();
+        assert_eq!(res, vec![e("よねずけんし", 1921, 1921, 5356, "米津玄師")]);
+    }
+
+    #[test]
+    fn reading_correction_highest_cost_and_tie_order() {
+        let entries = vec![
+            e("う", 12, 12, 300, "X"),
+            e("あ", 10, 10, 100, "X"),
+            e("い", 11, 11, 300, "X"),
+        ];
+        let res = reading_correction_entries(&entries, "X\tえ\tあ\n").unwrap();
+        assert_eq!(res, vec![e("え", 11, 11, 2602, "X")]);
+    }
+
+    #[test]
+    fn reading_correction_saturates_cost() {
+        let entries = vec![e("あ", 1, 1, 32000, "X")];
+        let res = reading_correction_entries(&entries, "X\tい\tあ\n").unwrap();
+        assert_eq!(res, vec![e("い", 1, 1, 32767, "X")]);
+    }
+
+    #[test]
+    fn reading_correction_parse_error_and_two_fields() {
+        let entries = vec![e("あ", 1, 1, 100, "X")];
+        let err = reading_correction_entries(&entries, "# c\n\nonly_one_field\n").unwrap_err();
+        assert!(matches!(err, DictError::Parse { line: 3, .. }));
+
+        let res = reading_correction_entries(&entries, "X\tい\r\n").unwrap();
+        assert_eq!(res, vec![e("い", 1, 1, 2402, "X")]);
     }
 }
