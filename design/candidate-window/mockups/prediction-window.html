@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ReMozc — 予測候補（入力中・変換前）</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: var(--space-6);
+      font-family: var(--font-sans);
+      background-color: var(--color-bg);
+      color: var(--color-text);
+      line-height: 1.4;
+    }
+
+    .canvas-header {
+      margin-bottom: var(--space-5);
+    }
+
+    .canvas-title {
+      margin: 0 0 var(--space-1);
+      font-size: var(--font-size-md);
+      font-weight: var(--font-weight-semibold);
+    }
+
+    .canvas-subtitle {
+      margin: 0;
+      font-size: var(--font-size-sm);
+      color: var(--color-text-muted);
+    }
+
+    .showcase-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-6);
+      align-items: flex-start;
+    }
+
+    .state-block {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+
+    .state-label {
+      font-size: var(--font-size-xs);
+      font-weight: var(--font-weight-medium);
+      color: var(--color-text-muted);
+    }
+
+    .preedit-context {
+      display: inline-flex;
+      align-items: baseline;
+      padding: var(--space-2) var(--space-3);
+      background-color: var(--color-surface);
+      border: 1px solid var(--color-divider);
+      border-radius: var(--radius-md);
+      font-size: var(--font-size-md);
+    }
+
+    .preedit-typing {
+      border-bottom: 1.5px dashed var(--color-border);
+      padding-bottom: 1px;
+    }
+
+    /* GPUI PanelShell (prediction) — 変換候補(surface)より控えめな surface-subtle */
+    .prediction-panel {
+      min-width: 200px;
+      max-width: 360px;
+      width: max-content;
+      background-color: var(--color-surface-subtle);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-lg);
+      padding: var(--space-1);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.10);
+    }
+
+    .prediction-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 22px;
+      padding: 0 var(--space-3);
+      margin-bottom: 2px;
+      border-bottom: 1px solid var(--color-divider);
+      font-size: var(--font-size-xs);
+      color: var(--color-text-muted);
+    }
+
+    .prediction-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .prediction-row {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      min-height: 28px;
+      padding: var(--space-1) var(--space-3);
+      border: none;
+      border-radius: var(--radius-md);
+      background: transparent;
+      color: var(--color-text);
+      font-family: var(--font-sans);
+      font-size: var(--font-size-md);
+      line-height: var(--font-line-row);
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .prediction-row:hover {
+      background-color: var(--color-surface-hover);
+    }
+
+    .prediction-row.is-selected,
+    .prediction-row.is-selected:hover {
+      background-color: var(--color-primary);
+      color: var(--color-on-primary);
+    }
+
+    .prediction-row:focus-visible {
+      outline: 2px solid var(--color-focus);
+      outline-offset: -2px;
+    }
+
+    .prediction-text {
+      flex: 1 1 auto;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .prediction-annotation {
+      margin-left: var(--space-4);
+      font-size: var(--font-size-xs);
+      color: var(--color-text-muted);
+    }
+
+    .is-selected .prediction-annotation {
+      color: var(--color-on-primary);
+    }
+  </style>
+</head>
+<body>
+  <header class="canvas-header">
+    <h1 class="canvas-title">S4. 予測候補（入力中・変換前）</h1>
+    <p class="canvas-subtitle">1〜9 番号・ページャなし、背景を surface-subtle にして変換候補（S1）と明確に区別</p>
+  </header>
+
+  <main class="showcase-grid">
+    <!-- 状態1: 未選択（入力継続中） -->
+    <section class="state-block">
+      <div class="state-label">入力中・未選択（そのまま文字入力を継続可能）</div>
+      <div class="preedit-context">
+        <span class="preedit-typing">きょ</span>
+      </div>
+      <div class="prediction-panel" role="listbox" aria-label="予測候補">
+        <div class="prediction-header">
+          <span>予測</span>
+          <span>Tab で選択</span>
+        </div>
+        <div class="prediction-list">
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">今日はいい天気ですね</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">2026/12/11</span>
+            <span class="prediction-annotation">日付</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">令和8年12月11日</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">よろしくお願いいたします</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 状態2: Tab / ↓ で選択中 -->
+    <section class="state-block">
+      <div class="state-label">Tab / ↓ で選択中（Enter で確定）</div>
+      <div class="preedit-context">
+        <span class="preedit-typing">きょ</span>
+      </div>
+      <div class="prediction-panel" role="listbox" aria-label="予測候補（選択中）">
+        <div class="prediction-header">
+          <span>予測</span>
+          <span>Enter で確定</span>
+        </div>
+        <div class="prediction-list">
+          <button type="button" class="prediction-row is-selected" role="option" aria-selected="true">
+            <span class="prediction-text">今日はいい天気ですね</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">2026/12/11</span>
+            <span class="prediction-annotation">日付</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">令和8年12月11日</span>
+          </button>
+          <button type="button" class="prediction-row" role="option" aria-selected="false">
+            <span class="prediction-text">よろしくお願いいたします</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

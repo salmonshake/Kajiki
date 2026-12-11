@@ -1,0 +1,53 @@
+:root {
+  --color-bg: #f5f5f7;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f0f0f5;
+  --color-surface-hover: #e8e8ee;
+  --color-text: #1d1d1f;
+  --color-text-muted: #5e5e66;
+  --color-primary: #005fcc;
+  --color-on-primary: #ffffff;
+  --color-border: #8a8a93;
+  --color-divider: #dcdce2;
+  --color-focus: #005fcc;
+
+  --space-1: 4px;
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 24px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-pill: 9999px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 14px;
+  --font-size-hud: 22px;
+  --font-line-row: 20px;
+  --font-line-sm: 16px;
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #161618;
+    --color-surface: #242428;
+    --color-surface-subtle: #2c2c32;
+    --color-surface-hover: #34343c;
+    --color-text: #f5f5f7;
+    --color-text-muted: #a1a1aa;
+    --color-primary: #1a74e2;
+    --color-on-primary: #ffffff;
+    --color-border: #6e6e77;
+    --color-divider: #3a3a42;
+    --color-focus: #4da3ff;
+  }
+}
