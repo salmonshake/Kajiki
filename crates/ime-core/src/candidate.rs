@@ -1,5 +1,6 @@
 //! Conversion candidates.
 
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 /// Which part of the pipeline produced a candidate.
@@ -63,6 +64,9 @@ impl Candidate {
 
 /// Removes candidates whose surface already appeared earlier, keeping order.
 pub fn dedup_candidates(candidates: &mut Vec<Candidate>) {
-    let mut seen = std::collections::HashSet::new();
+    if candidates.len() <= 1 {
+        return;
+    }
+    let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(candidates.len(), Default::default());
     candidates.retain(|c| seen.insert(c.surface.clone()));
 }

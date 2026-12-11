@@ -68,6 +68,9 @@ impl UserHistory {
     }
 
     pub fn get(&self, reading: &str, surface: &str) -> Option<HistoryEntry> {
+        if self.entries.is_empty() {
+            return None;
+        }
         self.entries.get(&make_key(reading, surface)).copied()
     }
 
@@ -82,6 +85,9 @@ impl UserHistory {
     /// 候補を並べ替える（安定）: 履歴のある候補（キーは各候補の reading と surface）を先頭に集め、last_used の大きい順に並べる。
     /// 履歴の無い候補は元の相対順のまま後ろに続く。
     pub fn rerank(&self, candidates: &mut Vec<Candidate>) {
+        if self.entries.is_empty() || candidates.len() <= 1 {
+            return;
+        }
         let mut with_history: Vec<(u64, Candidate)> = Vec::new();
         let mut without_history: Vec<Candidate> = Vec::new();
         for cand in candidates.drain(..) {

@@ -12,7 +12,7 @@ pub mod segmenter;
 pub use boundary::PenaltyTable;
 
 pub use error::{DictError, Result};
-pub use format::{Dictionary, DictionaryBuilder, PrefixMatch, Storage, Token};
+pub use format::{Dictionary, DictionaryBuilder, EntryMeta, Kana2Cache, PrefixMatch, Storage, Token};
 pub use mozc::{ConnectionMatrix, ParseStats, RawEntry};
 pub use pos::PosClass;
 pub use segmenter::BoundaryTable;

@@ -252,6 +252,35 @@ impl ConnectionView {
         self.size
     }
 
+    /// Decodes an entire row `rid` into `out[..self.size]` (safe, no `unsafe`).
+    /// Out-of-range `rid` or truncated `bytes` fills `out[..self.size]` with `i16::MAX`.
+    pub fn decode_row(&self, bytes: &[u8], rid: u16, out: &mut [i16]) {
+        let n = self.size.min(out.len());
+        let r = rid as usize;
+        if r >= self.size || bytes.len() < self.end {
+            out[..n].fill(i16::MAX);
+            return;
+        }
+        let default_cost = read_u16(bytes, self.defaults_off + r * 2) as i16;
+        out[..n].fill(default_cost);
+        let mut val_idx = read_u32(bytes, self.row_start_off + r * 4) as usize;
+        let w = self.words_per_row;
+        let bm_base = self.bitmaps_off + r * w * 8;
+        for k in 0..w {
+            let mut word = read_u64(bytes, bm_base + k * 8);
+            let col_base = k * 64;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let col = col_base + bit;
+                if col < n {
+                    out[col] = read_u16(bytes, self.values_off + val_idx * 2) as i16;
+                }
+                val_idx += 1;
+                word &= word - 1;
+            }
+        }
+    }
+
     /// Same contract as before: `i16::MAX as i32` when `rid` or `lid >= size`.
     /// `bytes` must be the buffer the view was parsed from (a shorter one yields
     /// `i16::MAX`).

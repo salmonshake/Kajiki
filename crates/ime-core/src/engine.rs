@@ -1,21 +1,25 @@
 //! Conversion engine: lattice → N-best → segments → rewriters → learning.
 
+use std::cell::RefCell;
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use chrono::NaiveDate;
-use ime_dict::{Dictionary, PosClass};
+use ime_dict::{Dictionary, Kana2Cache, PosClass};
 use rayon::prelude::*;
+use rustc_hash::FxHasher;
 
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::collocation;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
 use crate::history::UserHistory;
 use crate::kana;
-use crate::lattice::{Lattice, LatticeOptions, NodeSource, build_lattice};
+use crate::lattice::{FastLattice, FastNode, HOMOPHONE_BIT, LatticeOptions};
 use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
-use crate::viterbi::{Path as LatticePath, Span, nbest};
+use crate::viterbi::{CachedFastConn, ConnCost, FastConn, RowCache, Span, ViterbiScratch};
 
 /// Rank cost of dictionary words listed for a segment's exact reading.
 const LOOKUP_COST: i32 = 35_000;
@@ -85,16 +89,280 @@ impl Conversion {
     }
 }
 
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+const POS_FUNCTIONAL: u8 = 1 << 0;
+const POS_NUMBER: u8 = 1 << 1;
+const POS_PREFIX: u8 = 1 << 2;
+
+#[derive(Clone, Copy)]
+struct SeenEntry {
+    hash: u64,
+    start: u32,
+    len: u32,
+    slot_pos: u16,
+    is_primary: bool,
+}
+
+/// Reusable, zero-per-entry-allocation set of seen candidate surfaces.
+#[derive(Default)]
+struct SeenSet {
+    arena: String,
+    entries: Vec<SeenEntry>,
+    /// Power-of-two open-addressing table storing `entry_idx + 1` (0 = empty).
+    slots: Vec<u32>,
+}
+
+impl SeenSet {
+    #[inline]
+    fn hash_str(s: &str) -> u64 {
+        let mut h = FxHasher::default();
+        h.write(s.as_bytes());
+        h.finish()
+    }
+
+    fn clear(&mut self) {
+        self.arena.clear();
+        if self.slots.is_empty() {
+            self.slots.resize(64, 0);
+        } else if self.slots.len() > 256 {
+            self.slots.truncate(64);
+            self.slots.fill(0);
+        } else if self.entries.len() * 4 <= self.slots.len() {
+            for e in &self.entries {
+                self.slots[e.slot_pos as usize] = 0;
+            }
+        } else {
+            self.slots.fill(0);
+        }
+        self.entries.clear();
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        self.slots.clear();
+        self.slots.resize(new_cap, 0);
+        let mask = new_cap - 1;
+        for (idx, e) in self.entries.iter_mut().enumerate() {
+            let mut pos = (e.hash as usize) & mask;
+            while self.slots[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            self.slots[pos] = (idx + 1) as u32;
+            e.slot_pos = pos as u16;
+        }
+    }
+
+    #[inline]
+    fn find_slot(&self, s: &str, hash: u64) -> (usize, Option<usize>) {
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == 0 {
+                return (pos, None);
+            }
+            let idx = (slot - 1) as usize;
+            let e = self.entries[idx];
+            if e.hash == hash {
+                let start = e.start as usize;
+                let end = start + e.len as usize;
+                if &self.arena.as_bytes()[start..end] == s.as_bytes() {
+                    return (pos, Some(idx));
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    /// Marks `s` as primary. Returns `None` if newly inserted, `Some(prev_is_primary)` otherwise.
+    #[inline]
+    fn mark_primary(&mut self, s: &str) -> Option<bool> {
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.rehash((self.slots.len() * 2).max(64));
+        }
+        let hash = Self::hash_str(s);
+        let (slot_pos, existing) = self.find_slot(s, hash);
+        if let Some(idx) = existing {
+            let prev = self.entries[idx].is_primary;
+            self.entries[idx].is_primary = true;
+            return Some(prev);
+        }
+        let start = self.arena.len() as u32;
+        self.arena.push_str(s);
+        let idx = self.entries.len();
+        self.entries.push(SeenEntry {
+            hash,
+            start,
+            len: s.len() as u32,
+            slot_pos: slot_pos as u16,
+            is_primary: true,
+        });
+        self.slots[slot_pos] = (idx + 1) as u32;
+        None
+    }
+
+    /// Inserts `s` as non-primary if absent. Returns `true` if inserted.
+    #[inline]
+    fn insert_secondary(&mut self, s: &str) -> bool {
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.rehash((self.slots.len() * 2).max(64));
+        }
+        let hash = Self::hash_str(s);
+        let (slot_pos, existing) = self.find_slot(s, hash);
+        if existing.is_some() {
+            return false;
+        }
+        let start = self.arena.len() as u32;
+        self.arena.push_str(s);
+        let idx = self.entries.len();
+        self.entries.push(SeenEntry {
+            hash,
+            start,
+            len: s.len() as u32,
+            slot_pos: slot_pos as u16,
+            is_primary: false,
+        });
+        self.slots[slot_pos] = (idx + 1) as u32;
+        true
+    }
+}
+
+/// Per-conversion decoded-surface cache for lattice nodes so each node's UTF-16
+/// surface is decoded at most once across all sentence and segment N-best paths.
+#[derive(Default)]
+struct NodeSurfCache {
+    arena: String,
+    ranges: Vec<(u32, u32, u32)>,
+    homophone_ranges: Vec<(u32, u32, u32)>,
+    stamp: u32,
+}
+
+impl NodeSurfCache {
+    fn reset(&mut self, node_count: usize, homophone_count: usize) {
+        self.arena.clear();
+        if self.ranges.len() < node_count {
+            self.ranges.resize(node_count, (0, 0, 0));
+        }
+        if self.homophone_ranges.len() < homophone_count {
+            self.homophone_ranges.resize(homophone_count, (0, 0, 0));
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.ranges.fill((0, 0, 0));
+            self.homophone_ranges.fill((0, 0, 0));
+            self.stamp = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn get_or_decode(
+        &mut self,
+        dict: &Dictionary,
+        lattice: &FastLattice,
+        reading: &str,
+        node_idx: u32,
+        node: FastNode,
+    ) -> &str {
+        let entry = if node_idx & HOMOPHONE_BIT == 0 {
+            self.ranges[node_idx as usize]
+        } else {
+            self.homophone_ranges[(node_idx & !HOMOPHONE_BIT) as usize]
+        };
+        if entry.0 == self.stamp {
+            return &self.arena[entry.1 as usize..entry.2 as usize];
+        }
+        self.decode_cold(dict, lattice, reading, node_idx, node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_cold(
+        &mut self,
+        dict: &Dictionary,
+        lattice: &FastLattice,
+        reading: &str,
+        node_idx: u32,
+        node: FastNode,
+    ) -> &str {
+        let start = self.arena.len() as u32;
+        lattice.push_node_surface(dict, reading, node, &mut self.arena);
+        let end = self.arena.len() as u32;
+        if node_idx & HOMOPHONE_BIT == 0 {
+            self.ranges[node_idx as usize] = (self.stamp, start, end);
+        } else {
+            self.homophone_ranges[(node_idx & !HOMOPHONE_BIT) as usize] = (self.stamp, start, end);
+        }
+        &self.arena[start as usize..end as usize]
+    }
+}
+
+#[derive(Default)]
+struct KnumScratch {
+    half: String,
+    full: String,
+    mixed_half: String,
+    mixed_full: String,
+    run: String,
+}
+
+struct AssembleBuffers<'a> {
+    path_nodes: &'a mut Vec<u32>,
+    node_surf_ends: &'a mut Vec<usize>,
+    surface_buf: &'a mut String,
+    lookup_buf: &'a mut String,
+    seen: &'a mut SeenSet,
+    surf_cache: &'a mut NodeSurfCache,
+    knum: &'a mut KnumScratch,
+    cached_today: Option<&'a mut Option<(std::time::Instant, NaiveDate)>>,
+}
+
+struct AssembleCtx<'a> {
+    lattice: &'a FastLattice,
+    reading: &'a str,
+    span: Span,
+    limit: usize,
+    whole_segment_lookup: bool,
+    history: &'a UserHistory,
+}
+
+#[derive(Default)]
+struct ConvertScratch {
+    lattice: FastLattice,
+    kana2_cache: Kana2Cache,
+    viterbi: ViterbiScratch,
+    row_cache: RowCache,
+    surf_cache: NodeSurfCache,
+    best_nodes: Vec<u32>,
+    spans: Vec<Span>,
+    path_nodes: Vec<u32>,
+    node_surf_ends: Vec<usize>,
+    surface_buf: String,
+    lookup_buf: String,
+    seen: SeenSet,
+    knum: KnumScratch,
+    cached_today: Option<(std::time::Instant, NaiveDate)>,
+    collocation: collocation::CollocationScratch,
+}
+
+thread_local! {
+    static CONVERT_SCRATCH: RefCell<ConvertScratch> = RefCell::new(ConvertScratch::default());
+}
+
 /// Thread-safe conversion engine. Conversions take a read lock on the history;
 /// learning takes a short write lock.
 pub struct Engine {
+    engine_id: u64,
     dict: Arc<Dictionary>,
     lattice_opts: LatticeOptions,
     history: RwLock<UserHistory>,
     config: EngineConfig,
-    pool: rayon::ThreadPool,
+    pool: OnceLock<rayon::ThreadPool>,
     /// POS ids of family and given names (skipped by the collocation rewriter).
     name_ids: Vec<u16>,
+    /// Precomputed flag per POS id: `pos_name(id).starts_with("副詞,")`.
+    adverb_ids: Vec<bool>,
+    /// Precomputed per-POS bit flags (`POS_FUNCTIONAL`, `POS_NUMBER`, `POS_PREFIX`).
+    pos_flags: Vec<u8>,
     /// Connection costs with Mozc's particle-omission bonus.
     connector: Connector,
 }
@@ -106,24 +374,52 @@ impl Engine {
             None => UserHistory::default(),
         };
         let lattice_opts = LatticeOptions::for_dictionary(&dict);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(config.threads.max(1))
-            .thread_name(|i| format!("remozc-engine-{i}"))
-            .build()
-            .map_err(std::io::Error::other)?;
         let name_ids = ["名詞,固有名詞,人名,姓", "名詞,固有名詞,人名,名"]
             .iter()
             .filter_map(|p| dict.find_pos(p))
             .collect();
+        let pos_count = dict.pos_count();
+        let adverb_ids = (0..pos_count)
+            .map(|i| dict.pos_name(i as u16).starts_with("副詞,"))
+            .collect();
+        let pos_flags = (0..pos_count)
+            .map(|i| {
+                let c = dict.pos_class(i as u16);
+                let mut f = 0u8;
+                if c.is_functional() {
+                    f |= POS_FUNCTIONAL;
+                }
+                if c == PosClass::Number {
+                    f |= POS_NUMBER;
+                }
+                if c.is_prefix() {
+                    f |= POS_PREFIX;
+                }
+                f
+            })
+            .collect();
         let connector = Connector::new(&dict, config.particle_omission_bonus);
         Ok(Engine {
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             connector,
             name_ids,
+            adverb_ids,
+            pos_flags,
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
             config,
-            pool,
+            pool: OnceLock::new(),
+        })
+    }
+
+    fn pool(&self) -> &rayon::ThreadPool {
+        self.pool.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(self.config.threads.max(1))
+                .thread_name(|i| format!("remozc-engine-{i}"))
+                .build()
+                .expect("failed to build rayon thread pool")
         })
     }
 
@@ -146,22 +442,58 @@ impl Engine {
         if reading.is_empty() {
             return Conversion::default();
         }
-        if reading.chars().count() >= self.config.parallel_min_chars {
-            self.pool.install(|| self.convert_inner(reading, true))
+        let parallel = reading.len() >= self.config.parallel_min_chars
+            && reading.chars().count() >= self.config.parallel_min_chars;
+        if parallel {
+            self.pool().install(|| self.convert_parallel(reading))
         } else {
-            self.convert_inner(reading, false)
+            CONVERT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut scratch) => self.convert_sequential(reading, &mut scratch),
+                // Re-entered on this thread (e.g. from a callback): use a fresh scratch.
+                Err(_) => self.convert_sequential(reading, &mut ConvertScratch::default()),
+            })
         }
     }
 
-    fn convert_inner(&self, reading: &str, parallel: bool) -> Conversion {
+    fn convert_sequential(&self, reading: &str, scratch: &mut ConvertScratch) -> Conversion {
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
-        let adjust = |r: &str, s: &str| history.cost_adjustment(r, s);
-        let lattice = build_lattice(&self.dict, reading, &self.lattice_opts, &adjust, parallel);
-        let conn = |rid: u16, lid: u16| self.connector.cost(&self.dict, rid, lid);
+        scratch.kana2_cache.prepare(self.engine_id);
+        scratch.lattice.build(
+            &self.dict,
+            reading,
+            &self.lattice_opts,
+            &history,
+            &mut scratch.kana2_cache,
+            self.config.nbest_paths,
+        );
+        scratch.surf_cache.reset(
+            scratch.lattice.node_count(),
+            scratch.lattice.homophone_count(),
+        );
+        let mut conn = CachedFastConn::new(
+            &self.dict,
+            &self.connector,
+            &mut scratch.row_cache,
+            self.engine_id,
+        );
+        let whole = Span {
+            begin: 0,
+            end: scratch.lattice.len(),
+            left_rid: 0,
+            right_lid: 0,
+        };
 
-        let paths = nbest(&lattice, Span::whole(&lattice), self.config.nbest_paths, &conn);
-        let Some(best) = paths.first() else {
-            // Unknown nodes keep every lattice connected, so this is only a safety net.
+        scratch
+            .viterbi
+            .compute_forward(&scratch.lattice, whole, &mut conn);
+        scratch
+            .viterbi
+            .init_astar(&scratch.lattice, whole, &mut conn);
+
+        let Some(best_cost) = scratch
+            .viterbi
+            .next_path_into(&scratch.lattice, whole, &mut conn, &mut scratch.best_nodes)
+        else {
             let mut candidates = rewriter::script_candidates(reading);
             history.rerank(&mut candidates);
             return Conversion {
@@ -170,41 +502,366 @@ impl Engine {
                 segments: Vec::new(),
             };
         };
-        let spans = self.segment_spans(&lattice, best);
 
-        let sentence = || self.sentence_candidates(&lattice, &paths, &history);
-        let segment = |&span: &Span| self.segment(&lattice, span, &conn, &history);
-        let (mut candidates, segments) = if parallel {
-            rayon::join(sentence, || spans.par_iter().map(segment).collect::<Vec<_>>())
-        } else {
-            (sentence(), spans.iter().map(segment).collect())
+        self.segment_spans_into(&scratch.lattice, &scratch.best_nodes, &mut scratch.spans);
+
+        let mut bufs = AssembleBuffers {
+            path_nodes: &mut scratch.path_nodes,
+            node_surf_ends: &mut scratch.node_surf_ends,
+            surface_buf: &mut scratch.surface_buf,
+            lookup_buf: &mut scratch.lookup_buf,
+            seen: &mut scratch.seen,
+            surf_cache: &mut scratch.surf_cache,
+            knum: &mut scratch.knum,
+            cached_today: Some(&mut scratch.cached_today),
         };
-        let mut segments = segments;
-        if self.dict.collocation_count() > 0 && segments.len() > 1 {
-            let exists = |l: &str, r: &str| self.dict.has_collocation(l, r);
-            let is_name = |c: &Candidate| c.lid != 0 && self.name_ids.contains(&c.lid);
-            let is_adverb = |c: &Candidate| {
-                self.dict.pos_name(c.lid).starts_with("副詞,")
-                    && self.dict.pos_name(c.rid).starts_with("副詞,")
+
+        let (mut candidates, mut segments) = if scratch.spans.len() == 1 {
+            let span0 = scratch.spans[0];
+            // Single-segment conversion: `span0 == whole`. Assemble both sentence
+            // and segment candidates from a single pass over the live A* stream.
+            let sent_limit = self.config.sentence_candidates;
+            let seg_limit = self.config.segment_candidates;
+            let max_limit = sent_limit.max(seg_limit);
+
+            let ctx = AssembleCtx {
+                lattice: &scratch.lattice,
+                reading,
+                span: whole,
+                limit: max_limit,
+                whole_segment_lookup: true,
+                history: &history,
             };
-            let ctx = collocation::Collocations {
-                exists: &exists,
-                is_name: &is_name,
-                is_adverb: &is_adverb,
-            };
-            if collocation::rewrite(&mut segments, &ctx) {
-                // Learned choices still win, as in Mozc (history runs after collocations).
-                for s in &mut segments {
-                    history.rerank(&mut s.candidates);
+
+            bufs.seen.clear();
+            let mut seen_count = 0usize;
+            let mut out: Vec<Candidate> = Vec::with_capacity(max_limit + 8);
+            // Only snapshot the strictly smaller limit during the loop; the larger
+            // limit consumes `out` directly without a redundant clone + drop.
+            let min_limit = sent_limit.min(seg_limit);
+            let need_early_snapshot = sent_limit != seg_limit;
+            let mut small_out: Option<Vec<Candidate>> =
+                (need_early_snapshot && min_limit == 0).then(Vec::new);
+
+            if max_limit > 0 && self.config.nbest_paths > 0 {
+                let mut taken = 1usize;
+                let done = self.push_assembled_path(
+                    &ctx,
+                    &scratch.best_nodes,
+                    best_cost,
+                    &mut bufs,
+                    &mut seen_count,
+                    &mut out,
+                );
+                if need_early_snapshot && small_out.is_none() && seen_count >= min_limit {
+                    small_out = Some(out.clone());
+                }
+                if !done {
+                    while taken < self.config.nbest_paths {
+                        let Some(cost) = scratch.viterbi.next_path_into(
+                            &scratch.lattice,
+                            whole,
+                            &mut conn,
+                            bufs.path_nodes,
+                        ) else {
+                            break;
+                        };
+                        taken += 1;
+                        let nodes = std::mem::take(bufs.path_nodes);
+                        let done = self.push_assembled_path(
+                            &ctx,
+                            &nodes,
+                            cost,
+                            &mut bufs,
+                            &mut seen_count,
+                            &mut out,
+                        );
+                        *bufs.path_nodes = nodes;
+                        if need_early_snapshot && small_out.is_none() && seen_count >= min_limit {
+                            small_out = Some(out.clone());
+                        }
+                        if done {
+                            break;
+                        }
+                    }
                 }
             }
-        }
-        compose_segments(reading, &mut candidates, &segments, &history);
+
+            let (mut candidates, mut seg_cands) = if sent_limit <= seg_limit {
+                let s = small_out.unwrap_or_else(|| out.clone());
+                (s, out)
+            } else {
+                let g = small_out.unwrap_or_else(|| out.clone());
+                (out, g)
+            };
+
+            if sent_limit <= seg_limit && candidates.len() >= seg_cands.len().min(3) {
+                // Fast shared path: top-3 candidates and reading are identical for both lists,
+                // so run number/date/script rewrites once and avoid rebuilding `SeenSet` for `candidates`.
+                self.finish_single_seg_pair(&ctx, reading, &mut bufs, &mut seg_cands, &mut candidates);
+            } else {
+                // Finish segment candidates first (reusing `bufs.seen` when `seg_limit >= sent_limit`).
+                if sent_limit <= seg_limit {
+                    self.finish_assemble(&ctx, reading, &mut bufs, &mut seg_cands);
+                } else {
+                    bufs.seen.clear();
+                    for c in &seg_cands {
+                        bufs.seen.insert_secondary(&c.surface);
+                    }
+                    self.finish_assemble(&ctx, reading, &mut bufs, &mut seg_cands);
+                }
+
+                // Finish sentence candidates (`whole_segment_lookup = false`).
+                let sent_ctx = AssembleCtx {
+                    lattice: &scratch.lattice,
+                    reading,
+                    span: whole,
+                    limit: sent_limit,
+                    whole_segment_lookup: false,
+                    history: &history,
+                };
+                bufs.seen.clear();
+                for c in &candidates {
+                    bufs.seen.insert_secondary(&c.surface);
+                }
+                self.finish_assemble(&sent_ctx, reading, &mut bufs, &mut candidates);
+            }
+
+            let seg = Segment {
+                begin: span0.begin,
+                end: span0.end,
+                reading: reading.to_string(),
+                candidates: seg_cands,
+            };
+            (candidates, vec![seg])
+        } else {
+            // Multi-segment conversion: finish sentence lazily from the active whole-span A*,
+            // then run each segment lazily. Segment 0 reuses whole-span's `fwd` & `pred_cache`.
+            let candidates = self.assemble_lazy(
+                &AssembleCtx {
+                    lattice: &scratch.lattice,
+                    reading,
+                    span: whole,
+                    limit: self.config.sentence_candidates,
+                    whole_segment_lookup: false,
+                    history: &history,
+                },
+                &mut scratch.viterbi,
+                &mut conn,
+                Some((&scratch.best_nodes, best_cost)),
+                &mut bufs,
+            );
+
+            let mut segments = Vec::with_capacity(scratch.spans.len());
+            for (seg_idx, &span) in scratch.spans.iter().enumerate() {
+                if seg_idx == 0 && span.begin == 0 && span.left_rid == 0 {
+                    // Forward costs and predecessor cache for pos <= span.end are identical
+                    // to the whole-sentence pass already in `scratch.viterbi`.
+                    scratch
+                        .viterbi
+                        .init_astar(&scratch.lattice, span, &mut conn);
+                } else {
+                    scratch
+                        .viterbi
+                        .compute_forward(&scratch.lattice, span, &mut conn);
+                    scratch
+                        .viterbi
+                        .init_astar(&scratch.lattice, span, &mut conn);
+                }
+                let seg_cands = self.assemble_lazy(
+                    &AssembleCtx {
+                        lattice: &scratch.lattice,
+                        reading,
+                        span,
+                        limit: self.config.segment_candidates,
+                        whole_segment_lookup: true,
+                        history: &history,
+                    },
+                    &mut scratch.viterbi,
+                    &mut conn,
+                    None,
+                    &mut bufs,
+                );
+                segments.push(Segment {
+                    begin: span.begin,
+                    end: span.end,
+                    reading: scratch
+                        .lattice
+                        .reading_slice(reading, span.begin, span.end)
+                        .to_string(),
+                    candidates: seg_cands,
+                });
+            }
+            (candidates, segments)
+        };
+
+        self.finish_conversion(
+            reading,
+            &mut candidates,
+            &mut segments,
+            &history,
+            &mut scratch.collocation,
+        );
         Conversion {
             reading: reading.to_string(),
             candidates,
             segments,
         }
+    }
+
+    fn convert_parallel(&self, reading: &str) -> Conversion {
+        let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+        let lattice = FastLattice::build_parallel(&self.dict, reading, &self.lattice_opts, &history);
+        let whole = Span {
+            begin: 0,
+            end: lattice.len(),
+            left_rid: 0,
+            right_lid: 0,
+        };
+
+        let mut viterbi = ViterbiScratch::default();
+        let mut conn = FastConn::new(&self.dict, &self.connector);
+        viterbi.compute_forward(&lattice, whole, &mut conn);
+        viterbi.init_astar(&lattice, whole, &mut conn);
+
+        let mut best_nodes = Vec::new();
+        let Some(best_cost) = viterbi.next_path_into(&lattice, whole, &mut conn, &mut best_nodes)
+        else {
+            let mut candidates = rewriter::script_candidates(reading);
+            history.rerank(&mut candidates);
+            return Conversion {
+                reading: reading.to_string(),
+                candidates,
+                segments: Vec::new(),
+            };
+        };
+
+        let mut spans = Vec::with_capacity(8);
+        self.segment_spans_into(&lattice, &best_nodes, &mut spans);
+
+        let sentence = || {
+            let mut path_nodes = Vec::new();
+            let mut node_surf_ends = Vec::new();
+            let mut surface_buf = String::new();
+            let mut lookup_buf = String::new();
+            let mut seen = SeenSet::default();
+            let mut surf_cache = NodeSurfCache::default();
+            surf_cache.reset(lattice.node_count(), lattice.homophone_count());
+            let mut knum = KnumScratch::default();
+            let mut bufs = AssembleBuffers {
+                path_nodes: &mut path_nodes,
+                node_surf_ends: &mut node_surf_ends,
+                surface_buf: &mut surface_buf,
+                lookup_buf: &mut lookup_buf,
+                seen: &mut seen,
+                surf_cache: &mut surf_cache,
+                knum: &mut knum,
+                cached_today: None,
+            };
+            self.assemble_lazy(
+                &AssembleCtx {
+                    lattice: &lattice,
+                    reading,
+                    span: whole,
+                    limit: self.config.sentence_candidates,
+                    whole_segment_lookup: false,
+                    history: &history,
+                },
+                &mut viterbi,
+                &mut conn,
+                Some((&best_nodes, best_cost)),
+                &mut bufs,
+            )
+        };
+        let segment = |&span: &Span| {
+            let mut seg_vit = ViterbiScratch::default();
+            let mut seg_conn = FastConn::new(&self.dict, &self.connector);
+            seg_vit.compute_forward(&lattice, span, &mut seg_conn);
+            seg_vit.init_astar(&lattice, span, &mut seg_conn);
+            let mut path_nodes = Vec::new();
+            let mut node_surf_ends = Vec::new();
+            let mut surface_buf = String::new();
+            let mut lookup_buf = String::new();
+            let mut seen = SeenSet::default();
+            let mut surf_cache = NodeSurfCache::default();
+            surf_cache.reset(lattice.node_count(), lattice.homophone_count());
+            let mut knum = KnumScratch::default();
+            let mut bufs = AssembleBuffers {
+                path_nodes: &mut path_nodes,
+                node_surf_ends: &mut node_surf_ends,
+                surface_buf: &mut surface_buf,
+                lookup_buf: &mut lookup_buf,
+                seen: &mut seen,
+                surf_cache: &mut surf_cache,
+                knum: &mut knum,
+                cached_today: None,
+            };
+            let candidates = self.assemble_lazy(
+                &AssembleCtx {
+                    lattice: &lattice,
+                    reading,
+                    span,
+                    limit: self.config.segment_candidates,
+                    whole_segment_lookup: true,
+                    history: &history,
+                },
+                &mut seg_vit,
+                &mut seg_conn,
+                None,
+                &mut bufs,
+            );
+            Segment {
+                begin: span.begin,
+                end: span.end,
+                reading: lattice
+                    .reading_slice(reading, span.begin, span.end)
+                    .to_string(),
+                candidates,
+            }
+        };
+
+        let (mut candidates, mut segments) =
+            rayon::join(sentence, || spans.par_iter().map(segment).collect::<Vec<_>>());
+
+        let mut coll_scratch = collocation::CollocationScratch::default();
+        self.finish_conversion(
+            reading,
+            &mut candidates,
+            &mut segments,
+            &history,
+            &mut coll_scratch,
+        );
+        Conversion {
+            reading: reading.to_string(),
+            candidates,
+            segments,
+        }
+    }
+
+    fn finish_conversion(
+        &self,
+        reading: &str,
+        candidates: &mut Vec<Candidate>,
+        segments: &mut [Segment],
+        history: &UserHistory,
+        coll_scratch: &mut collocation::CollocationScratch,
+    ) {
+        if self.dict.collocation_count() > 0
+            && segments.len() > 1
+            && collocation::rewrite_dict(
+                segments,
+                &self.dict,
+                &self.name_ids,
+                &self.adverb_ids,
+                coll_scratch,
+            )
+            && !history.is_empty()
+        {
+            for s in segments.iter_mut() {
+                history.rerank(&mut s.candidates);
+            }
+        }
+        compose_segments(reading, candidates, segments, history);
     }
 
     /// Records a committed candidate (sentence or segment) and its words.
@@ -227,300 +884,893 @@ impl Engine {
         }
     }
 
-    fn today(&self) -> NaiveDate {
-        self.config
-            .today
-            .unwrap_or_else(|| chrono::Local::now().date_naive())
+    fn today_cached(&self, cache: Option<&mut Option<(std::time::Instant, NaiveDate)>>) -> NaiveDate {
+        if let Some(d) = self.config.today {
+            return d;
+        }
+        if let Some(slot) = cache {
+            let now = std::time::Instant::now();
+            if let Some((ts, d)) = *slot
+                && now.duration_since(ts).as_secs() < 1
+            {
+                return d;
+            }
+            let d = chrono::Local::now().date_naive();
+            *slot = Some((now, d));
+            return d;
+        }
+        chrono::Local::now().date_naive()
     }
 
-    fn class_of(&self, source: NodeSource, id: u16) -> PosClass {
-        match source {
-            NodeSource::Dictionary(_) => self.dict.pos_class(id),
-            NodeSource::Number => PosClass::Number,
-            NodeSource::Unknown => PosClass::Noun,
-        }
+    #[inline]
+    fn pos_flags_of(&self, id: u16) -> u8 {
+        self.pos_flags.get(id as usize).copied().unwrap_or(0)
     }
 
     /// Whether a segment boundary lies between two adjacent nodes. Uses the
     /// dictionary's segmenter rules (Mozc `segmenter.def`) when present; otherwise
     /// function words join the previous segment and a prefix joins the next one.
-    fn is_boundary(&self, prev: &crate::lattice::Node, node: &crate::lattice::Node) -> bool {
+    fn is_boundary_fast(&self, prev: FastNode, node: FastNode) -> bool {
         if let Some(b) = self.dict.is_boundary(prev.rid, node.lid) {
             return b;
         }
-        !self.class_of(node.source, node.lid).is_functional()
-            && !self.class_of(prev.source, prev.rid).is_prefix()
+        let node_func = node.is_dictionary() && (self.pos_flags_of(node.lid) & POS_FUNCTIONAL != 0);
+        let prev_pref = prev.is_dictionary() && (self.pos_flags_of(prev.rid) & POS_PREFIX != 0);
+        !node_func && !prev_pref
     }
 
-    /// Groups the best path into bunsetsu.
-    fn segment_spans(&self, lattice: &Lattice, best: &LatticePath) -> Vec<Span> {
-        let mut bounds: Vec<(usize, usize)> = Vec::new(); // (first, last) indices into best.nodes
-        for (i, &idx) in best.nodes.iter().enumerate() {
-            let node = lattice.node(idx);
-            let starts_new = match i.checked_sub(1) {
-                None => true,
-                Some(p) => self.is_boundary(lattice.node(best.nodes[p]), node),
-            };
-            match bounds.last_mut() {
-                Some(last) if !starts_new => last.1 = i,
-                _ => bounds.push((i, i)),
-            }
+    /// Groups the best path into bunsetsu, writing directly into `out`.
+    fn segment_spans_into(&self, lattice: &FastLattice, best_nodes: &[u32], out: &mut Vec<Span>) {
+        out.clear();
+        if best_nodes.is_empty() {
+            return;
         }
-        bounds
-            .iter()
-            .map(|&(first, last)| {
+        let mut first = 0usize;
+        let mut prev_node = lattice.node(best_nodes[0]);
+        for i in 1..best_nodes.len() {
+            let node = lattice.node(best_nodes[i]);
+            if self.is_boundary_fast(prev_node, node) {
                 let left_rid = first
                     .checked_sub(1)
-                    .map_or(0, |p| lattice.node(best.nodes[p]).rid);
-                let right_lid = best
-                    .nodes
-                    .get(last + 1)
-                    .map_or(0, |&n| lattice.node(n).lid);
-                Span {
-                    begin: lattice.node(best.nodes[first]).begin,
-                    end: lattice.node(best.nodes[last]).end,
+                    .map_or(0, |p| lattice.node(best_nodes[p]).rid);
+                out.push(Span {
+                    begin: lattice.node(best_nodes[first]).begin as usize,
+                    end: prev_node.end as usize,
                     left_rid,
-                    right_lid,
-                }
-            })
-            .collect()
-    }
-
-    fn path_candidate(&self, lattice: &Lattice, path: &LatticePath, span: Span) -> Candidate {
-        let surface: String = path
-            .nodes
-            .iter()
-            .map(|&i| {
-                let n = lattice.node(i);
-                if self.config.fullwidth_digits && n.source == NodeSource::Number {
-                    kana::to_fullwidth_ascii(&n.surface)
-                } else {
-                    n.surface.clone()
-                }
-            })
-            .collect();
-        let mut c = Candidate::new(
-            surface,
-            lattice.reading_slice(span.begin, span.end),
-            path.cost,
-            CandidateSource::Conversion,
-        );
-        // Content part: words up to the first function word (Mozc's content_value).
-        let mut content = String::new();
-        for (k, &i) in path.nodes.iter().enumerate() {
-            let n = lattice.node(i);
-            if k > 0 && self.class_of(n.source, n.lid).is_functional() {
-                break;
+                    right_lid: node.lid,
+                });
+                first = i;
             }
-            content.push_str(&n.surface);
+            prev_node = node;
         }
-        c.content = content;
-        if let (Some(&first), Some(&last)) = (path.nodes.first(), path.nodes.last()) {
-            c.lid = lattice.node(first).lid;
-            c.rid = lattice.node(last).rid;
-        }
-        c.words = path
-            .nodes
-            .iter()
-            .map(|&i| {
-                let n = lattice.node(i);
-                (lattice.reading_slice(n.begin, n.end).to_string(), n.surface.clone())
-            })
-            .collect();
-        c
+        let left_rid = first
+            .checked_sub(1)
+            .map_or(0, |p| lattice.node(best_nodes[p]).rid);
+        out.push(Span {
+            begin: lattice.node(best_nodes[first]).begin as usize,
+            end: prev_node.end as usize,
+            left_rid,
+            right_lid: 0,
+        });
     }
 
-    /// Arabic-numeral variants of the top paths: each run of adjacent number words
-    /// (名詞,数) written in kanji is replaced by its value, half- and full-width,
-    /// plus the mixed Arabic + kanji-unit style ("10万") when it differs.
-    fn kanji_number_variants(&self, lattice: &Lattice, path: &LatticePath, span: Span) -> Vec<Candidate> {
-        let reading = lattice.reading_slice(span.begin, span.end);
-        let mut half = String::new();
-        let mut full = String::new();
-        let mut mixed_half = String::new();
-        let mut mixed_full = String::new();
-        let mut changed = false;
-        let mut run = String::new();
+    /// Assembles the full surface for a multi-node path, returning `(has_dict_number, content_nodes)`.
+    fn build_path_surface(
+        &self,
+        lattice: &FastLattice,
+        reading: &str,
+        nodes: &[u32],
+        out: &mut String,
+        node_surf_ends: &mut Vec<usize>,
+        surf_cache: &mut NodeSurfCache,
+    ) -> (bool, usize) {
+        out.clear();
+        node_surf_ends.clear();
+        let mut has_dict_number = false;
+        let mut content_nodes = nodes.len();
+        for (k, &i) in nodes.iter().enumerate() {
+            let n = lattice.node(i);
+            if n.is_dictionary() {
+                let flags = self.pos_flags_of(n.lid);
+                if flags & POS_NUMBER != 0 {
+                    has_dict_number = true;
+                }
+                if k > 0 && content_nodes == nodes.len() && (flags & POS_FUNCTIONAL != 0) {
+                    content_nodes = k;
+                }
+            }
+            if n.is_reading_surface() {
+                out.push_str(lattice.reading_slice(reading, n.begin as usize, n.end as usize));
+            } else if self.config.fullwidth_digits && n.is_number() {
+                let slice = lattice.reading_slice(reading, n.begin as usize, n.end as usize);
+                for c in slice.chars() {
+                    out.push(match c {
+                        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                        ' ' => '\u{3000}',
+                        _ => c,
+                    });
+                }
+            } else {
+                let s = surf_cache.get_or_decode(&self.dict, lattice, reading, i, n);
+                out.push_str(s);
+            }
+            node_surf_ends.push(out.len());
+        }
+        (has_dict_number, content_nodes)
+    }
 
-        let push_literal = |s: &str,
-                            half: &mut String,
-                            full: &mut String,
-                            mixed_half: &mut String,
-                            mixed_full: &mut String| {
-            half.push_str(s);
-            full.push_str(s);
-            mixed_half.push_str(s);
-            mixed_full.push_str(s);
+    #[allow(clippy::too_many_arguments)]
+    fn build_path_candidate(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        nodes: &[u32],
+        cost: i32,
+        span_reading: &str,
+        surface: String,
+        node_surf_ends: &[usize],
+        content_nodes: usize,
+    ) -> Candidate {
+        let mut words = Vec::with_capacity(nodes.len());
+        let mut has_fullwidth_number_in_content = false;
+        let mut start = 0usize;
+        let mut first_lid = 0u16;
+        let mut last_rid = 0u16;
+        for (k, (&i, &end)) in nodes.iter().zip(node_surf_ends).enumerate() {
+            let n = ctx.lattice.node(i);
+            if k == 0 {
+                first_lid = n.lid;
+            }
+            last_rid = n.rid;
+            let r_slice = ctx
+                .lattice
+                .reading_slice(ctx.reading, n.begin as usize, n.end as usize);
+            let w_surf = if n.is_number() && self.config.fullwidth_digits {
+                if k < content_nodes {
+                    has_fullwidth_number_in_content = true;
+                }
+                r_slice.to_string()
+            } else {
+                surface[start..end].to_string()
+            };
+            words.push((r_slice.to_string(), w_surf));
+            start = end;
+        }
+        let content = if !has_fullwidth_number_in_content {
+            if content_nodes == nodes.len() {
+                surface.clone()
+            } else if content_nodes == 0 {
+                String::new()
+            } else {
+                surface[..node_surf_ends[content_nodes - 1]].to_string()
+            }
+        } else {
+            let mut c = String::with_capacity(surface.len());
+            for (_, w) in &words[..content_nodes] {
+                c.push_str(w);
+            }
+            c
+        };
+        Candidate {
+            surface,
+            reading: span_reading.to_string(),
+            cost,
+            source: CandidateSource::Conversion,
+            words,
+            content,
+            lid: first_lid,
+            rid: last_rid,
+        }
+    }
+
+    /// Computes Arabic-numeral variants of a path (known to contain at least one `PosClass::Number`
+    /// dictionary node) into `knum` without allocating temporary Strings or Candidates.
+    /// Returns `true` if at least one kanji numeral was converted.
+    fn compute_kanji_number_variants(
+        &self,
+        lattice: &FastLattice,
+        reading: &str,
+        nodes: &[u32],
+        path_surface: &str,
+        node_surf_ends: &[usize],
+        knum: &mut KnumScratch,
+    ) -> bool {
+        knum.half.clear();
+        knum.full.clear();
+        knum.mixed_half.clear();
+        knum.mixed_full.clear();
+        knum.run.clear();
+        let mut changed = false;
+
+        let push_literal = |s: &str, knum: &mut KnumScratch| {
+            knum.half.push_str(s);
+            knum.full.push_str(s);
+            knum.mixed_half.push_str(s);
+            knum.mixed_full.push_str(s);
         };
 
-        let flush = |run: &mut String,
-                     half: &mut String,
-                     full: &mut String,
-                     mixed_half: &mut String,
-                     mixed_full: &mut String,
-                     changed: &mut bool| {
-            if run.is_empty() {
+        let flush = |knum: &mut KnumScratch, changed: &mut bool| {
+            if knum.run.is_empty() {
                 return;
             }
-            match kana::parse_kanji_number(run) {
+            match kana::parse_kanji_number(&knum.run) {
                 Some(n) => {
                     let digits = n.to_string();
-                    half.push_str(&digits);
-                    full.push_str(&kana::to_fullwidth_ascii(&digits));
+                    knum.half.push_str(&digits);
+                    knum.full.push_str(&kana::to_fullwidth_ascii(&digits));
                     let mixed = kana::number_to_mixed(n);
-                    mixed_half.push_str(&mixed);
-                    mixed_full.push_str(&kana::to_fullwidth_ascii(&mixed));
+                    knum.mixed_half.push_str(&mixed);
+                    knum.mixed_full.push_str(&kana::to_fullwidth_ascii(&mixed));
                     *changed = true;
                 }
-                None => push_literal(run, half, full, mixed_half, mixed_full),
+                None => {
+                    knum.half.push_str(&knum.run);
+                    knum.full.push_str(&knum.run);
+                    knum.mixed_half.push_str(&knum.run);
+                    knum.mixed_full.push_str(&knum.run);
+                }
             }
-            run.clear();
+            knum.run.clear();
         };
 
-        for &i in &path.nodes {
+        let mut start = 0usize;
+        for (k, &i) in nodes.iter().enumerate() {
             let node = lattice.node(i);
-            let is_number = matches!(node.source, NodeSource::Dictionary(_))
-                && self.dict.pos_class(node.lid) == PosClass::Number;
+            let is_number = node.is_dictionary() && (self.pos_flags_of(node.lid) & POS_NUMBER != 0);
+            let end = if nodes.len() == 1 {
+                path_surface.len()
+            } else {
+                node_surf_ends[k]
+            };
+            let node_surf = if node.is_number() {
+                lattice.reading_slice(reading, node.begin as usize, node.end as usize)
+            } else {
+                &path_surface[start..end]
+            };
+            start = end;
             // Mozc stores counter words such as 一人 or 四時 with a number lid,
             // so only the leading numerals are converted.
             let numeral_len = if is_number {
-                node.surface
+                node_surf
                     .char_indices()
-                    .find(|&(_, c)| !"〇零一二三四五六七八九十百千万億兆".contains(c))
-                    .map_or(node.surface.len(), |(i, _)| i)
+                    .find(|&(_, c)| !kana::is_kanji_numeral(c))
+                    .map_or(node_surf.len(), |(idx, _)| idx)
             } else {
                 0
             };
-            if numeral_len == node.surface.len() && is_number {
-                run.push_str(&node.surface);
+            if numeral_len == node_surf.len() && is_number {
+                knum.run.push_str(node_surf);
             } else if numeral_len > 0 {
-                run.push_str(&node.surface[..numeral_len]);
-                flush(&mut run, &mut half, &mut full, &mut mixed_half, &mut mixed_full, &mut changed);
-                push_literal(
-                    &node.surface[numeral_len..],
-                    &mut half,
-                    &mut full,
-                    &mut mixed_half,
-                    &mut mixed_full,
-                );
+                knum.run.push_str(&node_surf[..numeral_len]);
+                flush(knum, &mut changed);
+                push_literal(&node_surf[numeral_len..], knum);
             } else {
-                flush(&mut run, &mut half, &mut full, &mut mixed_half, &mut mixed_full, &mut changed);
-                push_literal(&node.surface, &mut half, &mut full, &mut mixed_half, &mut mixed_full);
+                flush(knum, &mut changed);
+                push_literal(node_surf, knum);
             }
         }
-        flush(&mut run, &mut half, &mut full, &mut mixed_half, &mut mixed_full, &mut changed);
-
-        let mut out = Vec::new();
-        if changed {
-            if mixed_half != half {
-                out.push(Candidate::new(mixed_half, reading, path.cost + 1, CandidateSource::Number));
-                out.push(Candidate::new(mixed_full, reading, path.cost + 2, CandidateSource::Number));
-                out.push(Candidate::new(half, reading, path.cost + 3, CandidateSource::Number));
-                out.push(Candidate::new(full, reading, path.cost + 4, CandidateSource::Number));
-            } else {
-                out.push(Candidate::new(half, reading, path.cost + 1, CandidateSource::Number));
-                out.push(Candidate::new(full, reading, path.cost + 2, CandidateSource::Number));
-            }
-        }
-        out
+        flush(knum, &mut changed);
+        changed
     }
 
-    /// Candidate list for a span: the N-best conversions (each followed by its
-    /// Arabic-numeral variants, as Mozc's number rewriter does), then rewriter output.
-    /// Segment lists also carry every dictionary word with exactly that reading.
-    fn assemble(
+    fn push_knum_variants(
         &self,
-        lattice: &Lattice,
-        paths: &[LatticePath],
-        span: Span,
-        limit: usize,
-        whole_segment_lookup: bool,
-        history: &UserHistory,
-    ) -> Vec<Candidate> {
-        let reading = lattice.reading_slice(span.begin, span.end);
-        let mut seen = std::collections::HashSet::new();
-        let mut in_out = std::collections::HashSet::new();
-        let mut out: Vec<Candidate> = Vec::new();
-        for path in paths {
-            let c = self.path_candidate(lattice, path, span);
-            if seen.insert(c.surface.clone()) {
-                in_out.insert(c.surface.clone());
+        ctx: &AssembleCtx<'_>,
+        nodes: &[u32],
+        cost: i32,
+        path: (&str, &str, &[usize]),
+        state: (&mut KnumScratch, &mut SeenSet, bool),
+        out: &mut Vec<Candidate>,
+    ) {
+        let (span_reading, path_surface, node_surf_ends) = path;
+        let (knum, seen, is_duplicate_primary) = state;
+        if !self.compute_kanji_number_variants(
+            ctx.lattice,
+            ctx.reading,
+            nodes,
+            path_surface,
+            node_surf_ends,
+            knum,
+        ) {
+            return;
+        }
+        let has_mixed = knum.mixed_half != knum.half;
+        if !is_duplicate_primary {
+            if has_mixed {
+                if seen.insert_secondary(&knum.mixed_half) {
+                    out.push(Candidate::new(
+                        knum.mixed_half.as_str(),
+                        span_reading,
+                        cost + 1,
+                        CandidateSource::Number,
+                    ));
+                }
+                if seen.insert_secondary(&knum.mixed_full) {
+                    out.push(Candidate::new(
+                        knum.mixed_full.as_str(),
+                        span_reading,
+                        cost + 2,
+                        CandidateSource::Number,
+                    ));
+                }
+                if seen.insert_secondary(&knum.half) {
+                    out.push(Candidate::new(
+                        knum.half.as_str(),
+                        span_reading,
+                        cost + 3,
+                        CandidateSource::Number,
+                    ));
+                }
+                if seen.insert_secondary(&knum.full) {
+                    out.push(Candidate::new(
+                        knum.full.as_str(),
+                        span_reading,
+                        cost + 4,
+                        CandidateSource::Number,
+                    ));
+                }
+            } else {
+                if seen.insert_secondary(&knum.half) {
+                    out.push(Candidate::new(
+                        knum.half.as_str(),
+                        span_reading,
+                        cost + 1,
+                        CandidateSource::Number,
+                    ));
+                }
+                if seen.insert_secondary(&knum.full) {
+                    out.push(Candidate::new(
+                        knum.full.as_str(),
+                        span_reading,
+                        cost + 2,
+                        CandidateSource::Number,
+                    ));
+                }
+            }
+        } else {
+            let mut to_insert: Vec<Candidate> = Vec::new();
+            if has_mixed {
+                for s in [
+                    knum.mixed_half.as_str(),
+                    knum.mixed_full.as_str(),
+                    knum.half.as_str(),
+                    knum.full.as_str(),
+                ] {
+                    if seen.insert_secondary(s) {
+                        to_insert.push(Candidate::new(s, span_reading, 0, CandidateSource::Number));
+                    }
+                }
+            } else {
+                for s in [knum.half.as_str(), knum.full.as_str()] {
+                    if seen.insert_secondary(s) {
+                        to_insert.push(Candidate::new(s, span_reading, 0, CandidateSource::Number));
+                    }
+                }
+            }
+            if !to_insert.is_empty()
+                && let Some(pos) = out.iter().position(|x| x.surface == path_surface)
+            {
+                let base_cost = out[pos].cost;
+                for (k, v) in to_insert.iter_mut().enumerate() {
+                    v.cost = base_cost + (k as i32 + 1);
+                }
+                let mut insert_at = pos + 1;
+                while insert_at < out.len() && out[insert_at].source == CandidateSource::Number {
+                    insert_at += 1;
+                }
+                out.splice(insert_at..insert_at, to_insert);
+            }
+        }
+    }
+
+    fn push_assembled_path(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        nodes: &[u32],
+        cost: i32,
+        bufs: &mut AssembleBuffers<'_>,
+        seen_count: &mut usize,
+        out: &mut Vec<Candidate>,
+    ) -> bool {
+        let span_reading = ctx.lattice.reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        if nodes.len() == 1 {
+            let idx = nodes[0];
+            let n = ctx.lattice.node(idx);
+            let has_dict_number =
+                n.is_dictionary() && (self.pos_flags_of(n.lid) & POS_NUMBER != 0);
+            let is_fw_num = self.config.fullwidth_digits && n.is_number();
+            let surf: &str = if n.is_reading_surface() {
+                span_reading
+            } else if is_fw_num {
+                bufs.surface_buf.clear();
+                for c in span_reading.chars() {
+                    bufs.surface_buf.push(match c {
+                        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                        ' ' => '\u{3000}',
+                        _ => c,
+                    });
+                }
+                bufs.surface_buf.as_str()
+            } else {
+                bufs.surf_cache
+                    .get_or_decode(&self.dict, ctx.lattice, ctx.reading, idx, n)
+            };
+            match bufs.seen.mark_primary(surf) {
+                None => {
+                    *seen_count += 1;
+                    let surface = surf.to_string();
+                    let reading_s = span_reading.to_string();
+                    let (content, w_surf) = if is_fw_num {
+                        let w = span_reading.to_string();
+                        (w.clone(), w)
+                    } else {
+                        (surface.clone(), surface.clone())
+                    };
+                    out.push(Candidate {
+                        surface,
+                        reading: reading_s.clone(),
+                        cost,
+                        source: CandidateSource::Conversion,
+                        words: vec![(reading_s, w_surf)],
+                        content,
+                        lid: n.lid,
+                        rid: n.rid,
+                    });
+                    if has_dict_number {
+                        self.push_knum_variants(
+                            ctx,
+                            nodes,
+                            cost,
+                            (span_reading, surf, &[]),
+                            (bufs.knum, bufs.seen, false),
+                            out,
+                        );
+                    }
+                    return *seen_count >= ctx.limit;
+                }
+                Some(false) => {
+                    *seen_count += 1;
+                    if has_dict_number {
+                        self.push_knum_variants(
+                            ctx,
+                            nodes,
+                            cost,
+                            (span_reading, surf, &[]),
+                            (bufs.knum, bufs.seen, false),
+                            out,
+                        );
+                    }
+                    return *seen_count >= ctx.limit;
+                }
+                Some(true) => {
+                    if has_dict_number {
+                        self.push_knum_variants(
+                            ctx,
+                            nodes,
+                            cost,
+                            (span_reading, surf, &[]),
+                            (bufs.knum, bufs.seen, true),
+                            out,
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
+
+        let (has_dict_number, content_nodes) = self.build_path_surface(
+            ctx.lattice,
+            ctx.reading,
+            nodes,
+            bufs.surface_buf,
+            bufs.node_surf_ends,
+            bufs.surf_cache,
+        );
+        match bufs.seen.mark_primary(bufs.surface_buf) {
+            None => {
+                let surface = bufs.surface_buf.clone();
+                *seen_count += 1;
+                let c = self.build_path_candidate(
+                    ctx,
+                    nodes,
+                    cost,
+                    span_reading,
+                    surface,
+                    bufs.node_surf_ends,
+                    content_nodes,
+                );
                 out.push(c);
-                for v in self.kanji_number_variants(lattice, path, span) {
-                    if in_out.insert(v.surface.clone()) {
-                        out.push(v);
-                    }
+                if has_dict_number {
+                    self.push_knum_variants(
+                        ctx,
+                        nodes,
+                        cost,
+                        (span_reading, bufs.surface_buf, bufs.node_surf_ends),
+                        (bufs.knum, bufs.seen, false),
+                        out,
+                    );
                 }
-                if seen.len() >= limit {
-                    break;
+                *seen_count >= ctx.limit
+            }
+            Some(false) => {
+                *seen_count += 1;
+                if has_dict_number {
+                    self.push_knum_variants(
+                        ctx,
+                        nodes,
+                        cost,
+                        (span_reading, bufs.surface_buf, bufs.node_surf_ends),
+                        (bufs.knum, bufs.seen, false),
+                        out,
+                    );
                 }
-            } else {
-                let mut to_insert: Vec<Candidate> = self
-                    .kanji_number_variants(lattice, path, span)
-                    .into_iter()
-                    .filter(|v| in_out.insert(v.surface.clone()))
-                    .collect();
-                if !to_insert.is_empty()
-                    && let Some(pos) = out.iter().position(|x| x.surface == c.surface)
-                {
-                    let base_cost = out[pos].cost;
-                    for (k, v) in to_insert.iter_mut().enumerate() {
-                        v.cost = base_cost + (k as i32 + 1);
-                    }
-                    let mut insert_at = pos + 1;
-                    while insert_at < out.len() && out[insert_at].source == CandidateSource::Number {
-                        insert_at += 1;
-                    }
-                    out.splice(insert_at..insert_at, to_insert);
+                *seen_count >= ctx.limit
+            }
+            Some(true) => {
+                if has_dict_number {
+                    self.push_knum_variants(
+                        ctx,
+                        nodes,
+                        cost,
+                        (span_reading, bufs.surface_buf, bufs.node_surf_ends),
+                        (bufs.knum, bufs.seen, true),
+                        out,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Shared `finish_assemble` for single-segment conversions where `sent_cands` is a prefix of
+    /// `seg_cands` (containing at least the same top-3 candidates) and `bufs.seen` holds `seg_cands`.
+    fn finish_single_seg_pair(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        span_reading: &str,
+        bufs: &mut AssembleBuffers<'_>,
+        seg_cands: &mut Vec<Candidate>,
+        sent_cands: &mut Vec<Candidate>,
+    ) {
+        let sent_has = |sent: &[Candidate], surf: &str| sent.iter().any(|c| c.surface == surf);
+
+        // 1. Number rewrites for the top 3 candidates of each list. The lists can differ
+        // there: kanji-number variants ("1儲け") are inserted into the segment list only.
+        for c in number_rewrites(&seg_cands[..seg_cands.len().min(3)], span_reading) {
+            if bufs.seen.insert_secondary(&c.surface) {
+                seg_cands.push(c);
+            }
+        }
+        for c in number_rewrites(&sent_cands[..sent_cands.len().min(3)], span_reading) {
+            if !sent_has(sent_cands, &c.surface) {
+                sent_cands.push(c);
+            }
+        }
+
+        // 2. Date rewrites (only for the 9 date readings).
+        if rewriter::is_date_reading(span_reading) {
+            let today = self.today_cached(bufs.cached_today.as_deref_mut());
+            for c in rewriter::date_candidates(span_reading, today) {
+                let need_sent = !sent_has(sent_cands, &c.surface);
+                let need_seg = bufs.seen.insert_secondary(&c.surface);
+                if need_sent && need_seg {
+                    sent_cands.push(c.clone());
+                    seg_cands.push(c);
+                } else if need_sent {
+                    sent_cands.push(c);
+                } else if need_seg {
+                    seg_cands.push(c);
                 }
             }
         }
-        let extra = rewrites(&out, reading, self.today());
-        out.extend(extra);
-        if whole_segment_lookup {
-            out.extend(self.dict.lookup(reading).into_iter().map(|t| {
-                let mut c = Candidate::new(
-                    t.surface.as_ref(),
-                    reading,
-                    LOOKUP_COST + i32::from(t.cost),
-                    CandidateSource::Conversion,
-                );
-                c.words = vec![(reading.to_string(), t.surface.into_owned())];
-                c
-            }));
-            out.extend(rewriter::single_kanji_candidates(&self.dict, reading));
+
+        // 3. Script rewrites computed once for both lists.
+        if !span_reading.is_empty() {
+            if span_reading.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                for c in rewriter::script_candidates(span_reading) {
+                    let need_sent = !sent_has(sent_cands, &c.surface);
+                    let need_seg = bufs.seen.insert_secondary(&c.surface);
+                    if need_sent && need_seg {
+                        sent_cands.push(c.clone());
+                        seg_cands.push(c);
+                    } else if need_sent {
+                        sent_cands.push(c);
+                    } else if need_seg {
+                        seg_cands.push(c);
+                    }
+                }
+            } else {
+                let mut script_idx = 0i32;
+                if !sent_has(sent_cands, span_reading) {
+                    sent_cands.push(Candidate::new(
+                        span_reading,
+                        span_reading,
+                        rewriter::SCRIPT_COST + script_idx,
+                        CandidateSource::Hiragana,
+                    ));
+                }
+                if bufs.seen.insert_secondary(span_reading) {
+                    seg_cands.push(Candidate::new(
+                        span_reading,
+                        span_reading,
+                        rewriter::SCRIPT_COST + script_idx,
+                        CandidateSource::Hiragana,
+                    ));
+                }
+                script_idx += 1;
+
+                bufs.lookup_buf.clear();
+                for c in span_reading.chars() {
+                    bufs.lookup_buf.push(match c {
+                        '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+                        '\u{309D}' => '\u{30FD}',
+                        '\u{309E}' => '\u{30FE}',
+                        _ => c,
+                    });
+                }
+                if bufs.lookup_buf.as_str() != span_reading {
+                    if !sent_has(sent_cands, bufs.lookup_buf) {
+                        sent_cands.push(Candidate::new(
+                            bufs.lookup_buf.as_str(),
+                            span_reading,
+                            rewriter::SCRIPT_COST + script_idx,
+                            CandidateSource::Katakana,
+                        ));
+                    }
+                    if bufs.seen.insert_secondary(bufs.lookup_buf) {
+                        seg_cands.push(Candidate::new(
+                            bufs.lookup_buf.as_str(),
+                            span_reading,
+                            rewriter::SCRIPT_COST + script_idx,
+                            CandidateSource::Katakana,
+                        ));
+                    }
+                    script_idx += 1;
+                }
+
+                bufs.surface_buf.clear();
+                kana::push_halfwidth_from_katakana(bufs.lookup_buf, bufs.surface_buf);
+                if bufs.surface_buf.as_str() != span_reading
+                    && bufs.surface_buf.as_str() != bufs.lookup_buf.as_str()
+                {
+                    if !sent_has(sent_cands, bufs.surface_buf) {
+                        sent_cands.push(Candidate::new(
+                            bufs.surface_buf.as_str(),
+                            span_reading,
+                            rewriter::SCRIPT_COST + script_idx,
+                            CandidateSource::HalfWidthKatakana,
+                        ));
+                    }
+                    if bufs.seen.insert_secondary(bufs.surface_buf) {
+                        seg_cands.push(Candidate::new(
+                            bufs.surface_buf.as_str(),
+                            span_reading,
+                            rewriter::SCRIPT_COST + script_idx,
+                            CandidateSource::HalfWidthKatakana,
+                        ));
+                    }
+                }
+            }
         }
-        dedup_candidates(&mut out);
-        history.rerank(&mut out);
-        out
+
+        // 4. Exact-reading dictionary entries for `seg_cands` only.
+        if ctx.whole_segment_lookup {
+            let group_first = if !ctx.lattice.is_digit_at(ctx.span.begin)
+                && ctx.lattice.has_recorded_prefix_groups()
+            {
+                ctx.lattice.lookup_recorded_group(ctx.span.begin, ctx.span.end)
+            } else {
+                self.dict.lookup_group(span_reading)
+            };
+            if let Some(first) = group_first {
+                let mut prev_tail = u32::MAX;
+                self.dict.for_each_group_stored(first, |cost, tail| {
+                    let raw_tail = tail & 0x7FFF_FFFF;
+                    if raw_tail == prev_tail {
+                        return;
+                    }
+                    prev_tail = raw_tail;
+                    bufs.lookup_buf.clear();
+                    self.dict
+                        .push_entry_surface(span_reading, tail, bufs.lookup_buf);
+                    if bufs.seen.insert_secondary(bufs.lookup_buf) {
+                        let surface = bufs.lookup_buf.clone();
+                        let content = surface.clone();
+                        let w_surf = surface.clone();
+                        seg_cands.push(Candidate {
+                            surface,
+                            reading: span_reading.to_string(),
+                            cost: LOOKUP_COST + i32::from(cost),
+                            source: CandidateSource::Conversion,
+                            words: vec![(span_reading.to_string(), w_surf)],
+                            content,
+                            lid: 0,
+                            rid: 0,
+                        });
+                    }
+                });
+            }
+        }
+        ctx.history.rerank(seg_cands);
+        ctx.history.rerank(sent_cands);
     }
 
-    fn sentence_candidates(
+    fn finish_assemble(
         &self,
-        lattice: &Lattice,
-        paths: &[LatticePath],
-        history: &UserHistory,
+        ctx: &AssembleCtx<'_>,
+        span_reading: &str,
+        bufs: &mut AssembleBuffers<'_>,
+        out: &mut Vec<Candidate>,
+    ) {
+        // 1. Number rewrites for top 3 candidates.
+        let top_n = out.len().min(3);
+        for c in number_rewrites(&out[..top_n], span_reading) {
+            if bufs.seen.insert_secondary(&c.surface) {
+                out.push(c);
+            }
+        }
+
+        // 2. Date rewrites (only for the 9 date readings).
+        if rewriter::is_date_reading(span_reading) {
+            let today = self.today_cached(bufs.cached_today.as_deref_mut());
+            for c in rewriter::date_candidates(span_reading, today) {
+                if bufs.seen.insert_secondary(&c.surface) {
+                    out.push(c);
+                }
+            }
+        }
+
+        // 3. Script rewrites without allocating already-seen candidates.
+        if !span_reading.is_empty() {
+            if span_reading.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                for c in rewriter::script_candidates(span_reading) {
+                    if bufs.seen.insert_secondary(&c.surface) {
+                        out.push(c);
+                    }
+                }
+            } else {
+                let mut script_idx = 0i32;
+                if bufs.seen.insert_secondary(span_reading) {
+                    out.push(Candidate::new(
+                        span_reading,
+                        span_reading,
+                        rewriter::SCRIPT_COST + script_idx,
+                        CandidateSource::Hiragana,
+                    ));
+                }
+                script_idx += 1;
+
+                bufs.lookup_buf.clear();
+                for c in span_reading.chars() {
+                    bufs.lookup_buf.push(match c {
+                        '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+                        '\u{309D}' => '\u{30FD}',
+                        '\u{309E}' => '\u{30FE}',
+                        _ => c,
+                    });
+                }
+                if bufs.lookup_buf.as_str() != span_reading {
+                    if bufs.seen.insert_secondary(bufs.lookup_buf) {
+                        out.push(Candidate::new(
+                            bufs.lookup_buf.as_str(),
+                            span_reading,
+                            rewriter::SCRIPT_COST + script_idx,
+                            CandidateSource::Katakana,
+                        ));
+                    }
+                    script_idx += 1;
+                }
+
+                bufs.surface_buf.clear();
+                kana::push_halfwidth_from_katakana(bufs.lookup_buf, bufs.surface_buf);
+                if bufs.surface_buf.as_str() != span_reading
+                    && bufs.surface_buf.as_str() != bufs.lookup_buf.as_str()
+                    && bufs.seen.insert_secondary(bufs.surface_buf)
+                {
+                    out.push(Candidate::new(
+                        bufs.surface_buf.as_str(),
+                        span_reading,
+                        rewriter::SCRIPT_COST + script_idx,
+                        CandidateSource::HalfWidthKatakana,
+                    ));
+                }
+            }
+        }
+
+        // 4. Exact-reading dictionary entries for segments.
+        // Every KIND_READING and KIND_KATAKANA entry is already in `seen` from step 3,
+        // and every single-kanji entry is covered here as well.
+        if ctx.whole_segment_lookup {
+            let group_first = if !ctx.lattice.is_digit_at(ctx.span.begin)
+                && ctx.lattice.has_recorded_prefix_groups()
+            {
+                ctx.lattice.lookup_recorded_group(ctx.span.begin, ctx.span.end)
+            } else {
+                self.dict.lookup_group(span_reading)
+            };
+            if let Some(first) = group_first {
+                let mut prev_tail = u32::MAX;
+                self.dict.for_each_group_stored(first, |cost, tail| {
+                    let raw_tail = tail & 0x7FFF_FFFF;
+                    if raw_tail == prev_tail {
+                        return;
+                    }
+                    prev_tail = raw_tail;
+                    bufs.lookup_buf.clear();
+                    self.dict
+                        .push_entry_surface(span_reading, tail, bufs.lookup_buf);
+                    if bufs.seen.insert_secondary(bufs.lookup_buf) {
+                        let surface = bufs.lookup_buf.clone();
+                        let content = surface.clone();
+                        let w_surf = surface.clone();
+                        out.push(Candidate {
+                            surface,
+                            reading: span_reading.to_string(),
+                            cost: LOOKUP_COST + i32::from(cost),
+                            source: CandidateSource::Conversion,
+                            words: vec![(span_reading.to_string(), w_surf)],
+                            content,
+                            lid: 0,
+                            rid: 0,
+                        });
+                    }
+                });
+            }
+        }
+        ctx.history.rerank(out);
+    }
+
+    fn assemble_lazy<C: ConnCost>(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        viterbi: &mut ViterbiScratch,
+        conn: &mut C,
+        first_path: Option<(&[u32], i32)>,
+        bufs: &mut AssembleBuffers<'_>,
     ) -> Vec<Candidate> {
-        let whole = Span::whole(lattice);
-        self.assemble(lattice, paths, whole, self.config.sentence_candidates, false, history)
-    }
+        let span_reading = ctx.lattice.reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        bufs.seen.clear();
+        let mut seen_count = 0usize;
+        let mut out: Vec<Candidate> = Vec::with_capacity(ctx.limit + 8);
+        let mut taken = 0usize;
 
-    fn segment<F: Fn(u16, u16) -> i32 + Sync>(
-        &self,
-        lattice: &Lattice,
-        span: Span,
-        conn: &F,
-        history: &UserHistory,
-    ) -> Segment {
-        let paths = nbest(lattice, span, self.config.nbest_paths, conn);
-        let candidates =
-            self.assemble(lattice, &paths, span, self.config.segment_candidates, true, history);
-        Segment {
-            begin: span.begin,
-            end: span.end,
-            reading: lattice.reading_slice(span.begin, span.end).to_string(),
-            candidates,
+        if let Some((nodes, cost)) = first_path {
+            taken = 1;
+            let done = self.push_assembled_path(
+                ctx,
+                nodes,
+                cost,
+                bufs,
+                &mut seen_count,
+                &mut out,
+            );
+            if done {
+                self.finish_assemble(ctx, span_reading, bufs, &mut out);
+                return out;
+            }
         }
+
+        while taken < self.config.nbest_paths {
+            let Some(cost) = viterbi.next_path_into(ctx.lattice, ctx.span, conn, bufs.path_nodes) else {
+                break;
+            };
+            taken += 1;
+            let nodes = std::mem::take(bufs.path_nodes);
+            let done = self.push_assembled_path(
+                ctx,
+                &nodes,
+                cost,
+                bufs,
+                &mut seen_count,
+                &mut out,
+            );
+            *bufs.path_nodes = nodes;
+            if done {
+                break;
+            }
+        }
+
+        self.finish_assemble(ctx, span_reading, bufs, &mut out);
+        out
     }
 }
 
@@ -535,37 +1785,65 @@ fn compose_segments(
     let Some(first) = candidates.first() else {
         return;
     };
-    if history.get(reading, &first.surface).is_some() {
+    if segments.is_empty() || history.get(reading, &first.surface).is_some() {
         return;
     }
-    let tops: Vec<&Candidate> = segments.iter().filter_map(|s| s.candidates.first()).collect();
-    if tops.is_empty() || tops.len() != segments.len() {
+    // Fast zero-allocation check: in the common case, concatenating segment tops equals `first.surface`.
+    let mut rem = first.surface.as_str();
+    let mut matches_first = true;
+    for s in segments {
+        let Some(top) = s.candidates.first() else {
+            return;
+        };
+        if matches_first {
+            if let Some(rest) = rem.strip_prefix(top.surface.as_str()) {
+                rem = rest;
+            } else {
+                matches_first = false;
+            }
+        }
+    }
+    if matches_first && rem.is_empty() {
         return;
     }
-    let surface: String = tops.iter().map(|c| c.surface.as_str()).collect();
-    if surface == first.surface {
-        return;
+    let total_len: usize = segments.iter().map(|s| s.candidates[0].surface.len()).sum();
+    let mut surface = String::with_capacity(total_len);
+    let total_words: usize = segments.iter().map(|s| s.candidates[0].words.len()).sum();
+    let mut words = Vec::with_capacity(total_words);
+    for s in segments {
+        let top = &s.candidates[0];
+        surface.push_str(&top.surface);
+        words.extend(top.words.iter().cloned());
     }
     let mut composed = Candidate::new(surface, reading, first.cost, CandidateSource::Conversion);
-    composed.words = tops.iter().flat_map(|c| c.words.iter().cloned()).collect();
+    composed.words = words;
     candidates.insert(0, composed);
     dedup_candidates(candidates);
 }
 
-/// Rewriter output for a candidate list: numbers for the top conversions,
-/// dates, and the reading in each script.
-fn rewrites(base: &[Candidate], reading: &str, today: NaiveDate) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = Vec::new();
-    for c in base.iter().take(3) {
-        // Typed digits may be full-width; offer the half-width form and its variants too.
-        let half = kana::to_halfwidth_ascii(&c.surface);
-        if half != c.surface {
-            out.push(Candidate::new(half.clone(), reading, rewriter::NUMBER_COST, CandidateSource::Number));
+
+
+/// Number rewrites of `top`: the half-width form of typed full-width digits and the
+/// digit-run variants of each candidate.
+fn number_rewrites(top: &[Candidate], reading: &str) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for c in top {
+        let flags = kana::scan_number_chars(&c.surface);
+        if flags & 1 != 0 {
+            let half = kana::to_halfwidth_ascii(&c.surface);
+            if half != c.surface {
+                out.push(Candidate::new(
+                    half.clone(),
+                    reading,
+                    rewriter::NUMBER_COST,
+                    CandidateSource::Number,
+                ));
+            }
+            out.extend(rewriter::number_candidates(&half, reading));
+        } else if flags & 2 != 0 {
+            out.extend(rewriter::number_candidates(&c.surface, reading));
         }
-        out.extend(rewriter::number_candidates(&half, reading));
     }
-    out.extend(rewriter::date_candidates(reading, today));
-    out.extend(rewriter::script_candidates(reading));
     out
 }
 

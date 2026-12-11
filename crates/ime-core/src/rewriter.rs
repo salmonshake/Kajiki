@@ -1,9 +1,8 @@
 //! Candidate rewriters for script conversion, numbers, single kanji, and dates.
 
-use std::collections::HashSet;
-
 use chrono::{Datelike, Days, NaiveDate};
 use ime_dict::Dictionary;
+use rustc_hash::FxHashSet;
 
 use crate::candidate::{Candidate, CandidateSource};
 use crate::kana::{
@@ -22,10 +21,9 @@ pub fn script_candidates(reading: &str) -> Vec<Candidate> {
         return Vec::new();
     }
 
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(5);
     let mut push = |surface: String, source: CandidateSource| {
-        if seen.insert(surface.clone()) {
+        if !candidates.iter().any(|c| c.surface == surface) {
             let cost = SCRIPT_COST + candidates.len() as i32;
             candidates.push(Candidate::new(surface, reading, cost, source));
         }
@@ -38,7 +36,7 @@ pub fn script_candidates(reading: &str) -> Vec<Candidate> {
         CandidateSource::HalfWidthKatakana,
     );
 
-    if reading.chars().any(|c| c.is_ascii_alphanumeric()) {
+    if reading.bytes().any(|b| b.is_ascii_alphanumeric()) {
         push(to_fullwidth_ascii(reading), CandidateSource::FullWidth);
         push(to_halfwidth_ascii(reading), CandidateSource::HalfWidth);
     }
@@ -83,18 +81,20 @@ fn replace_digit_runs(
 
 /// surface 中の ASCII 数字の連続を置き換えた候補。
 pub fn number_candidates(surface: &str, reading: &str) -> Vec<Candidate> {
+    if !surface.bytes().any(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
     let runs = find_digit_runs(surface);
     if runs.is_empty() {
         return Vec::new();
     }
 
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
-    seen.insert(surface.to_string());
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(4);
 
     let mut push = |converted: Option<String>| {
         if let Some(s) = converted
-            && seen.insert(s.clone())
+            && s != surface
+            && !candidates.iter().any(|c| c.surface == s)
         {
             let cost = NUMBER_COST + candidates.len() as i32;
             candidates.push(Candidate::new(s, reading, cost, CandidateSource::Number));
@@ -133,7 +133,7 @@ pub fn number_candidates(surface: &str, reading: &str) -> Vec<Candidate> {
 /// 読みに完全一致する 1 文字の漢字。
 pub fn single_kanji_candidates(dict: &Dictionary, reading: &str) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
 
     for token in dict.lookup(reading) {
         let mut chars = token.surface.chars();
@@ -151,6 +151,14 @@ pub fn single_kanji_candidates(dict: &Dictionary, reading: &str) -> Vec<Candidat
     }
 
     candidates
+}
+
+#[inline]
+pub(crate) fn is_date_reading(reading: &str) -> bool {
+    matches!(
+        reading,
+        "きょう" | "ほんじつ" | "あした" | "あす" | "みょうにち" | "あさって" | "きのう" | "さくじつ" | "おととい"
+    )
 }
 
 /// 「きょう」などの日付表現。

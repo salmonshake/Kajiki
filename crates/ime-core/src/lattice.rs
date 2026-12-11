@@ -3,8 +3,965 @@
 //! Positions are character indices into the reading. BOS/EOS are not stored as nodes:
 //! a search runs over a [`Span`](crate::viterbi::Span) whose ends carry the context POS ids.
 
-use ime_dict::Dictionary;
+use ime_dict::{Dictionary, Kana2Cache};
 use rayon::prelude::*;
+
+use crate::history::UserHistory;
+
+const FAST_NODE_UNKNOWN: u32 = 1 << 31;
+const FAST_NODE_NUMBER: u32 = (1 << 31) | (1 << 30);
+/// High bit marking a node index that refers to a homophone in `FastLattice::homophones`
+/// rather than a primary representative in `FastLattice::nodes`.
+pub(crate) const HOMOPHONE_BIT: u32 = 1 << 31;
+
+#[derive(Debug, Clone, Copy)]
+struct HomophoneNode {
+    primary_idx: u32,
+    wcost: i32,
+    source_tail: u32,
+    next: u32,
+}
+
+/// Compact, zero-allocation lattice node used internally by [`Engine`](crate::Engine).
+/// Surfaces are decoded lazily only for nodes that appear in output candidates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FastNode {
+    pub begin: u16,
+    pub end: u16,
+    pub lid: u16,
+    pub rid: u16,
+    pub wcost: i32,
+    /// Bit 31 == 0: dictionary entry tail (bits 0..31).
+    /// `FAST_NODE_UNKNOWN`: fallback unknown node (surface = reading slice).
+    /// `FAST_NODE_NUMBER`: digit-run node (surface = reading slice).
+    pub source_tail: u32,
+}
+
+impl FastNode {
+    #[inline]
+    pub fn is_dictionary(self) -> bool {
+        self.source_tail & (1 << 31) == 0
+    }
+
+    #[inline]
+    pub fn is_number(self) -> bool {
+        self.source_tail == FAST_NODE_NUMBER
+    }
+
+    /// True if the node's surface is verbatim its reading slice (`KIND_READING` or `FAST_NODE_UNKNOWN`).
+    #[inline]
+    pub fn is_reading_surface(self) -> bool {
+        self.source_tail == FAST_NODE_UNKNOWN || (self.source_tail >> 29) == 1
+    }
+
+    #[inline]
+    pub fn dict_tail(self) -> u32 {
+        self.source_tail
+    }
+}
+
+/// Reusable, flat-array lattice with zero per-node heap allocations.
+#[derive(Default)]
+pub(crate) struct FastLattice {
+    offsets: Vec<usize>,
+    chars: Vec<char>,
+    nodes: Vec<FastNode>,
+    /// Parallel to `nodes`: index of first homophone in `homophones` sharing `(begin, end, lid, rid)`,
+    /// or `u32::MAX` if none.
+    homophone_head: Vec<u32>,
+    /// Homophone nodes collapsed out of `nodes` so Viterbi forward DP only sees one representative
+    /// per `(begin, end, lid, rid)`.
+    homophones: Vec<HomophoneNode>,
+    /// Compact 4-byte-per-pair_idx generation-stamped table: `(stamp: u16) << 16 | (local_rep: u16)`.
+    /// At ~11K pairs this is ~45 KiB and stays L1D-resident.
+    pair_table: Vec<u32>,
+    /// Per-current-group `(tail_homophone_idx, chain_len)` indexed by `local_rep` (~10-30 entries).
+    local_tail: Vec<(u32, u32)>,
+    cur_pair_stamp: u16,
+    begin_offsets: Vec<u32>,
+    end_offsets: Vec<u32>,
+    end_data: Vec<u32>,
+    end_rids: Vec<u16>,
+    end_counts: Vec<u32>,
+    /// Contiguous runs `(end_pos, node_start, node_end)` recorded during `build` for fast CSR scatter.
+    end_runs: Vec<(u16, u32, u32)>,
+    /// Dictionary prefix groups `(begin, end, first_entry)` recorded during `build` so
+    /// `whole_segment_lookup` avoids repeating FST traversals.
+    prefix_groups: Vec<(u16, u16, u32)>,
+    prefix_group_offsets: Vec<u32>,
+    scratch_surface: String,
+    max_pos: usize,
+}
+
+impl FastLattice {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    #[inline]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn homophone_count(&self) -> usize {
+        self.homophones.len()
+    }
+
+    #[inline]
+    pub fn max_pos(&self) -> usize {
+        self.max_pos
+    }
+
+    #[inline(always)]
+    pub fn node(&self, index: u32) -> FastNode {
+        if index & HOMOPHONE_BIT == 0 {
+            self.nodes[index as usize]
+        } else {
+            let h = self.homophones[(index & !HOMOPHONE_BIT) as usize];
+            let mut p = self.nodes[h.primary_idx as usize];
+            p.wcost = h.wcost;
+            p.source_tail = h.source_tail;
+            p
+        }
+    }
+
+    #[inline(always)]
+    pub fn next_homophone(&self, index: u32) -> Option<(u32, i32)> {
+        if index & HOMOPHONE_BIT == 0 {
+            let head = self.homophone_head[index as usize];
+            if head == u32::MAX {
+                None
+            } else {
+                let h = self.homophones[head as usize];
+                Some((HOMOPHONE_BIT | head, h.wcost - self.nodes[index as usize].wcost))
+            }
+        } else {
+            let cur = self.homophones[(index & !HOMOPHONE_BIT) as usize];
+            if cur.next == u32::MAX {
+                None
+            } else {
+                let nxt = self.homophones[cur.next as usize];
+                Some((HOMOPHONE_BIT | cur.next, nxt.wcost - cur.wcost))
+            }
+        }
+    }
+
+    #[inline]
+    fn next_pair_stamp(&mut self, pair_count: usize) -> u16 {
+        if self.pair_table.len() < pair_count {
+            self.pair_table.resize(pair_count, 0);
+        }
+        // 15-bit stamp in bits 17..31 (bit 16 = is_num, bits 0..15 = local_rep).
+        self.cur_pair_stamp = (self.cur_pair_stamp + 1) & 0x7FFF;
+        if self.cur_pair_stamp == 0 {
+            self.pair_table.fill(0);
+            self.cur_pair_stamp = 1;
+        }
+        self.cur_pair_stamp
+    }
+
+    #[inline]
+    fn push_homophone_ordered(
+        &mut self,
+        local_rep: usize,
+        rep_idx: u32,
+        wcost: i32,
+        source_tail: u32,
+        need_order_check: bool,
+    ) {
+        let (tail_idx, count) = self.local_tail[local_rep];
+        if !need_order_check {
+            let h_idx = self.homophones.len() as u32;
+            self.homophones.push(HomophoneNode {
+                primary_idx: rep_idx,
+                wcost,
+                source_tail,
+                next: u32::MAX,
+            });
+            if tail_idx == u32::MAX {
+                self.homophone_head[rep_idx as usize] = h_idx;
+            } else {
+                self.homophones[tail_idx as usize].next = h_idx;
+            }
+            self.local_tail[local_rep] = (h_idx, count + 1);
+            return;
+        }
+        self.insert_homophone_sorted(local_rep, rep_idx, wcost, source_tail);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_homophone_sorted(
+        &mut self,
+        local_rep: usize,
+        rep_idx: u32,
+        wcost: i32,
+        source_tail: u32,
+    ) {
+        let rep = &mut self.nodes[rep_idx as usize];
+        if wcost < rep.wcost {
+            let old_wcost = rep.wcost;
+            let old_tail = rep.source_tail;
+            rep.wcost = wcost;
+            rep.source_tail = source_tail;
+            let old_head = self.homophone_head[rep_idx as usize];
+            let h_idx = self.homophones.len() as u32;
+            self.homophones.push(HomophoneNode {
+                primary_idx: rep_idx,
+                wcost: old_wcost,
+                source_tail: old_tail,
+                next: old_head,
+            });
+            self.homophone_head[rep_idx as usize] = h_idx;
+            let (tail_idx, count) = self.local_tail[local_rep];
+            self.local_tail[local_rep] = (if tail_idx == u32::MAX { h_idx } else { tail_idx }, count + 1);
+            return;
+        }
+        let (tail_idx, count) = self.local_tail[local_rep];
+        if tail_idx == u32::MAX || wcost >= self.homophones[tail_idx as usize].wcost {
+            let h_idx = self.homophones.len() as u32;
+            self.homophones.push(HomophoneNode {
+                primary_idx: rep_idx,
+                wcost,
+                source_tail,
+                next: u32::MAX,
+            });
+            if tail_idx == u32::MAX {
+                self.homophone_head[rep_idx as usize] = h_idx;
+            } else {
+                self.homophones[tail_idx as usize].next = h_idx;
+            }
+            self.local_tail[local_rep] = (h_idx, count + 1);
+            return;
+        }
+        // Insert into the sorted chain preserving relative order on equal wcost.
+        let mut prev = u32::MAX;
+        let mut cur = self.homophone_head[rep_idx as usize];
+        while cur != u32::MAX && self.homophones[cur as usize].wcost <= wcost {
+            prev = cur;
+            cur = self.homophones[cur as usize].next;
+        }
+        let h_idx = self.homophones.len() as u32;
+        self.homophones.push(HomophoneNode {
+            primary_idx: rep_idx,
+            wcost,
+            source_tail,
+            next: cur,
+        });
+        if prev == u32::MAX {
+            self.homophone_head[rep_idx as usize] = h_idx;
+        } else {
+            self.homophones[prev as usize].next = h_idx;
+        }
+        self.local_tail[local_rep] = (if cur == u32::MAX { h_idx } else { tail_idx }, count + 1);
+    }
+
+    #[inline(always)]
+    pub fn reading_slice<'a>(&self, reading: &'a str, begin: usize, end: usize) -> &'a str {
+        let end = end.min(self.chars.len());
+        let begin = begin.min(end);
+        &reading[self.offsets[begin]..self.offsets[end]]
+    }
+
+    #[inline]
+    pub fn begin_slice(&self, pos: usize) -> (u32, &[FastNode]) {
+        let start = self.begin_offsets[pos];
+        let end = self.begin_offsets[pos + 1];
+        (start, &self.nodes[start as usize..end as usize])
+    }
+
+    #[inline]
+    pub fn end_nodes_and_rids(&self, pos: usize) -> (&[u32], &[u16]) {
+        let start = self.end_offsets[pos] as usize;
+        let end = self.end_offsets[pos + 1] as usize;
+        (&self.end_data[start..end], &self.end_rids[start..end])
+    }
+
+    #[inline]
+    pub fn has_recorded_prefix_groups(&self) -> bool {
+        !self.prefix_group_offsets.is_empty()
+    }
+
+    #[inline]
+    pub fn lookup_recorded_group(&self, begin: usize, end: usize) -> Option<u32> {
+        let start = *self.prefix_group_offsets.get(begin)? as usize;
+        let stop = *self.prefix_group_offsets.get(begin + 1)? as usize;
+        let target = end as u16;
+        for &(_, e, first) in &self.prefix_groups[start..stop] {
+            if e == target {
+                return Some(first);
+            }
+            if e > target {
+                break;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn is_digit_at(&self, pos: usize) -> bool {
+        self.chars.get(pos).is_some_and(char::is_ascii_digit)
+    }
+
+    #[inline]
+    pub fn push_node_surface(&self, dict: &Dictionary, reading: &str, node: FastNode, out: &mut String) {
+        let slice = self.reading_slice(reading, node.begin as usize, node.end as usize);
+        if node.is_dictionary() {
+            dict.push_entry_surface(slice, node.dict_tail(), out);
+        } else {
+            out.push_str(slice);
+        }
+    }
+
+    /// Rebuilds the lattice in place (reusing internal buffers) sequentially.
+    pub fn build(
+        &mut self,
+        dict: &Dictionary,
+        reading: &str,
+        opts: &LatticeOptions,
+        history: &UserHistory,
+        kana2_cache: &mut Kana2Cache,
+        max_homophones: usize,
+    ) {
+        self.chars.clear();
+        self.offsets.clear();
+        for (byte_idx, ch) in reading.char_indices() {
+            self.offsets.push(byte_idx);
+            self.chars.push(ch);
+        }
+        self.offsets.push(reading.len());
+        let len = self.chars.len();
+
+        self.nodes.clear();
+        self.homophone_head.clear();
+        self.homophones.clear();
+        self.begin_offsets.clear();
+        self.begin_offsets.reserve(len + 1);
+        self.end_counts.clear();
+        self.end_counts.resize(len + 1, 0);
+        self.end_runs.clear();
+        self.prefix_groups.clear();
+        self.prefix_group_offsets.clear();
+        self.prefix_group_offsets.reserve(len + 1);
+        let (entries_chunks, posp_chunks) = dict.entries_and_posp();
+        let pair_count = posp_chunks.len().max(1);
+        self.max_pos = dict
+            .pos_count()
+            .max(dict.connection_size())
+            .max(opts.unknown_id as usize + 1)
+            .max(opts.number_id as usize + 1);
+
+        let apply_penalties = opts.boundary_penalties && dict.has_penalties();
+        let has_history = !history.is_empty();
+        let hom_cap = max_homophones.max(1) as u32;
+
+        for begin in 0..len {
+            self.begin_offsets.push(self.nodes.len() as u32);
+            self.prefix_group_offsets.push(self.prefix_groups.len() as u32);
+            let ch = self.chars[begin];
+
+            if ch.is_ascii_digit() {
+                if begin == 0 || !self.chars[begin - 1].is_ascii_digit() {
+                    let mut run = 1;
+                    while begin + run < len && self.chars[begin + run].is_ascii_digit() {
+                        run += 1;
+                    }
+                    let end = begin + run;
+                    let mut wcost = opts.number_cost;
+                    if apply_penalties {
+                        if begin == 0 {
+                            wcost += dict.prefix_penalty(opts.number_id);
+                        }
+                        if end == len {
+                            wcost += dict.suffix_penalty(opts.number_id);
+                        }
+                    }
+                    let idx = self.nodes.len() as u32;
+                    self.nodes.push(FastNode {
+                        begin: begin as u16,
+                        end: end as u16,
+                        lid: opts.number_id,
+                        rid: opts.number_id,
+                        wcost,
+                        source_tail: FAST_NODE_NUMBER,
+                    });
+                    self.homophone_head.push(u32::MAX);
+                    self.end_counts[end] += 1;
+                    self.end_runs.push((end as u16, idx, idx + 1));
+                }
+                continue;
+            }
+
+            let first_script = unknown_script(ch);
+            let run_end = if first_script != 0 {
+                let mut run = 1;
+                while begin + run < len && unknown_script(self.chars[begin + run]) == first_script {
+                    run += 1;
+                }
+                if run > 1 { begin + run } else { 0 }
+            } else {
+                0
+            };
+
+            let single_end = begin + 1;
+            let mut has_single = false;
+            let mut has_run = false;
+            let add_prefix = apply_penalties && begin == 0;
+
+            let rest = &reading[self.offsets[begin]..];
+            let mut cur_end = begin;
+            dict.for_each_prefix_group_cached(rest, kana2_cache, |byte_len, first| {
+                let target_byte = self.offsets[begin] + byte_len;
+                while self.offsets[cur_end] < target_byte {
+                    cur_end += 1;
+                }
+                let end = cur_end;
+                self.prefix_groups.push((begin as u16, end as u16, first));
+                let key = &rest[..byte_len];
+                let add_suffix = apply_penalties && end == len;
+                let check_single = end == single_end;
+                let check_run = end == run_end;
+                let check_reading = check_single || check_run;
+                let before = self.nodes.len();
+                let p_stamp = self.next_pair_stamp(pair_count);
+                let p_stamp_hi = u32::from(p_stamp) << 17;
+                self.local_tail.clear();
+                let start_idx = first as usize;
+                if start_idx < entries_chunks.len() {
+                    if !has_history && !add_prefix && !add_suffix {
+                        for chunk in &entries_chunks[start_idx..] {
+                            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]);
+                            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
+                            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                            if check_reading && ((tail >> 29) & 0x3) == 1 {
+                                if check_single {
+                                    has_single = true;
+                                }
+                                if check_run {
+                                    has_run = true;
+                                }
+                            }
+                            let pi = pair_idx as usize;
+                            let raw_tail = tail & 0x7FFF_FFFF;
+                            let packed = self.pair_table.get(pi).copied().unwrap_or(0);
+                            if (packed & 0xFFFE_0000) == p_stamp_hi {
+                                let local_rep = (packed & 0xFFFF) as usize;
+                                let rep_idx = (before + local_rep) as u32;
+                                let is_num = (packed & (1 << 16)) != 0;
+                                if !is_num {
+                                    let (tail_idx, count) = self.local_tail[local_rep];
+                                    if count < hom_cap {
+                                        let h_idx = self.homophones.len() as u32;
+                                        self.homophones.push(HomophoneNode {
+                                            primary_idx: rep_idx,
+                                            wcost: i32::from(cost),
+                                            source_tail: raw_tail,
+                                            next: u32::MAX,
+                                        });
+                                        if tail_idx == u32::MAX {
+                                            self.homophone_head[rep_idx as usize] = h_idx;
+                                        } else {
+                                            self.homophones[tail_idx as usize].next = h_idx;
+                                        }
+                                        self.local_tail[local_rep] = (h_idx, count + 1);
+                                    }
+                                } else {
+                                    let penalty = if dict.entry_surface_has_ascii_digit(key, tail) {
+                                        opts.arabic_entry_penalty
+                                    } else {
+                                        0
+                                    };
+                                    self.insert_homophone_sorted(
+                                        local_rep,
+                                        rep_idx,
+                                        i32::from(cost) + penalty,
+                                        raw_tail,
+                                    );
+                                }
+                            } else {
+                                let (lid, rid) = if let Some(p) = posp_chunks.get(pi) {
+                                    (
+                                        u16::from_le_bytes([p[0], p[1]]),
+                                        u16::from_le_bytes([p[2], p[3]]),
+                                    )
+                                } else {
+                                    (0, 0)
+                                };
+                                let is_num = lid == opts.number_id;
+                                let penalty = if is_num
+                                    && dict.entry_surface_has_ascii_digit(key, tail)
+                                {
+                                    opts.arabic_entry_penalty
+                                } else {
+                                    0
+                                };
+                                let local_rep = self.nodes.len() - before;
+                                self.nodes.push(FastNode {
+                                    begin: begin as u16,
+                                    end: end as u16,
+                                    lid,
+                                    rid,
+                                    wcost: i32::from(cost) + penalty,
+                                    source_tail: raw_tail,
+                                });
+                                self.homophone_head.push(u32::MAX);
+                                self.local_tail.push((u32::MAX, 1));
+                                if pi < self.pair_table.len() && local_rep <= u16::MAX as usize {
+                                    self.pair_table[pi] = p_stamp_hi
+                                        | (u32::from(is_num) << 16)
+                                        | (local_rep as u32);
+                                }
+                            }
+                            if tail & (1 << 31) != 0 {
+                                break;
+                            }
+                        }
+                    } else {
+                        for chunk in &entries_chunks[start_idx..] {
+                            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]);
+                            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
+                            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                            if check_reading && ((tail >> 29) & 0x3) == 1 {
+                                if check_single {
+                                    has_single = true;
+                                }
+                                if check_run {
+                                    has_run = true;
+                                }
+                            }
+                            let pi = pair_idx as usize;
+                            let raw_tail = tail & 0x7FFF_FFFF;
+                            let packed = self.pair_table.get(pi).copied().unwrap_or(0);
+                            if (packed & 0xFFFE_0000) == p_stamp_hi {
+                                let local_rep = (packed & 0xFFFF) as usize;
+                                let rep_idx = (before + local_rep) as u32;
+                                let rep_node = self.nodes[rep_idx as usize];
+                                let is_num = (packed & (1 << 16)) != 0;
+                                let penalty = if is_num
+                                    && dict.entry_surface_has_ascii_digit(key, tail)
+                                {
+                                    opts.arabic_entry_penalty
+                                } else {
+                                    0
+                                };
+                                let adj = if has_history {
+                                    self.scratch_surface.clear();
+                                    dict.push_entry_surface(key, tail, &mut self.scratch_surface);
+                                    history.cost_adjustment(key, &self.scratch_surface)
+                                } else {
+                                    0
+                                };
+                                let mut bpen = 0;
+                                if add_prefix {
+                                    bpen += dict.prefix_penalty(rep_node.lid);
+                                }
+                                if add_suffix {
+                                    bpen += dict.suffix_penalty(rep_node.rid);
+                                }
+                                let need_order = has_history || is_num;
+                                if need_order || self.local_tail[local_rep].1 < hom_cap {
+                                    let wcost = i32::from(cost) + penalty + adj + bpen;
+                                    self.push_homophone_ordered(
+                                        local_rep,
+                                        rep_idx,
+                                        wcost,
+                                        raw_tail,
+                                        need_order,
+                                    );
+                                }
+                            } else {
+                                let (lid, rid) = if let Some(p) = posp_chunks.get(pi) {
+                                    (
+                                        u16::from_le_bytes([p[0], p[1]]),
+                                        u16::from_le_bytes([p[2], p[3]]),
+                                    )
+                                } else {
+                                    (0, 0)
+                                };
+                                let is_num = lid == opts.number_id;
+                                let penalty = if is_num
+                                    && dict.entry_surface_has_ascii_digit(key, tail)
+                                {
+                                    opts.arabic_entry_penalty
+                                } else {
+                                    0
+                                };
+                                let adj = if has_history {
+                                    self.scratch_surface.clear();
+                                    dict.push_entry_surface(key, tail, &mut self.scratch_surface);
+                                    history.cost_adjustment(key, &self.scratch_surface)
+                                } else {
+                                    0
+                                };
+                                let mut bpen = 0;
+                                if add_prefix {
+                                    bpen += dict.prefix_penalty(lid);
+                                }
+                                if add_suffix {
+                                    bpen += dict.suffix_penalty(rid);
+                                }
+                                let wcost = i32::from(cost) + penalty + adj + bpen;
+                                let local_rep = self.nodes.len() - before;
+                                self.nodes.push(FastNode {
+                                    begin: begin as u16,
+                                    end: end as u16,
+                                    lid,
+                                    rid,
+                                    wcost,
+                                    source_tail: raw_tail,
+                                });
+                                self.homophone_head.push(u32::MAX);
+                                self.local_tail.push((u32::MAX, 1));
+                                if pi < self.pair_table.len() && local_rep <= u16::MAX as usize {
+                                    self.pair_table[pi] = p_stamp_hi
+                                        | (u32::from(is_num) << 16)
+                                        | (local_rep as u32);
+                                }
+                            }
+                            if tail & (1 << 31) != 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let after = self.nodes.len();
+                if after > before {
+                    self.end_counts[end] += (after - before) as u32;
+                    self.end_runs.push((end as u16, before as u32, after as u32));
+                }
+            });
+
+            if run_end != 0 && !has_run {
+                let mut wcost = opts.unknown_run_cost;
+                if add_prefix {
+                    wcost += dict.prefix_penalty(opts.unknown_id);
+                }
+                if apply_penalties && run_end == len {
+                    wcost += dict.suffix_penalty(opts.unknown_id);
+                }
+                let idx = self.nodes.len() as u32;
+                self.nodes.push(FastNode {
+                    begin: begin as u16,
+                    end: run_end as u16,
+                    lid: opts.unknown_id,
+                    rid: opts.unknown_id,
+                    wcost,
+                    source_tail: FAST_NODE_UNKNOWN,
+                });
+                self.homophone_head.push(u32::MAX);
+                self.end_counts[run_end] += 1;
+                self.end_runs.push((run_end as u16, idx, idx + 1));
+            }
+
+            if !has_single {
+                let single_str = &reading[self.offsets[begin]..self.offsets[single_end]];
+                let adj = if has_history {
+                    history.cost_adjustment(single_str, single_str)
+                } else {
+                    0
+                };
+                let mut wcost = opts.unknown_cost + adj;
+                if add_prefix {
+                    wcost += dict.prefix_penalty(opts.unknown_id);
+                }
+                if apply_penalties && single_end == len {
+                    wcost += dict.suffix_penalty(opts.unknown_id);
+                }
+                let idx = self.nodes.len() as u32;
+                self.nodes.push(FastNode {
+                    begin: begin as u16,
+                    end: single_end as u16,
+                    lid: opts.unknown_id,
+                    rid: opts.unknown_id,
+                    wcost,
+                    source_tail: FAST_NODE_UNKNOWN,
+                });
+                self.homophone_head.push(u32::MAX);
+                self.end_counts[single_end] += 1;
+                self.end_runs.push((single_end as u16, idx, idx + 1));
+            }
+        }
+        self.begin_offsets.push(self.nodes.len() as u32);
+        self.prefix_group_offsets.push(self.prefix_groups.len() as u32);
+        self.finalize_end_csr_from_runs(len);
+    }
+
+    /// Builds a fresh `FastLattice` using the current rayon pool for start positions.
+    pub fn build_parallel(
+        dict: &Dictionary,
+        reading: &str,
+        opts: &LatticeOptions,
+        history: &UserHistory,
+    ) -> Self {
+        let mut chars = Vec::new();
+        let mut offsets = Vec::new();
+        for (byte_idx, ch) in reading.char_indices() {
+            offsets.push(byte_idx);
+            chars.push(ch);
+        }
+        offsets.push(reading.len());
+        let len = chars.len();
+        let apply_penalties = opts.boundary_penalties && dict.has_penalties();
+        let has_history = !history.is_empty();
+
+        let per_pos: Vec<Vec<FastNode>> = (0..len)
+            .into_par_iter()
+            .with_min_len(4)
+            .map(|begin| {
+                let mut out = Vec::new();
+                let mut scratch_surface = String::new();
+                let ch = chars[begin];
+                if ch.is_ascii_digit() {
+                    if begin == 0 || !chars[begin - 1].is_ascii_digit() {
+                        let mut run = 1;
+                        while begin + run < len && chars[begin + run].is_ascii_digit() {
+                            run += 1;
+                        }
+                        let end = begin + run;
+                        let mut wcost = opts.number_cost;
+                        if apply_penalties {
+                            if begin == 0 {
+                                wcost += dict.prefix_penalty(opts.number_id);
+                            }
+                            if end == len {
+                                wcost += dict.suffix_penalty(opts.number_id);
+                            }
+                        }
+                        out.push(FastNode {
+                            begin: begin as u16,
+                            end: end as u16,
+                            lid: opts.number_id,
+                            rid: opts.number_id,
+                            wcost,
+                            source_tail: FAST_NODE_NUMBER,
+                        });
+                    }
+                    return out;
+                }
+
+                let rest = &reading[offsets[begin]..];
+                let mut cur_end = begin;
+                dict.for_each_prefix_group(rest, |byte_len, first| {
+                    let target_byte = offsets[begin] + byte_len;
+                    while offsets[cur_end] < target_byte {
+                        cur_end += 1;
+                    }
+                    let end = cur_end;
+                    let key = &rest[..byte_len];
+                    dict.for_each_group_entry(first, |entry| {
+                        let penalty = if entry.lid == opts.number_id
+                            && dict.entry_surface_has_ascii_digit(key, entry.tail)
+                        {
+                            opts.arabic_entry_penalty
+                        } else {
+                            0
+                        };
+                        let adj = if has_history {
+                            scratch_surface.clear();
+                            dict.push_entry_surface(key, entry.tail, &mut scratch_surface);
+                            history.cost_adjustment(key, &scratch_surface)
+                        } else {
+                            0
+                        };
+                        let mut wcost = i32::from(entry.cost) + penalty + adj;
+                        if apply_penalties {
+                            if begin == 0 {
+                                wcost += dict.prefix_penalty(entry.lid);
+                            }
+                            if end == len {
+                                wcost += dict.suffix_penalty(entry.rid);
+                            }
+                        }
+                        out.push(FastNode {
+                            begin: begin as u16,
+                            end: end as u16,
+                            lid: entry.lid,
+                            rid: entry.rid,
+                            wcost,
+                            source_tail: entry.tail & 0x7FFF_FFFF,
+                        });
+                    });
+                });
+
+                let first_script = unknown_script(ch);
+                if first_script != 0 {
+                    let mut run = 1;
+                    while begin + run < len && unknown_script(chars[begin + run]) == first_script {
+                        run += 1;
+                    }
+                    if run > 1 {
+                        let run_end = begin + run;
+                        let exists = out
+                            .iter()
+                            .any(|n| n.end as usize == run_end && n.is_reading_surface());
+                        if !exists {
+                            let mut wcost = opts.unknown_run_cost;
+                            if apply_penalties {
+                                if begin == 0 {
+                                    wcost += dict.prefix_penalty(opts.unknown_id);
+                                }
+                                if run_end == len {
+                                    wcost += dict.suffix_penalty(opts.unknown_id);
+                                }
+                            }
+                            out.push(FastNode {
+                                begin: begin as u16,
+                                end: run_end as u16,
+                                lid: opts.unknown_id,
+                                rid: opts.unknown_id,
+                                wcost,
+                                source_tail: FAST_NODE_UNKNOWN,
+                            });
+                        }
+                    }
+                }
+
+                let single_end = begin + 1;
+                let single_str = &reading[offsets[begin]..offsets[single_end]];
+                let exists = out
+                    .iter()
+                    .any(|n| n.end as usize == single_end && n.is_reading_surface());
+                if !exists {
+                    let adj = if has_history {
+                        history.cost_adjustment(single_str, single_str)
+                    } else {
+                        0
+                    };
+                    let mut wcost = opts.unknown_cost + adj;
+                    if apply_penalties {
+                        if begin == 0 {
+                            wcost += dict.prefix_penalty(opts.unknown_id);
+                        }
+                        if single_end == len {
+                            wcost += dict.suffix_penalty(opts.unknown_id);
+                        }
+                    }
+                    out.push(FastNode {
+                        begin: begin as u16,
+                        end: single_end as u16,
+                        lid: opts.unknown_id,
+                        rid: opts.unknown_id,
+                        wcost,
+                        source_tail: FAST_NODE_UNKNOWN,
+                    });
+                }
+                out
+            })
+            .collect();
+
+        let total_nodes: usize = per_pos.iter().map(Vec::len).sum();
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let mut begin_offsets = Vec::with_capacity(len + 1);
+        let mut end_counts = vec![0u32; len + 1];
+        for pos_nodes in per_pos {
+            begin_offsets.push(nodes.len() as u32);
+            for n in pos_nodes {
+                end_counts[n.end as usize] += 1;
+                nodes.push(n);
+            }
+        }
+        begin_offsets.push(nodes.len() as u32);
+
+        let max_pos = dict
+            .pos_count()
+            .max(dict.connection_size())
+            .max(opts.unknown_id as usize + 1)
+            .max(opts.number_id as usize + 1);
+        let homophone_head = vec![u32::MAX; nodes.len()];
+        let mut fl = FastLattice {
+            offsets,
+            chars,
+            nodes,
+            homophone_head,
+            homophones: Vec::new(),
+            pair_table: Vec::new(),
+            local_tail: Vec::new(),
+            cur_pair_stamp: 0,
+            begin_offsets,
+            end_offsets: Vec::new(),
+            end_data: Vec::new(),
+            end_rids: Vec::new(),
+            end_counts,
+            end_runs: Vec::new(),
+            prefix_groups: Vec::new(),
+            prefix_group_offsets: Vec::new(),
+            scratch_surface: String::new(),
+            max_pos,
+        };
+        fl.finalize_end_csr(len);
+        fl
+    }
+
+    fn finalize_end_csr_from_runs(&mut self, len: usize) {
+        self.end_offsets.clear();
+        self.end_offsets.reserve(len + 2);
+        let mut acc = 0u32;
+        for pos in 0..=len {
+            self.end_offsets.push(acc);
+            acc += self.end_counts[pos];
+        }
+        self.end_offsets.push(acc);
+        if self.end_data.len() < acc as usize {
+            self.end_data.resize(acc as usize, 0);
+            self.end_rids.resize(acc as usize, 0);
+        }
+        self.end_counts.copy_from_slice(&self.end_offsets[..=len]);
+        for &(end, start_idx, end_idx) in &self.end_runs {
+            let e = end as usize;
+            let p = self.end_counts[e] as usize;
+            let count = (end_idx - start_idx) as usize;
+            let dst_idx = &mut self.end_data[p..p + count];
+            let dst_rid = &mut self.end_rids[p..p + count];
+            let src_nodes = &self.nodes[start_idx as usize..end_idx as usize];
+            for (offset, ((idx_slot, rid_slot), node)) in dst_idx
+                .iter_mut()
+                .zip(dst_rid.iter_mut())
+                .zip(src_nodes.iter())
+                .enumerate()
+            {
+                *idx_slot = start_idx + offset as u32;
+                *rid_slot = node.rid;
+            }
+            self.end_counts[e] = (p + count) as u32;
+        }
+    }
+
+    fn finalize_end_csr(&mut self, len: usize) {
+        self.end_offsets.clear();
+        self.end_offsets.reserve(len + 2);
+        let mut acc = 0u32;
+        for pos in 0..=len {
+            self.end_offsets.push(acc);
+            acc += self.end_counts[pos];
+        }
+        self.end_offsets.push(acc);
+        if self.end_data.len() < acc as usize {
+            self.end_data.resize(acc as usize, 0);
+            self.end_rids.resize(acc as usize, 0);
+        }
+        self.end_counts.copy_from_slice(&self.end_offsets[..=len]);
+        for (idx, n) in self.nodes.iter().enumerate() {
+            let e = n.end as usize;
+            let p = self.end_counts[e] as usize;
+            self.end_data[p] = idx as u32;
+            self.end_rids[p] = n.rid;
+            self.end_counts[e] = (p + 1) as u32;
+        }
+    }
+}
+
+#[inline]
+fn unknown_script(c: char) -> u8 {
+    if crate::kana::is_katakana(c) {
+        1
+    } else if c.is_ascii_alphabetic() {
+        2
+    } else {
+        0
+    }
+}
 
 /// Where a lattice node came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,127 +1,73 @@
 //! Kana, width, and Japanese numeral conversions.
 
+#[inline]
+fn hiragana_char_to_katakana(c: char) -> char {
+    match c {
+        '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+        '\u{309D}' => '\u{30FD}',
+        '\u{309E}' => '\u{30FE}',
+        _ => c,
+    }
+}
+
 /// ひらがな（U+3041..=U+3096）を +0x60 してカタカナに。ゝ(U+309D)→ヽ(U+30FD)、ゞ(U+309E)→ヾ(U+30FE)。他はそのまま。
 pub fn hiragana_to_katakana(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
-            '\u{309D}' => '\u{30FD}',
-            '\u{309E}' => '\u{30FE}',
-            _ => c,
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(hiragana_char_to_katakana(c));
+    }
+    out
 }
 
 /// カタカナ（U+30A1..=U+30F6）を -0x60 してひらがなに。ヽ→ゝ、ヾ→ゞ。他はそのまま。
 pub fn katakana_to_hiragana(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(match c {
             '\u{30A1}'..='\u{30F6}' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
             '\u{30FD}' => '\u{309D}',
             '\u{30FE}' => '\u{309E}',
             _ => c,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
+/// Direct lookup table for `U+30A1..=U+30F4` ('ァ'..='ヴ') to halfwidth katakana.
+const KATAKANA_HW_TABLE: [&str; 84] = [
+    "ｧ", "ｱ", "ｨ", "ｲ", "ｩ", "ｳ", "ｪ", "ｴ", "ｫ", "ｵ", // ァ..オ (30A1..30AA)
+    "ｶ", "ｶﾞ", "ｷ", "ｷﾞ", "ｸ", "ｸﾞ", "ｹ", "ｹﾞ", "ｺ", "ｺﾞ", // カ..ゴ (30AB..30B4)
+    "ｻ", "ｻﾞ", "ｼ", "ｼﾞ", "ｽ", "ｽﾞ", "ｾ", "ｾﾞ", "ｿ", "ｿﾞ", // サ..ゾ (30B5..30BE)
+    "ﾀ", "ﾀﾞ", "ﾁ", "ﾁﾞ", "ｯ", "ﾂ", "ﾂﾞ", "ﾃ", "ﾃﾞ", "ﾄ", "ﾄﾞ", // タ..ド (30BF..30C9)
+    "ﾅ", "ﾆ", "ﾇ", "ﾈ", "ﾉ", // ナ..ノ (30CA..30CE)
+    "ﾊ", "ﾊﾞ", "ﾊﾟ", "ﾋ", "ﾋﾞ", "ﾋﾟ", "ﾌ", "ﾌﾞ", "ﾌﾟ", "ﾍ", "ﾍﾞ", "ﾍﾟ", "ﾎ", "ﾎﾞ", "ﾎﾟ", // ハ..ポ (30CF..30DD)
+    "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", // マ..モ (30DE..30E2)
+    "ｬ", "ﾔ", "ｭ", "ﾕ", "ｮ", "ﾖ", // ャ..ヨ (30E3..30E8)
+    "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", // ラ..ロ (30E9..30ED)
+    "", "ﾜ", "", "", "ｦ", "ﾝ", "ｳﾞ", // ヮ ワ ヰ ヱ ヲ ン ヴ (30EE..30F4)
+];
+
+#[inline]
 fn katakana_char_to_halfwidth(c: char) -> Option<&'static str> {
-    let hw = match c {
-        'ア' => "ｱ",
-        'イ' => "ｲ",
-        'ウ' => "ｳ",
-        'エ' => "ｴ",
-        'オ' => "ｵ",
-        'ァ' => "ｧ",
-        'ィ' => "ｨ",
-        'ゥ' => "ｩ",
-        'ェ' => "ｪ",
-        'ォ' => "ｫ",
-        'カ' => "ｶ",
-        'キ' => "ｷ",
-        'ク' => "ｸ",
-        'ケ' => "ｹ",
-        'コ' => "ｺ",
-        'サ' => "ｻ",
-        'シ' => "ｼ",
-        'ス' => "ｽ",
-        'セ' => "ｾ",
-        'ソ' => "ｿ",
-        'タ' => "ﾀ",
-        'チ' => "ﾁ",
-        'ツ' => "ﾂ",
-        'テ' => "ﾃ",
-        'ト' => "ﾄ",
-        'ッ' => "ｯ",
-        'ナ' => "ﾅ",
-        'ニ' => "ﾆ",
-        'ヌ' => "ﾇ",
-        'ネ' => "ﾈ",
-        'ノ' => "ﾉ",
-        'ハ' => "ﾊ",
-        'ヒ' => "ﾋ",
-        'フ' => "ﾌ",
-        'ヘ' => "ﾍ",
-        'ホ' => "ﾎ",
-        'マ' => "ﾏ",
-        'ミ' => "ﾐ",
-        'ム' => "ﾑ",
-        'メ' => "ﾒ",
-        'モ' => "ﾓ",
-        'ヤ' => "ﾔ",
-        'ユ' => "ﾕ",
-        'ヨ' => "ﾖ",
-        'ャ' => "ｬ",
-        'ュ' => "ｭ",
-        'ョ' => "ｮ",
-        'ラ' => "ﾗ",
-        'リ' => "ﾘ",
-        'ル' => "ﾙ",
-        'レ' => "ﾚ",
-        'ロ' => "ﾛ",
-        'ワ' => "ﾜ",
-        'ヲ' => "ｦ",
-        'ン' => "ﾝ",
-        'ー' => "ｰ",
-        '。' => "｡",
-        '、' => "､",
-        '「' => "｢",
-        '」' => "｣",
-        '・' => "･",
-        'ガ' => "ｶﾞ",
-        'ギ' => "ｷﾞ",
-        'グ' => "ｸﾞ",
-        'ゲ' => "ｹﾞ",
-        'ゴ' => "ｺﾞ",
-        'ザ' => "ｻﾞ",
-        'ジ' => "ｼﾞ",
-        'ズ' => "ｽﾞ",
-        'ゼ' => "ｾﾞ",
-        'ゾ' => "ｿﾞ",
-        'ダ' => "ﾀﾞ",
-        'ヂ' => "ﾁﾞ",
-        'ヅ' => "ﾂﾞ",
-        'デ' => "ﾃﾞ",
-        'ド' => "ﾄﾞ",
-        'バ' => "ﾊﾞ",
-        'ビ' => "ﾋﾞ",
-        'ブ' => "ﾌﾞ",
-        'ベ' => "ﾍﾞ",
-        'ボ' => "ﾎﾞ",
-        'ヴ' => "ｳﾞ",
-        'パ' => "ﾊﾟ",
-        'ピ' => "ﾋﾟ",
-        'プ' => "ﾌﾟ",
-        'ペ' => "ﾍﾟ",
-        'ポ' => "ﾎﾟ",
-        _ => return None,
-    };
-    Some(hw)
+    let u = c as u32;
+    if (0x30A1..=0x30F4).contains(&u) {
+        let s = KATAKANA_HW_TABLE[(u - 0x30A1) as usize];
+        return if s.is_empty() { None } else { Some(s) };
+    }
+    match c {
+        'ー' => Some("ｰ"),
+        '。' => Some("｡"),
+        '、' => Some("､"),
+        '「' => Some("｢"),
+        '」' => Some("｣"),
+        '・' => Some("･"),
+        _ => None,
+    }
 }
 
-/// ひらがな・カタカナを半角カタカナに。先に hiragana_to_katakana してから、表で 1 文字ずつ置き換える。表に無い文字はそのまま。
-pub fn to_halfwidth_katakana(s: &str) -> String {
-    let katakana = hiragana_to_katakana(s);
-    let mut out = String::with_capacity(katakana.len());
+#[inline]
+pub(crate) fn push_halfwidth_from_katakana(katakana: &str, out: &mut String) {
+    out.reserve(katakana.len());
     for c in katakana.chars() {
         if let Some(hw) = katakana_char_to_halfwidth(c) {
             out.push_str(hw);
@@ -129,29 +75,87 @@ pub fn to_halfwidth_katakana(s: &str) -> String {
             out.push(c);
         }
     }
+}
+
+pub(crate) fn push_halfwidth_katakana(s: &str, out: &mut String) {
+    out.reserve(s.len());
+    for c in s.chars() {
+        let kc = hiragana_char_to_katakana(c);
+        if let Some(hw) = katakana_char_to_halfwidth(kc) {
+            out.push_str(hw);
+        } else {
+            out.push(kc);
+        }
+    }
+}
+
+/// ひらがな・カタカナを半角カタカナに。先に hiragana_to_katakana してから、表で 1 文字ずつ置き換える。表に無い文字はそのまま。
+pub fn to_halfwidth_katakana(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_halfwidth_katakana(s, &mut out);
     out
 }
 
 /// ASCII の '!'..='~' を +0xFEE0 した全角に、' ' を U+3000 に。他はそのまま。
 pub fn to_fullwidth_ascii(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+    let mut out = String::with_capacity(s.len().saturating_mul(3));
+    for c in s.chars() {
+        out.push(match c {
             '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
             ' ' => '\u{3000}',
             _ => c,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 /// to_fullwidth_ascii の逆（U+FF01..=U+FF5E → -0xFEE0、U+3000 → ' '）。
 pub fn to_halfwidth_ascii(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(match c {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
             '\u{3000}' => ' ',
             _ => c,
-        })
-        .collect()
+        });
+    }
+    out
+}
+
+/// Bit 0: contains fullwidth ASCII (`U+FF01..=U+FF5E` or `U+3000`).
+/// Bit 1: contains ASCII digit (`'0'..='9'`).
+#[inline]
+pub(crate) fn scan_number_chars(s: &str) -> u8 {
+    let b = s.as_bytes();
+    let mut flags = 0u8;
+    let mut i = 0;
+    while i < b.len() {
+        let byte = b[i];
+        if byte.wrapping_sub(b'0') < 10 {
+            flags |= 2;
+        } else if byte == 0xEF && i + 2 < b.len() {
+            let b1 = b[i + 1];
+            let b2 = b[i + 2];
+            if (b1 == 0xBC && b2 >= 0x81) || (b1 == 0xBD && b2 <= 0x9E) {
+                flags |= 1;
+                return flags;
+            }
+        } else if byte == 0x80 && i > 0 && b[i - 1] == 0xE3 && i + 1 < b.len() && b[i + 1] == 0x80 {
+            flags |= 1;
+            return flags;
+        }
+        i += 1;
+    }
+    flags
+}
+
+#[inline]
+pub(crate) fn is_kanji_numeral(c: char) -> bool {
+    matches!(
+        c,
+        '〇' | '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'
+            | '千' | '万' | '億' | '兆'
+    )
 }
 
 pub fn is_hiragana(c: char) -> bool {

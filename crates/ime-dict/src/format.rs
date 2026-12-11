@@ -59,6 +59,31 @@ pub struct Token<'a> {
     pub surface: Cow<'a, str>,
 }
 
+/// Entry metadata decoded without allocating its surface string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub index: u32,
+    pub lid: u16,
+    pub rid: u16,
+    pub cost: i16,
+    pub tail: u32,
+}
+
+impl EntryMeta {
+    /// Returns true if the surface is stored in the string pool (not equal to the
+    /// reading or its katakana form).
+    #[inline]
+    pub fn is_stored(self) -> bool {
+        ((self.tail >> 29) & 0x3) == KIND_STORED
+    }
+
+    /// Returns true if the surface equals the reading verbatim.
+    #[inline]
+    pub fn is_reading(self) -> bool {
+        ((self.tail >> 29) & 0x3) == KIND_READING
+    }
+}
+
 /// One reading that is a prefix of the searched input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixMatch {
@@ -120,15 +145,26 @@ const KIND_READING: u32 = 1;
 const KIND_KATAKANA: u32 = 2;
 const LAST_IN_GROUP_BIT: u32 = 1 << 31;
 
+fn hiragana_char_to_katakana(c: char) -> char {
+    match c {
+        '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+        'ゝ' => 'ヽ',
+        'ゞ' => 'ヾ',
+        _ => c,
+    }
+}
+
+fn hiragana_to_katakana_into(s: &str, out: &mut String) {
+    out.reserve(s.len());
+    for c in s.chars() {
+        out.push(hiragana_char_to_katakana(c));
+    }
+}
+
 fn hiragana_to_katakana(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
-            'ゝ' => 'ヽ',
-            'ゞ' => 'ヾ',
-            _ => c,
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    hiragana_to_katakana_into(s, &mut out);
+    out
 }
 
 fn write_varint(buf: &mut Vec<u8>, mut val: usize) {
@@ -160,27 +196,46 @@ fn read_varint(b: &[u8], mut at: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn decode_utf16_surface(pool: &[u8], off: usize) -> String {
-    let Some((unit_count, start)) = read_varint(pool, off) else {
-        return String::new();
+fn utf16_slice(pool: &[u8], off: usize) -> Option<&[[u8; 2]]> {
+    let (unit_count, start) = read_varint(pool, off)?;
+    let byte_len = unit_count.checked_mul(2)?;
+    let end = start.checked_add(byte_len)?;
+    let bytes = pool.get(start..end)?;
+    Some(bytes.as_chunks::<2>().0)
+}
+
+fn decode_utf16_into(pool: &[u8], off: usize, out: &mut String) {
+    let Some(chunks) = utf16_slice(pool, off) else {
+        return;
     };
-    let Some(byte_len) = unit_count.checked_mul(2) else {
-        return String::new();
-    };
-    let Some(end) = start.checked_add(byte_len) else {
-        return String::new();
-    };
-    let Some(bytes) = pool.get(start..end) else {
-        return String::new();
-    };
-    let units = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c));
-    let mut s = String::with_capacity(unit_count);
-    for r in char::decode_utf16(units) {
-        let Ok(ch) = r else {
-            return String::new();
-        };
-        s.push(ch);
+    let start_len = out.len();
+    out.reserve(chunks.len().saturating_mul(3));
+    let mut i = 0;
+    while i < chunks.len() {
+        let u = u16::from_le_bytes(chunks[i]);
+        if !(0xD800..=0xDFFF).contains(&u) {
+            if let Some(ch) = char::from_u32(u32::from(u)) {
+                out.push(ch);
+            }
+            i += 1;
+        } else {
+            // Surrogate pair (rare outside BMP): delegate remaining units to std decoder.
+            let units = chunks[i..].iter().map(|&c| u16::from_le_bytes(c));
+            for r in char::decode_utf16(units) {
+                let Ok(ch) = r else {
+                    out.truncate(start_len);
+                    return;
+                };
+                out.push(ch);
+            }
+            break;
+        }
     }
+}
+
+fn decode_utf16_surface(pool: &[u8], off: usize) -> String {
+    let mut s = String::new();
+    decode_utf16_into(pool, off, &mut s);
     s
 }
 
@@ -267,10 +322,166 @@ fn encode_segb(table: &BoundaryTable) -> Vec<u8> {
     segb
 }
 
+#[inline]
+fn coll_char_hash(c: char) -> usize {
+    ((c as u32).wrapping_mul(0x9E37_79B9) >> 22) as usize
+}
+
+fn build_collocation_first_char_filter(set: &Set<SectionBytes>) -> [u64; 16] {
+    let mut bits = [0u64; 16];
+    let fst = set.as_fst();
+    let root = fst.root();
+    for t0 in root.transitions() {
+        let b0 = t0.inp;
+        if b0 < 0x80 {
+            let h = coll_char_hash(b0 as char);
+            bits[h >> 6] |= 1u64 << (h & 63);
+        } else if (b0 & 0xE0) == 0xC0 {
+            let n1 = fst.node(t0.addr);
+            for t1 in n1.transitions() {
+                if let Ok(s) = std::str::from_utf8(&[b0, t1.inp])
+                    && let Some(c) = s.chars().next()
+                {
+                    let h = coll_char_hash(c);
+                    bits[h >> 6] |= 1u64 << (h & 63);
+                }
+            }
+        } else if (b0 & 0xF0) == 0xE0 {
+            let n1 = fst.node(t0.addr);
+            for t1 in n1.transitions() {
+                let n2 = fst.node(t1.addr);
+                for t2 in n2.transitions() {
+                    if let Ok(s) = std::str::from_utf8(&[b0, t1.inp, t2.inp])
+                        && let Some(c) = s.chars().next()
+                    {
+                        let h = coll_char_hash(c);
+                        bits[h >> 6] |= 1u64 << (h & 63);
+                    }
+                }
+            }
+        } else if (b0 & 0xF8) == 0xF0 {
+            let n1 = fst.node(t0.addr);
+            for t1 in n1.transitions() {
+                let n2 = fst.node(t1.addr);
+                for t2 in n2.transitions() {
+                    let n3 = fst.node(t2.addr);
+                    for t3 in n3.transitions() {
+                        if let Ok(s) = std::str::from_utf8(&[b0, t1.inp, t2.inp, t3.inp])
+                            && let Some(c) = s.chars().next()
+                        {
+                            let h = coll_char_hash(c);
+                            bits[h >> 6] |= 1u64 << (h & 63);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bits
+}
+
+const KANA2_DIM: usize = 96; // U+3040..=U+309F (all hiragana)
+const KANA2_LEN: usize = KANA2_DIM * KANA2_DIM; // 9,216 entries (~108 KiB)
+const KANA2_UNCACHED: u32 = u32::MAX;
+/// No such 2-char prefix. FST address 0 is a real node (a final state with no
+/// transitions), so it cannot double as "dead".
+const KANA2_DEAD: u32 = u32::MAX - 1;
+/// No such 1-char prefix (see [`KANA2_DEAD`]).
+const KANA_DEAD: usize = usize::MAX;
+
+#[derive(Clone, Copy)]
+struct Kana2Entry {
+    /// FST node address after consuming 2 hiragana chars (`KANA2_DEAD` = dead, `KANA2_UNCACHED` = uncached).
+    addr: u32,
+    out: u32,
+    final_first: u32,
+}
+
+/// Reusable per-thread lazy 2-hiragana-char FST jump table (~108 KiB).
+#[derive(Default)]
+pub struct Kana2Cache {
+    engine_id: u64,
+    entries: Vec<Kana2Entry>,
+}
+
+impl Kana2Cache {
+    #[inline]
+    pub fn prepare(&mut self, engine_id: u64) {
+        if self.engine_id != engine_id || self.entries.len() != KANA2_LEN {
+            self.engine_id = engine_id;
+            self.entries.clear();
+            self.entries.resize(
+                KANA2_LEN,
+                Kana2Entry {
+                    addr: KANA2_UNCACHED,
+                    out: 0,
+                    final_first: u32::MAX,
+                },
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KanaRoot {
+    /// FST node address after consuming the 3-byte UTF-8 kana (`KANA_DEAD` = no transition).
+    addr: usize,
+    /// Accumulated FST output along those 3 transitions.
+    out: u64,
+    /// First entry index if this 1-char kana is a final key, else `u32::MAX`.
+    final_first: u32,
+}
+
+fn build_kana_roots(keys: &Map<SectionBytes>) -> Box<[KanaRoot; 192]> {
+    let mut table = Box::new(
+        [KanaRoot {
+            addr: KANA_DEAD,
+            out: 0,
+            final_first: u32::MAX,
+        }; 192],
+    );
+    let fst = keys.as_fst();
+    let root = fst.root();
+    let Some(ti0) = root.find_input(0xE3) else {
+        return table;
+    };
+    let t0 = root.transition(ti0);
+    let n1 = fst.node(t0.addr);
+    let out0 = t0.out;
+    for b1 in 0x81u8..=0x83u8 {
+        let Some(ti1) = n1.find_input(b1) else {
+            continue;
+        };
+        let t1 = n1.transition(ti1);
+        let n2 = fst.node(t1.addr);
+        let out1 = out0.cat(t1.out);
+        let base = ((b1 - 0x81) as usize) * 64;
+        for t2 in n2.transitions() {
+            if (0x80..=0xBF).contains(&t2.inp) {
+                let out2 = out1.cat(t2.out);
+                let n3 = fst.node(t2.addr);
+                let final_first = if n3.is_final() {
+                    out2.cat(n3.final_output()).value() as u32
+                } else {
+                    u32::MAX
+                };
+                table[base + (t2.inp & 0x3F) as usize] = KanaRoot {
+                    addr: t2.addr,
+                    out: out2.value(),
+                    final_first,
+                };
+            }
+        }
+    }
+    table
+}
+
 /// Read-only dictionary over an owned buffer or a memory map.
 pub struct Dictionary {
     data: Arc<Storage>,
     keys: Map<SectionBytes>,
+    /// Precomputed 1-char FST jump table for `U+3040..=U+30FF` (hiragana + katakana + `ー`).
+    kana_roots: Box<[KanaRoot; 192]>,
     posp: Range<usize>,
     entries: Range<usize>,
     strings: Range<usize>,
@@ -281,6 +492,8 @@ pub struct Dictionary {
     /// Class-compressed segmenter rules, when present.
     segb: Option<Segb>,
     collocations: Option<Set<SectionBytes>>,
+    /// 1024-bit Bloom filter over the first `char` of every collocation in `COLL`.
+    coll_first_chars: [u64; 16],
     /// (count, payload range) when the dictionary carries boundary.def penalties.
     bdry: Option<(usize, Range<usize>)>,
 }
@@ -444,12 +657,18 @@ impl Dictionary {
             }
         };
 
+        let coll_first_chars = collocations
+            .as_ref()
+            .map_or([0u64; 16], build_collocation_first_char_filter);
+
         let keys = Map::new(SectionBytes {
             data: Arc::clone(&data),
             range: keys_range,
         })?;
+        let kana_roots = build_kana_roots(&keys);
         Ok(Dictionary {
             keys,
+            kana_roots,
             posp: posp_sec.start + 4..posp_sec.end,
             entries,
             strings,
@@ -459,6 +678,7 @@ impl Dictionary {
             posn_blob: offsets_end..posn_sec.end,
             segb,
             collocations,
+            coll_first_chars,
             bdry,
             data,
         })
@@ -467,6 +687,16 @@ impl Dictionary {
     #[inline]
     fn bytes(&self) -> &[u8] {
         self.data.as_ref().as_ref()
+    }
+
+    #[inline]
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    #[inline]
+    pub fn connection_view(&self) -> &ConnectionView {
+        &self.conn
     }
 
     pub fn entry_count(&self) -> usize {
@@ -492,18 +722,58 @@ impl Dictionary {
         self.collocations.as_ref().map_or(0, |s| s.len())
     }
 
-    /// Whether `left` followed by `right` is a known collocation.
-    pub fn has_collocation(&self, left: &str, right: &str) -> bool {
-        if left.is_empty() || right.is_empty() {
+    /// Fast Bloom pre-check: returns `false` if no collocation in the dictionary starts with `c`.
+    #[inline]
+    pub fn collocation_may_start_with(&self, c: char) -> bool {
+        let h = coll_char_hash(c);
+        (self.coll_first_chars[h >> 6] & (1u64 << (h & 63))) != 0
+    }
+
+    /// Walks the collocation FST along `left` and returns the node address if any
+    /// collocation has `left` as a prefix.
+    #[inline]
+    pub fn collocation_prefix_addr(&self, left: &str) -> Option<u64> {
+        if left.is_empty() {
+            return None;
+        }
+        let set = self.collocations.as_ref()?;
+        let fst = set.as_fst();
+        let mut node = fst.root();
+        for &byte in left.as_bytes() {
+            let ti = node.find_input(byte)?;
+            node = fst.node(node.transition_addr(ti));
+        }
+        Some(node.addr() as u64)
+    }
+
+    /// Continues a collocation lookup from an address returned by [`Self::collocation_prefix_addr`].
+    #[inline]
+    pub fn has_collocation_suffix(&self, prefix_addr: u64, right: &str) -> bool {
+        if right.is_empty() {
             return false;
         }
         let Some(set) = &self.collocations else {
             return false;
         };
-        let mut key = String::with_capacity(left.len() + right.len());
-        key.push_str(left);
-        key.push_str(right);
-        set.contains(key)
+        let fst = set.as_fst();
+        let mut node = fst.node(prefix_addr as usize);
+        for &byte in right.as_bytes() {
+            let Some(ti) = node.find_input(byte) else {
+                return false;
+            };
+            node = fst.node(node.transition_addr(ti));
+        }
+        node.is_final()
+    }
+
+    /// Whether `left` followed by `right` is a known collocation.
+    #[inline]
+    pub fn has_collocation(&self, left: &str, right: &str) -> bool {
+        if left.is_empty() || right.is_empty() {
+            return false;
+        }
+        self.collocation_prefix_addr(left)
+            .is_some_and(|addr| self.has_collocation_suffix(addr, right))
     }
 
     /// Whether the dictionary carries segmenter rules.
@@ -513,6 +783,7 @@ impl Dictionary {
 
     /// Segment boundary between a word with right id `rid` and the next word's `lid`,
     /// or `None` when the dictionary has no segmenter rules.
+    #[inline]
     pub fn is_boundary(&self, rid: u16, lid: u16) -> Option<bool> {
         let segb = self.segb.as_ref()?;
         let (r, l) = (rid as usize, lid as usize);
@@ -528,11 +799,13 @@ impl Dictionary {
     }
 
     /// Whether the dictionary carries boundary.def penalties.
+    #[inline]
     pub fn has_penalties(&self) -> bool {
         self.bdry.is_some()
     }
 
     /// Penalty for a node that begins the conversion (0 if none / out of range).
+    #[inline]
     pub fn prefix_penalty(&self, lid: u16) -> i32 {
         let Some((count, range)) = &self.bdry else {
             return 0;
@@ -545,6 +818,7 @@ impl Dictionary {
     }
 
     /// Penalty for a node that ends the conversion (0 if none / out of range).
+    #[inline]
     pub fn suffix_penalty(&self, rid: u16) -> i32 {
         let Some((count, range)) = &self.bdry else {
             return 0;
@@ -556,10 +830,32 @@ impl Dictionary {
         read_u16(self.bytes(), range.start + (*count + i) * 2) as i32
     }
 
+    #[inline]
     pub fn pos_count(&self) -> usize {
         self.posc.len()
     }
 
+    #[inline]
+    pub fn pos_pair_count(&self) -> usize {
+        self.posp.len() / 4
+    }
+
+    #[inline(always)]
+    pub fn pos_pair_at(&self, pair_idx: u16) -> (u16, u16) {
+        self.pos_pair(pair_idx as usize)
+    }
+
+    /// Raw entry records (`[pair_idx: u16, cost: i16, tail: u32]`) and POS pair table (`[lid: u16, rid: u16]`).
+    #[inline]
+    pub fn entries_and_posp(&self) -> (&[[u8; ENTRY_SIZE]], &[[u8; 4]]) {
+        let b = self.bytes();
+        (
+            b[self.entries.clone()].as_chunks::<ENTRY_SIZE>().0,
+            b[self.posp.clone()].as_chunks::<4>().0,
+        )
+    }
+
+    #[inline]
     pub fn pos_class(&self, id: u16) -> PosClass {
         let i = id as usize;
         if i >= self.posc.len() {
@@ -591,6 +887,7 @@ impl Dictionary {
         })
     }
 
+    #[inline(always)]
     fn pos_pair(&self, idx: usize) -> (u16, u16) {
         let off = idx * 4;
         if off + 4 > self.posp.len() {
@@ -651,6 +948,315 @@ impl Dictionary {
 
     pub fn tokens<'a>(&'a self, reading: &'a str, first: u32, count: u32) -> impl Iterator<Item = Token<'a>> + 'a {
         (first..first.saturating_add(count)).filter_map(move |i| self.token(reading, i))
+    }
+
+    /// Exact lookup returning the first entry index of `reading`'s group.
+    #[inline]
+    pub fn lookup_group(&self, reading: &str) -> Option<u32> {
+        self.keys.get(reading).map(|v| v as u32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_kana2(
+        &self,
+        kr: KanaRoot,
+        b3: u8,
+        b4: u8,
+        b5: u8,
+        slot: &mut Kana2Entry,
+    ) -> Kana2Entry {
+        let fst = self.keys.as_fst();
+        let mut node = fst.node(kr.addr);
+        let mut out = Output::new(kr.out);
+        for byte in [b3, b4, b5] {
+            let Some(ti) = node.find_input(byte) else {
+                let dead = Kana2Entry {
+                    addr: KANA2_DEAD,
+                    out: 0,
+                    final_first: u32::MAX,
+                };
+                *slot = dead;
+                return dead;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+        }
+        let final_first = if node.is_final() {
+            out.cat(node.final_output()).value() as u32
+        } else {
+            u32::MAX
+        };
+        let entry = Kana2Entry {
+            addr: node.addr() as u32,
+            out: out.value() as u32,
+            final_first,
+        };
+        *slot = entry;
+        entry
+    }
+
+    /// Like [`Self::for_each_prefix_group`], accelerated by a lazy 2-hiragana-char jump table.
+    #[inline]
+    pub fn for_each_prefix_group_cached(
+        &self,
+        input: &str,
+        cache: &mut Kana2Cache,
+        mut f: impl FnMut(usize, u32),
+    ) {
+        let fst = self.keys.as_fst();
+        let bytes = input.as_bytes();
+        let (mut node, mut out, start_idx) = if bytes.len() >= 3
+            && bytes[0] == 0xE3
+            && (0x81..=0x83).contains(&bytes[1])
+        {
+            let idx1 = ((bytes[1] - 0x81) as usize) * 64 + ((bytes[2] & 0x3F) as usize);
+            let kr = self.kana_roots[idx1];
+            if kr.addr == KANA_DEAD {
+                return;
+            }
+            if kr.final_first != u32::MAX {
+                f(3, kr.final_first);
+            }
+            if bytes.len() == 3 {
+                return;
+            }
+            if idx1 < KANA2_DIM
+                && bytes.len() >= 6
+                && bytes[3] == 0xE3
+                && (bytes[4] == 0x81 || (bytes[4] == 0x82 && bytes[5] < 0xA0))
+                && cache.entries.len() == KANA2_LEN
+                && self.keys.as_fst().as_bytes().len() < (u32::MAX as usize)
+            {
+                let idx2 = ((bytes[4] - 0x81) as usize) * 64 + ((bytes[5] & 0x3F) as usize);
+                let slot_idx = idx1 * KANA2_DIM + idx2;
+                let mut e = cache.entries[slot_idx];
+                if e.addr == KANA2_UNCACHED {
+                    e = self.fill_kana2(kr, bytes[3], bytes[4], bytes[5], &mut cache.entries[slot_idx]);
+                }
+                if e.addr == KANA2_DEAD {
+                    return;
+                }
+                if e.final_first != u32::MAX {
+                    f(6, e.final_first);
+                }
+                if bytes.len() == 6 {
+                    return;
+                }
+                (fst.node(e.addr as usize), Output::new(u64::from(e.out)), 6usize)
+            } else {
+                (fst.node(kr.addr), Output::new(kr.out), 3usize)
+            }
+        } else {
+            (fst.root(), Output::zero(), 0usize)
+        };
+        for (off, &byte) in bytes[start_idx..].iter().enumerate() {
+            let Some(ti) = node.find_input(byte) else {
+                break;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+            if node.is_final() {
+                let end = start_idx + off + 1;
+                if input.is_char_boundary(end) {
+                    let first = out.cat(node.final_output()).value() as u32;
+                    f(end, first);
+                }
+            }
+        }
+    }
+
+    /// Calls `f(byte_len, first_entry_index)` for each reading that is a prefix of `input`.
+    #[inline]
+    pub fn for_each_prefix_group(&self, input: &str, mut f: impl FnMut(usize, u32)) {
+        let fst = self.keys.as_fst();
+        let bytes = input.as_bytes();
+        let (mut node, mut out, start_idx) = if bytes.len() >= 3
+            && bytes[0] == 0xE3
+            && (0x81..=0x83).contains(&bytes[1])
+        {
+            let idx = ((bytes[1] - 0x81) as usize) * 64 + ((bytes[2] & 0x3F) as usize);
+            let kr = self.kana_roots[idx];
+            if kr.addr == KANA_DEAD {
+                return;
+            }
+            if kr.final_first != u32::MAX {
+                f(3, kr.final_first);
+            }
+            if bytes.len() == 3 {
+                return;
+            }
+            (fst.node(kr.addr), Output::new(kr.out), 3usize)
+        } else {
+            (fst.root(), Output::zero(), 0usize)
+        };
+        for (off, &byte) in bytes[start_idx..].iter().enumerate() {
+            let Some(ti) = node.find_input(byte) else {
+                break;
+            };
+            let t = node.transition(ti);
+            out = out.cat(t.out);
+            node = fst.node(t.addr);
+            if node.is_final() {
+                let end = start_idx + off + 1;
+                if input.is_char_boundary(end) {
+                    let first = out.cat(node.final_output()).value() as u32;
+                    f(end, first);
+                }
+            }
+        }
+    }
+
+    /// Iterates raw `(pair_idx, cost, tail)` in the group starting at `first` without reading `POSP`.
+    #[inline]
+    pub fn for_each_group_raw(&self, first: u32, mut f: impl FnMut(u16, i16, u32)) {
+        let b = self.bytes();
+        let start_byte = (first as usize).saturating_mul(ENTRY_SIZE);
+        let entries_slice = &b[self.entries.clone()];
+        if start_byte >= entries_slice.len() {
+            return;
+        }
+        for chunk in entries_slice[start_byte..].as_chunks::<ENTRY_SIZE>().0 {
+            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]);
+            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
+            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            f(pair_idx, cost, tail);
+            if tail & LAST_IN_GROUP_BIT != 0 {
+                break;
+            }
+        }
+    }
+
+    /// Iterates `(cost, tail)` for `KIND_STORED` entries in the group starting at `first` without reading `POSP`.
+    #[inline]
+    pub fn for_each_group_stored(&self, first: u32, mut f: impl FnMut(i16, u32)) {
+        let b = self.bytes();
+        let start_byte = (first as usize).saturating_mul(ENTRY_SIZE);
+        let entries_slice = &b[self.entries.clone()];
+        if start_byte >= entries_slice.len() {
+            return;
+        }
+        for chunk in entries_slice[start_byte..].as_chunks::<ENTRY_SIZE>().0 {
+            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            if ((tail >> 29) & 0x3) == KIND_STORED {
+                let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
+                f(cost, tail);
+            }
+            if tail & LAST_IN_GROUP_BIT != 0 {
+                break;
+            }
+        }
+    }
+
+    /// Iterates entries in the group starting at `first` without decoding their surfaces.
+    #[inline]
+    pub fn for_each_group_entry(&self, first: u32, mut f: impl FnMut(EntryMeta)) {
+        let b = self.bytes();
+        let start_byte = (first as usize).saturating_mul(ENTRY_SIZE);
+        let entries_slice = &b[self.entries.clone()];
+        if start_byte >= entries_slice.len() {
+            return;
+        }
+        let posp_chunks = b[self.posp.clone()].as_chunks::<4>().0;
+        for (idx, chunk) in (first..).zip(entries_slice[start_byte..].as_chunks::<ENTRY_SIZE>().0) {
+            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
+            let (lid, rid) = if let Some(p) = posp_chunks.get(pair_idx) {
+                (
+                    u16::from_le_bytes([p[0], p[1]]),
+                    u16::from_le_bytes([p[2], p[3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
+            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            f(EntryMeta {
+                index: idx,
+                lid,
+                rid,
+                cost,
+                tail,
+            });
+            if tail & LAST_IN_GROUP_BIT != 0 {
+                break;
+            }
+        }
+    }
+
+    /// Appends the decoded surface of an entry (given its `reading` and `tail`) to `out`.
+    #[inline]
+    pub fn push_entry_surface(&self, reading: &str, tail: u32, out: &mut String) {
+        let kind = (tail >> 29) & 0x3;
+        match kind {
+            KIND_STORED => {
+                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
+                let pool = &self.bytes()[self.strings.clone()];
+                decode_utf16_into(pool, off, out);
+            }
+            KIND_READING => out.push_str(reading),
+            KIND_KATAKANA => hiragana_to_katakana_into(reading, out),
+            _ => {}
+        }
+    }
+
+    /// Checks whether an entry's surface equals `target` without allocating.
+    #[inline]
+    pub fn entry_surface_eq(&self, reading: &str, tail: u32, target: &str) -> bool {
+        let kind = (tail >> 29) & 0x3;
+        match kind {
+            KIND_READING => reading == target,
+            KIND_KATAKANA => {
+                let mut a = reading.chars().map(hiragana_char_to_katakana);
+                let mut b = target.chars();
+                loop {
+                    match (a.next(), b.next()) {
+                        (Some(ca), Some(cb)) if ca == cb => continue,
+                        (None, None) => return true,
+                        _ => return false,
+                    }
+                }
+            }
+            KIND_STORED => {
+                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
+                let pool = &self.bytes()[self.strings.clone()];
+                let Some(chunks) = utf16_slice(pool, off) else {
+                    return target.is_empty();
+                };
+                let mut a = char::decode_utf16(chunks.iter().map(|&c| u16::from_le_bytes(c)));
+                let mut b = target.chars();
+                loop {
+                    match (a.next(), b.next()) {
+                        (Some(Ok(ca)), Some(cb)) if ca == cb => continue,
+                        (None, None) => return true,
+                        _ => return false,
+                    }
+                }
+            }
+            _ => target.is_empty(),
+        }
+    }
+
+    /// Checks whether an entry's surface contains any ASCII digit (`'0'..='9'`) without allocating.
+    #[inline]
+    pub fn entry_surface_has_ascii_digit(&self, reading: &str, tail: u32) -> bool {
+        let kind = (tail >> 29) & 0x3;
+        match kind {
+            KIND_READING | KIND_KATAKANA => reading.bytes().any(|b| b.is_ascii_digit()),
+            KIND_STORED => {
+                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
+                let pool = &self.bytes()[self.strings.clone()];
+                let Some(chunks) = utf16_slice(pool, off) else {
+                    return false;
+                };
+                chunks.iter().any(|&c| {
+                    let u = u16::from_le_bytes(c);
+                    (b'0' as u16..=b'9' as u16).contains(&u)
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Exact lookup of a reading. Tokens are sorted by cost ascending.
@@ -1016,6 +1622,33 @@ mod tests {
             })
             .collect();
         assert_eq!(first_surfaces, vec!["点", "天気"]);
+    }
+
+    /// The kana jump tables must agree with a plain FST walk, including keys that end
+    /// at a leaf node (FST address 0), such as "いい" and "です" in the test data.
+    #[test]
+    fn prefix_groups_agree_with_fst_walk() {
+        let dict = subset();
+        let mut cache = Kana2Cache::default();
+        cache.prepare(1);
+        for input in ["いいてんき", "です", "でしょう", "はい", "きょうは", "てんきです", "ぬ", "ア"] {
+            let want: Vec<(usize, u32)> = dict
+                .common_prefix_search(input)
+                .iter()
+                .map(|m| (m.len, m.first))
+                .collect();
+            let mut plain = Vec::new();
+            dict.for_each_prefix_group(input, |len, first| plain.push((len, first)));
+            // Twice, so the second walk reads the 2-char slots the first one filled.
+            for pass in 0..2 {
+                let mut cached = Vec::new();
+                dict.for_each_prefix_group_cached(input, &mut cache, |len, first| {
+                    cached.push((len, first))
+                });
+                assert_eq!(cached, want, "{input} pass {pass}");
+            }
+            assert_eq!(plain, want, "{input}");
+        }
     }
 
     #[test]
