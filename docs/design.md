@@ -40,13 +40,19 @@ LLM／AI 推論は使わない。
 1 ファイルを mmap し、セクションごとにゼロコピーで読む。数値はすべてリトルエンディアン。
 
 ```
-Header:  magic "RMZCDIC\0" (8) | version u32 | section_count u32
+Header:  magic "RMZCDIC\0" (8) | version u32 (=3) | section_count u32
 Section table: section_count × { tag [u8;4] | offset u64 | len u64 }   （各セクションは 8 バイト境界に揃える）
 Sections:
-  "KEYS" fst::Map   読み(UTF-8) → (first_entry_index << 32) | entry_count
-  "ENTR" [Entry]    12 バイト固定長: lid u16 | rid u16 | cost i16 | surface_len u16 | surface_off u32
-  "STRS" UTF-8      表層形の文字列プール
-  "CONN" size u32 | i16[size*size]   cost(prev.rid, next.lid) = data[prev.rid * size + next.lid]
+  "KEYS" fst::Map   読み(UTF-8) → その読みの先頭エントリの番号（単調増加なので FST が小さい）
+  "POSP" count u32 | (lid u16, rid u16)[count]   (lid, rid) の組（Mozc 辞書で 11,286 組）
+  "ENTR" [Entry]    8 バイト固定長: pos_pair u16 | cost i16 | tail u32
+                    tail = 表層の位置 (29 bit) | 種類 (2 bit: 文字列 / 読みと同じ / 読みのカタカナ) | 読みグループの末尾 (1 bit)
+  "STRS" 文字列プール（重複なし）: LEB128 の UTF-16 単位数 + UTF-16LE。読み・カタカナと同じ表層は持たない
+  "CONN" 圧縮した連接表: 行ごとの最頻値 + 例外セルのビットマップ（u64）+ ワード単位の累積数 + 例外値
+         cost = bit が 0 なら default[rid]、1 なら values[row_start[rid] + rank + popcount]（O(1)）
+  "SEGB" 文節境界: rid / lid ごとのクラス番号 + クラス × クラスのビット（Mozc で 40 × 31 クラス）
+  "BDRY" boundary.def の PREFIX / SUFFIX ペナルティ（品詞 ID ごとの u16）
+  "COLL" fst::Set   コロケーション
   "POSC" count u32 | u8[count]       品詞 ID → PosClass（id.def から導出）
   "POSN" count u32 | u32[count+1] オフセット | UTF-8   品詞名
 ```
@@ -126,17 +132,30 @@ Mozc OSS の値は、現行の Mozc を実際にビルドして同じケース�
 
 | | Mozc OSS | ReMozc |
 |---|---|---|
-| 経過時間 | 3.1〜3.2 秒（1 回あたり約 255 µs） | 1.8〜2.0 秒（約 150 µs） |
-| CPU 時間 | 3.1 秒 | 1.7〜1.8 秒 |
-| 実行命令数 | 670 億 | 461 億 |
-| 最大常駐メモリ | 36 MB | 55 MB |
-| データファイル | 18.9 MB | 53 MB |
+| 経過時間 | 3.1〜3.2 秒（1 回あたり約 255 µs） | 2.2〜2.4 秒（約 185 µs） |
+| CPU 時間 | 3.1 秒 | 2.1 秒 |
+| 実行命令数 | 670 億 | 530 億 |
+| 最大常駐メモリ | 36 MB | 36 MB |
+| データファイル | 18.9 MB | 27.3 MB（26.0 MiB） |
 
-- 上の値は reading_correction まで取り込んだ時点（精度 78.5%）のもの。以前の表（1.56 秒、380 億命令）は、
+辞書の圧縮の経過（同じベンチ）:
+
+| 時点 | 辞書 | 最大常駐メモリ | 実行命令数 |
+|---|---|---|---|
+| 圧縮前（形式 v1） | 53 MB | 55 MB | 461 億 |
+| 連接表を圧縮 | 42.2 MiB | 48 MB | 504 億（境界チェックを外す前は 638 億） |
+| KEYS / ENTR / STRS を圧縮 | 29.5 MiB | 38 MB | 506 億 |
+| STRS を UTF-16、SEGB をクラス化（形式 v3） | 26.0 MiB | 36 MB | 530 億 |
+
+最大常駐メモリの大半は mmap した辞書のページ（読み出し専用で、OS が必要に応じて捨てられる）。
+評価セットを 1 回通したときのプロセス専用メモリ（`peak memory footprint`）は ReMozc 5.2 MB、Mozc 7.6 MB。
+
+- 上の値は辞書形式 v3、精度 78.5% の時点のもの。以前の表（1.56 秒、380 億命令）は、
   スクリプトが `CARGO_TARGET_DIR` を見ずに古いバイナリを測っていた可能性がある（修正済み）。
 - 速度と CPU 負荷は約 1.7 倍よい。ただし Mozc は絵文字・記号・予測など、ReMozc にまだ無い処理もしているので、機能が揃うと差は縮む可能性がある。
-- メモリとデータサイズは Mozc が小さい。Mozc は辞書を LOUDS トライで圧縮し、連接表も最頻値で圧縮している。
-  ReMozc の連接表は 2672×2672×2 バイト（14 MB）、エントリは 1 件 12 バイトで、どちらも無圧縮。
+- データファイルはまだ Mozc が小さい（Mozc は読みと表層を LOUDS トライで圧縮している）。
+  残りの大きいセクションは KEYS 8.1 MB、ENTR 9.8 MB、STRS 6.2 MB。
+- 圧縮で命令数は約 15% 増えた（連接表のビット演算と UTF-16 の復号）。それでも Mozc より約 2 割少ない。
 
 負荷: 入力が短いと並列化の利得はなく、CPU 時間だけが増えていた（既定の 15 スレッドで 1 スレッドの約 4.7 倍）。
 エンジン専用の小さなスレッドプール（既定 4）を持ち、24 文字以上の入力だけを並列化するようにした。
