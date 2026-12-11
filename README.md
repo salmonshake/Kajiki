@@ -23,7 +23,9 @@ cargo test --workspace
 # Mozc の OSS 辞書を取得してコンパイル（data/mozc/ は .gitignore 済み）
 git clone --depth 1 --filter=blob:none --sparse https://github.com/google/mozc data/mozc/repo
 git -C data/mozc/repo sparse-checkout set src/data/dictionary_oss src/data/rules
-cargo run --release -p ime-dictc -- build --mozc-dir data/mozc/repo/src/data/dictionary_oss -o data/mozc/remozc.dic
+cargo run --release -p ime-dictc -- build --mozc-dir data/mozc/repo/src/data/dictionary_oss \
+    --cost-deltas data/tuning/word_deltas.tsv --conn-deltas data/tuning/conn_deltas.tsv \
+    --lex-bigrams data/tuning/lex_bigrams.tsv -o data/mozc/remozc.dic
 
 # 変換してみる
 cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouhaiitenkidesu
@@ -31,6 +33,9 @@ cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouha
 # Mozc の回帰テストセット（evaluation.tsv）で精度と速度を測る
 cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
+
+# 普段使いの文 100 本で測る（Tatoeba の学習には使っていない）
+cargo run --release -p ime-core --example eval_sentences -- data/mozc/remozc.dic data/eval/everyday_modern.tsv
 
 # 現行の Mozc OSS と速度・負荷・精度を比べる（Mozc のビルドに bazelisk が必要。手順はスクリプト冒頭）
 scripts/bench_vs_mozc.sh
@@ -46,3 +51,6 @@ scripts/install.sh            # 取り除くときは scripts/install.sh --remov
 ## ライセンス
 
 コードは BSD-3-Clause。Mozc の辞書データは Mozc のライセンス（`src/data/dictionary_oss/README.txt`）に従う。リポジトリには Mozc のデータを含めない。
+
+変換の補正表（`data/tuning/`）は [Tatoeba](https://tatoeba.org/) の日本語の例文（CC-BY 2.0 FR）から作った統計で、
+補正表を組み込んだ辞書（ReMozc.app に入るもの）を配布するときは Tatoeba の帰属表示が要る。出典と作り直し方は `data/tuning/ATTRIBUTION.md`。
