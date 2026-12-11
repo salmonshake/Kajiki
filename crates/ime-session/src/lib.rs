@@ -19,12 +19,20 @@ pub enum Key {
     ShiftRight,
     Eisu,
     Kana,
+    Tab,
 }
+
+const MIN_PREDICT_CHARS: usize = 2;
+const PREDICT_LIMIT: usize = 5;
 
 /// What the session needs from the conversion engine (a fake in tests).
 pub trait Converter {
     fn convert(&self, reading: &str) -> Conversion;
     fn learn(&self, candidate: &Candidate);
+    /// Completions of a partly typed reading, best first. Default: none.
+    fn predict(&self, _prefix: &str, _limit: usize) -> Vec<Candidate> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +65,12 @@ pub struct CandidateView {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionView {
+    pub items: Vec<Candidate>,
+    pub selected: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Response {
     /// false: the key was not consumed and the client should handle it.
@@ -69,12 +83,15 @@ pub struct Response {
     pub candidates: Option<CandidateView>,
     /// Set when the input mode changed on this key.
     pub mode_changed: Option<Mode>,
+    /// Predictions for the text being typed (composing only).
+    pub predictions: Option<PredictionView>,
 }
 
 pub struct Session<C: Converter> {
     converter: C,
     mode: Mode,
     state: State,
+    prediction: Option<PredictionView>,
 }
 
 enum State {
@@ -103,6 +120,10 @@ impl Converter for Engine {
     fn learn(&self, candidate: &Candidate) {
         self.learn(candidate);
     }
+
+    fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
+        self.predict(prefix, limit)
+    }
 }
 
 impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
@@ -112,6 +133,10 @@ impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
 
     fn learn(&self, candidate: &Candidate) {
         (**self).learn(candidate);
+    }
+
+    fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
+        (**self).predict(prefix, limit)
     }
 }
 
@@ -147,6 +172,7 @@ impl<C: Converter> Session<C> {
             converter,
             mode: Mode::Hiragana,
             state: State::Empty,
+            prediction: None,
         }
     }
 
@@ -182,43 +208,19 @@ impl<C: Converter> Session<C> {
                     let mut composer = Composer::new();
                     composer.push(c);
                     self.state = State::Composing(composer);
+                    self.update_prediction();
                     self.respond(true, None)
                 }
                 _ => self.respond(false, None),
             },
-            State::Composing(composer) => match key {
-                Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
-                    composer.push(c);
-                    self.respond(true, None)
-                }
-                Key::Backspace => {
-                    composer.backspace();
-                    if composer.is_empty() {
-                        self.state = State::Empty;
-                    }
-                    self.respond(true, None)
-                }
-                Key::Escape => {
-                    self.state = State::Empty;
-                    self.respond(true, None)
-                }
-                Key::Enter => {
-                    let committed = composer.finish();
-                    self.state = State::Empty;
-                    self.respond(true, Some(committed))
-                }
-                Key::Space | Key::Down => {
-                    let reading = composer.finish();
-                    self.start_conversion(reading)
-                }
-                _ => self.respond(true, None),
-            },
+            State::Composing(_) => self.handle_composing(key),
             State::Converting(_) => self.handle_converting(key),
         }
     }
 
     /// Commits whatever is pending (the client lost focus). Learns converted candidates.
     pub fn commit_all(&mut self) -> Option<String> {
+        self.prediction = None;
         match std::mem::replace(&mut self.state, State::Empty) {
             State::Empty => None,
             State::Composing(mut composer) => Some(composer.finish()),
@@ -264,6 +266,116 @@ impl<C: Converter> Session<C> {
             let commit = self.commit_all();
             Some(self.respond(true, commit))
         }
+    }
+
+    fn handle_composing(&mut self, key: Key) -> Response {
+        match key {
+            Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                if let State::Composing(composer) = &mut self.state {
+                    composer.push(c);
+                }
+                self.update_prediction();
+                self.respond(true, None)
+            }
+            Key::Backspace => {
+                let empty = if let State::Composing(composer) = &mut self.state {
+                    composer.backspace();
+                    composer.is_empty()
+                } else {
+                    true
+                };
+                if empty {
+                    self.state = State::Empty;
+                    self.prediction = None;
+                } else {
+                    self.update_prediction();
+                }
+                self.respond(true, None)
+            }
+            Key::Tab => {
+                if let Some(pred) = &mut self.prediction {
+                    let next = match pred.selected {
+                        None => 0,
+                        Some(i) => (i + 1) % pred.items.len(),
+                    };
+                    pred.selected = Some(next);
+                }
+                self.respond(true, None)
+            }
+            Key::Up => {
+                if let Some(pred) = &mut self.prediction {
+                    pred.selected = match pred.selected {
+                        None | Some(0) => None,
+                        Some(i) => Some(i - 1),
+                    };
+                }
+                self.respond(true, None)
+            }
+            Key::Escape => {
+                if let Some(pred) = &mut self.prediction
+                    && pred.selected.is_some()
+                {
+                    pred.selected = None;
+                    return self.respond(true, None);
+                }
+                self.state = State::Empty;
+                self.prediction = None;
+                self.respond(true, None)
+            }
+            Key::Enter => {
+                let picked = self
+                    .prediction
+                    .as_ref()
+                    .and_then(|p| p.selected.and_then(|i| p.items.get(i)))
+                    .cloned();
+                if let Some(cand) = picked {
+                    self.converter.learn(&cand);
+                    self.state = State::Empty;
+                    self.prediction = None;
+                    self.respond(true, Some(cand.surface))
+                } else {
+                    let State::Composing(mut composer) =
+                        std::mem::replace(&mut self.state, State::Empty)
+                    else {
+                        unreachable!();
+                    };
+                    let committed = composer.finish();
+                    self.prediction = None;
+                    self.respond(true, Some(committed))
+                }
+            }
+            Key::Space | Key::Down => {
+                let State::Composing(mut composer) =
+                    std::mem::replace(&mut self.state, State::Empty)
+                else {
+                    unreachable!();
+                };
+                let reading = composer.finish();
+                self.start_conversion(reading)
+            }
+            _ => self.respond(true, None),
+        }
+    }
+
+    fn update_prediction(&mut self) {
+        let State::Composing(composer) = &self.state else {
+            self.prediction = None;
+            return;
+        };
+        let reading = composer.peek_finished();
+        if reading.chars().count() < MIN_PREDICT_CHARS {
+            self.prediction = None;
+            return;
+        }
+        let items = self.converter.predict(&reading, PREDICT_LIMIT);
+        self.prediction = if items.is_empty() {
+            None
+        } else {
+            Some(PredictionView {
+                items,
+                selected: None,
+            })
+        };
     }
 
     fn handle_converting(&mut self, key: Key) -> Response {
@@ -437,6 +549,7 @@ impl<C: Converter> Session<C> {
     }
 
     fn start_conversion(&mut self, reading: String) -> Response {
+        self.prediction = None;
         let conversion = self.converter.convert(&reading);
         let segments = Self::segs_from(conversion, &reading);
         self.state = State::Converting(Converting {
@@ -451,12 +564,27 @@ impl<C: Converter> Session<C> {
     fn preedit(&self) -> Preedit {
         match &self.state {
             State::Empty => Preedit::default(),
-            State::Composing(composer) => Preedit {
-                parts: vec![PreeditPart {
-                    text: composer.preedit(),
-                    style: SegmentStyle::Input,
-                }],
-            },
+            State::Composing(composer) => {
+                if let Some(cand) = self
+                    .prediction
+                    .as_ref()
+                    .and_then(|p| p.selected.and_then(|i| p.items.get(i)))
+                {
+                    Preedit {
+                        parts: vec![PreeditPart {
+                            text: cand.surface.clone(),
+                            style: SegmentStyle::Focused,
+                        }],
+                    }
+                } else {
+                    Preedit {
+                        parts: vec![PreeditPart {
+                            text: composer.preedit(),
+                            style: SegmentStyle::Input,
+                        }],
+                    }
+                }
+            }
             State::Converting(conv) => {
                 let parts = conv
                     .segments
@@ -494,12 +622,18 @@ impl<C: Converter> Session<C> {
     }
 
     fn respond(&self, handled: bool, commit: Option<String>) -> Response {
+        let predictions = if matches!(self.state, State::Composing(_)) {
+            self.prediction.clone()
+        } else {
+            None
+        };
         Response {
             handled,
             commit,
             preedit: self.preedit(),
             candidates: self.candidate_view(),
             mode_changed: None,
+            predictions,
         }
     }
 }

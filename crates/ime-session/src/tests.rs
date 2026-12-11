@@ -5,6 +5,7 @@ use super::*;
 
 pub(crate) struct Fake {
     table: HashMap<String, Conversion>,
+    pred: HashMap<String, Vec<String>>,
     pub(crate) learned: RefCell<Vec<String>>,
 }
 
@@ -15,6 +16,19 @@ impl Converter for Fake {
 
     fn learn(&self, c: &Candidate) {
         self.learned.borrow_mut().push(c.surface.clone());
+    }
+
+    fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
+        self.pred
+            .get(prefix)
+            .map(|surfaces| {
+                surfaces
+                    .iter()
+                    .take(limit)
+                    .map(|s| Candidate::new(s, prefix, 0, CandidateSource::Conversion))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -76,8 +90,15 @@ pub(crate) fn fake() -> Fake {
     add("にのる", &[("にのる", &["に乗る", "に載る"])]);
     add("きし", &[("きし", &["岸", "騎士"])]);
     add("ゃにのる", &[("ゃにのる", &["ゃに乗る"])]);
+    let mut pred = HashMap::new();
+    pred.insert(
+        "きし".to_string(),
+        vec!["記者会見".to_string(), "岸辺".to_string()],
+    );
+    pred.insert("きしゃ".to_string(), vec!["記者会見".to_string()]);
     Fake {
         table,
+        pred,
         learned: RefCell::new(Vec::new()),
     }
 }
@@ -548,4 +569,116 @@ fn eisu_in_direct_reports_mode() {
     assert!(resp.handled);
     assert_eq!(resp.mode_changed, Some(Mode::Direct));
     assert_eq!(resp.commit, None);
+}
+
+#[test]
+fn predictions_appear_from_two_chars() {
+    let mut s = Session::new(fake());
+    let resp1 = type_str(&mut s, "ki");
+    assert!(resp1.predictions.is_none());
+
+    let resp2 = type_str(&mut s, "shi");
+    let pred = resp2.predictions.expect("predictions should appear");
+    let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["記者会見", "岸辺"]);
+    assert_eq!(pred.selected, None);
+    assert_eq!(resp2.preedit.text(), "きし");
+}
+
+#[test]
+fn tab_cycles_predictions() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+
+    let resp1 = s.handle(Key::Tab);
+    assert!(resp1.handled);
+    assert_eq!(resp1.predictions.as_ref().unwrap().selected, Some(0));
+    assert_eq!(
+        resp1.preedit.parts,
+        vec![PreeditPart {
+            text: "記者会見".to_string(),
+            style: SegmentStyle::Focused,
+        }]
+    );
+
+    let resp2 = s.handle(Key::Tab);
+    assert_eq!(resp2.predictions.as_ref().unwrap().selected, Some(1));
+
+    let resp3 = s.handle(Key::Tab);
+    assert_eq!(resp3.predictions.as_ref().unwrap().selected, Some(0));
+}
+
+#[test]
+fn up_steps_back_to_input() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    s.handle(Key::Tab);
+    let resp = s.handle(Key::Up);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, None);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![PreeditPart {
+            text: "きし".to_string(),
+            style: SegmentStyle::Input,
+        }]
+    );
+}
+
+#[test]
+fn enter_commits_prediction_and_learns() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    let resp = press(&mut s, &[Key::Tab, Key::Enter]);
+    assert_eq!(resp.commit, Some("記者会見".to_string()));
+    assert_eq!(*s.converter.learned.borrow(), vec!["記者会見"]);
+    assert!(resp.preedit.is_empty());
+    assert!(resp.predictions.is_none());
+}
+
+#[test]
+fn escape_unselects_then_discards() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    let resp1 = press(&mut s, &[Key::Tab, Key::Escape]);
+    assert_eq!(resp1.predictions.as_ref().unwrap().selected, None);
+    assert_eq!(resp1.preedit.text(), "きし");
+
+    let resp2 = s.handle(Key::Escape);
+    assert!(resp2.preedit.is_empty());
+}
+
+#[test]
+fn typing_refreshes_predictions() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    s.handle(Key::Tab);
+    let resp = type_str(&mut s, "xya");
+    let pred = resp.predictions.expect("predictions should refresh");
+    assert_eq!(pred.selected, None);
+    let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["記者会見"]);
+}
+
+#[test]
+fn space_still_converts() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = s.handle(Key::Space);
+    assert!(resp.predictions.is_none());
+    assert_eq!(resp.preedit.text(), "記者");
+}
+
+#[test]
+fn tab_on_empty_passes_through() {
+    let mut s = Session::new(fake());
+    let resp = s.handle(Key::Tab);
+    assert!(!resp.handled);
+}
+
+#[test]
+fn enter_without_selection_commits_kana() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("きし".to_string()));
 }
