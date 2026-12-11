@@ -14,3 +14,4 @@
 - 検証コマンド: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
 - テストの方針: 描画はテストしない。`model.rs`（ページ送り・端での折り返しの有無・1〜9 選択・`3/27`）、`placement.rs`（4 方向の端、反転とずらしの同時発生）、`strings.rs`（言語判定、全注釈に英日の文言がある）、`theme.rs`（主要な文字色と背景のコントラスト比 4.5:1 以上を計算で確かめる）を単体テストする。
 - 制約: 依存の追加なし。`unsafe` なし。ネットワークなし。ウィンドウの移動 API は gpui 0.3 に無いので、位置は開くときの `WindowBounds` で決める（移動は後で指揮役が実装する）。
+- 参考ファイルの場所（必ず読む）: gpui 0.3.0 の API は `context/repo/private/tmp/claude-501/s/804018331418/scratchpad/gpui-ref/` の `api-excerpts.rs`（WindowOptions・WindowKind・WindowAppearance・open_window・Window・shape_line・TextRun・LineLayout）、`styled.rs`（スタイルのメソッド一覧）、`hello_world.rs`・`list_example.rs`（使い方の例）。ime-core の型は `context/repo/crates/ime-core/src/candidate.rs`。`Engine::open` は `Result<Engine, EngineError>` を返し、`convert(&self, reading: &str) -> Conversion`（`&self` なので `mut` は不要）。ここに無い API は使わない。
