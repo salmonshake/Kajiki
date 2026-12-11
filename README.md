@@ -2,13 +2,19 @@
 
 macOS (Apple Silicon) 向けの日本語 IME を Rust で作るプロジェクト。Mozc の OSS 辞書データを使い、変換エンジン・UI・OS 統合は新しく設計する。設計は [docs/design.md](docs/design.md)。
 
-## 現状（フェーズ 1: 辞書コンパイラ＋変換コア）
+## 現状（フェーズ 3: macOS の入力ソースとして動く）
 
 | クレート | 内容 |
 |---|---|
-| `crates/ime-dict` | Mozc ソース（`dictionary*.txt`・`connection_single_column.txt`・`id.def`・`segmenter.def`）のパーサ、バイナリ辞書のビルダ、mmap リーダ |
+| `crates/ime-dict` | Mozc ソースのパーサ、バイナリ辞書（形式 v5、9.46 MiB）のビルダ、mmap リーダ |
 | `crates/ime-dictc` | 辞書コンパイラ CLI |
 | `crates/ime-core` | ローマ字→かな、並列ラティス構築、Viterbi＋A* N-best、文節分割、リライタ、学習、`Engine` |
+| `crates/ime-session` | 入力の状態機械（入力中・変換中・文節の移動と伸縮・候補の選択・英数/かな） |
+| `crates/ime-protocol` | IME 本体と UI ヘルパーの間のメッセージ（長さ付き JSON） |
+| `crates/ime-ui` | GPUI の候補ウィンドウ・入力モード HUD・予測候補と、UI ヘルパー `remozc-candidates` |
+| `crates/ime-bridge` | InputMethodKit のサーバ（ReMozc.app の実行ファイル） |
+
+まだ無いもの: 候補のクリックでの選択（UI からは届くが反映していない）、予測候補の表示、入力中の HUD 以外の設定画面。
 
 ## 使い方
 
@@ -30,7 +36,14 @@ cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
 
 # 現行の Mozc OSS と速度・負荷・精度を比べる（Mozc のビルドに bazelisk が必要。手順はスクリプト冒頭）
 scripts/bench_vs_mozc.sh
+
+# 入力ソースとして使う: ReMozc.app を作って ~/Library/Input Methods に入れる
+scripts/bundle.sh
+scripts/install.sh            # 取り除くときは scripts/install.sh --remove
 ```
+
+`install.sh` のあと、システム設定を ⌘Q で終了して開き直し、「キーボード」→「入力ソース」→「編集…」→「＋」→「日本語」から ReMozc を追加する。
+（追加と削除はシステム設定からしかできない。入力ソースの有効一覧は macOS が保護していて、スクリプトや TIS の API からは書き換えられない。）
 
 ## ライセンス
 

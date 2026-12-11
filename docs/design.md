@@ -124,6 +124,22 @@ Sections:
   `InputMethodConnectionName`・`InputMethodServerControllerClass`・`ComponentInputModeDict`（`tsInputModeListKey`）・`LSBackgroundOnly`・`TISIntendedLanguage`。
   バンドル ID には `.inputmethod.` を含める。ad-hoc 署名して `~/Library/Input Methods/` に置き、システム設定の「入力ソース」で追加する。
 
+### インストールでつまずいた点（2026-12-11、実機）
+
+- **入力ソースの一覧に出ない（1）**: ビルド用フォルダの `ReMozc.app`（同じバンドル ID）が LaunchServices に登録されていると、
+  `~/Library/Input Methods` のほうが一覧に出ない。`install.sh` は、ビルド用のコピーの登録を外し（`lsregister -u`）、
+  インストール先を登録する（`lsregister -f`）。
+- **入力ソースの一覧に出ない（2）**: システム設定の「キーボード」画面は、入れた入力ソースの一覧を
+  `$(getconf DARWIN_USER_CACHE_DIR)com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le.kbdx` に持ち、新しく入れたものに気づかない。
+  `install.sh` はこのキャッシュを消す。システム設定は開き直す。
+- **有効化はユーザーが行う**: 有効なサードパーティ入力ソースの一覧（`com.apple.inputsources` の `AppleEnabledThirdPartyInputSources`）は
+  `com.apple.macl` で保護され、`defaults` でも `TISEnableInputSource` でも変えられない（後者はエラーを返さずに無視される）。
+- **中身を消すと外せなくなる**: 有効にしたまま `.app` を消すと、システム設定で灰色になり「−」で外せない。
+  一度戻して外してから消す（`install.sh --remove` の前に、システム設定から外しておく）。
+- **候補ウィンドウを出す画面**: GPUI の `PlatformDisplay::bounds` は画面ごとの原点 0 から測った値なので、カーソルがどの画面にあるか判別できない。
+  画面の範囲は NSScreen から全画面共通の座標で取る（上下に並べたモニターで、上の画面の下端の候補が下の画面に出ていた）。
+- 候補ウィンドウは最初の Space で開く（Mozc は 2 回目。実際に使って 1 回目で開くほうにした）。
+
 ### フェーズ 3 に入る前の検証（2026-12-11、試作はリポジトリに入れていない）
 
 | 確かめたこと | 結果 |
