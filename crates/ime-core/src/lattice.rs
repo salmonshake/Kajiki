@@ -345,7 +345,7 @@ impl FastLattice {
         self.prefix_groups.clear();
         self.prefix_group_offsets.clear();
         self.prefix_group_offsets.reserve(len + 1);
-        let (entries_chunks, posp_chunks) = dict.entries_and_posp();
+        let (entries, posp_chunks) = dict.entries_and_posp();
         let pair_count = posp_chunks.len().max(1);
         self.max_pos = dict
             .pos_count()
@@ -429,12 +429,9 @@ impl FastLattice {
                 let p_stamp_hi = u32::from(p_stamp) << 17;
                 self.local_tail.clear();
                 let start_idx = first as usize;
-                if start_idx < entries_chunks.len() {
+                if start_idx < entries.len() {
                     if !has_history && !add_prefix && !add_suffix {
-                        for chunk in &entries_chunks[start_idx..] {
-                            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]);
-                            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
-                            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                        for (pair_idx, cost, tail) in entries.group(start_idx) {
                             if check_reading && ((tail >> 29) & 0x3) == 1 {
                                 if check_single {
                                     has_single = true;
@@ -519,10 +516,7 @@ impl FastLattice {
                             }
                         }
                     } else {
-                        for chunk in &entries_chunks[start_idx..] {
-                            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]);
-                            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
-                            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                        for (pair_idx, cost, tail) in entries.group(start_idx) {
                             if check_reading && ((tail >> 29) & 0x3) == 1 {
                                 if check_single {
                                     has_single = true;

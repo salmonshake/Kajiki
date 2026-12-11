@@ -6,8 +6,16 @@
 //! - sections, each aligned to 8 bytes:
 //!   KEYS fst::Map reading -> first_entry_index
 //!   POSP count u32 | count x (lid u16 | rid u16)
-//!   ENTR [pos_pair u16 | cost i16 | tail u32] (8 bytes each; off:29 | kind:2 | last:1)
-//!   STRS deduplicated UTF-16 string pool (LEB128 varint code-unit len + little-endian u16 units)
+//!   ENTR count u32 | record_size u8 | pair_bits u8 | cost_bits u8 | off_bits u8 | cost_bias i32 |
+//!   reserved u32 | count x record | 8 zero bytes. A record is a little-endian bit field,
+//!   low bits first: last:1 | code:4 | off | pair | cost - cost_bias. `code` < 14 is a stored
+//!   surface with that many reading-suffix chars, 14 the reading, 15 its katakana.
+//!   [`Dictionary`] hands out a 32-bit tail `off:25 | sfx:4 | kind:2 | last:1`.
+//!   STRS one_byte_codes u32 | code_count u32 | u32[code_count] chars (most frequent first) |
+//!   deduplicated string pool (LEB128 varint byte len + codes). Code `i` is one byte
+//!   when `i < one_byte_codes`, else two bytes `one_byte_codes + (hi << 8 | lo)`
+//!   with `hi = byte0 - one_byte_codes`. A stored surface is its pool string followed
+//!   by the last `sfx` chars of the reading, so 書く / 書き / 書け share 書.
 //!   CONN compressed connection matrix (see `connection.rs`)
 //!   POSC count u32 | u8[count] (PosClass)
 //!   POSN count u32 | u32[count + 1] offsets | UTF-8 blob
@@ -30,8 +38,7 @@ use crate::pos::PosClass;
 use crate::segmenter::BoundaryTable;
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
-pub const VERSION: u32 = 3;
-pub const ENTRY_SIZE: usize = 8;
+pub const VERSION: u32 = 4;
 
 const TAG_KEYS: [u8; 4] = *b"KEYS";
 const TAG_POSP: [u8; 4] = *b"POSP";
@@ -139,7 +146,13 @@ fn format_err(msg: impl Into<String>) -> DictError {
     DictError::Format(msg.into())
 }
 
-const MAX_STR_OFFSET: usize = (1 << 29) - 1;
+const MAX_STR_OFFSET: usize = (1 << 25) - 1;
+const SFX_SHIFT: u32 = 25;
+const MAX_SFX: usize = 13;
+const CODE_READING: u64 = 14;
+const CODE_KATAKANA: u64 = 15;
+const ENTR_HEADER: usize = 16;
+const ENTR_PAD: usize = 8;
 const KIND_STORED: u32 = 0;
 const KIND_READING: u32 = 1;
 const KIND_KATAKANA: u32 = 2;
@@ -196,48 +209,266 @@ fn read_varint(b: &[u8], mut at: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn utf16_slice(pool: &[u8], off: usize) -> Option<&[[u8; 2]]> {
-    let (unit_count, start) = read_varint(pool, off)?;
-    let byte_len = unit_count.checked_mul(2)?;
-    let end = start.checked_add(byte_len)?;
-    let bytes = pool.get(start..end)?;
-    Some(bytes.as_chunks::<2>().0)
+/// The string pool of a dictionary: frequency-ordered char codes and the code strings.
+#[derive(Clone, Copy)]
+struct Pool<'a> {
+    one_byte: usize,
+    codes: &'a [u8],
+    bytes: &'a [u8],
 }
 
-fn decode_utf16_into(pool: &[u8], off: usize, out: &mut String) {
-    let Some(chunks) = utf16_slice(pool, off) else {
-        return;
-    };
-    let start_len = out.len();
-    out.reserve(chunks.len().saturating_mul(3));
-    let mut i = 0;
-    while i < chunks.len() {
-        let u = u16::from_le_bytes(chunks[i]);
-        if !(0xD800..=0xDFFF).contains(&u) {
-            if let Some(ch) = char::from_u32(u32::from(u)) {
-                out.push(ch);
-            }
-            i += 1;
-        } else {
-            // Surrogate pair (rare outside BMP): delegate remaining units to std decoder.
-            let units = chunks[i..].iter().map(|&c| u16::from_le_bytes(c));
-            for r in char::decode_utf16(units) {
-                let Ok(ch) = r else {
-                    out.truncate(start_len);
-                    return;
-                };
-                out.push(ch);
-            }
-            break;
+impl<'a> Pool<'a> {
+    /// Chars of the pool string at `off` (empty if `off` is out of range).
+    #[inline]
+    fn chars(self, off: usize) -> PoolChars<'a> {
+        let body = read_varint(self.bytes, off)
+            .and_then(|(len, start)| self.bytes.get(start..start.checked_add(len)?))
+            .unwrap_or(&[]);
+        PoolChars { pool: self, body, at: 0 }
+    }
+
+    #[inline]
+    fn code_char(self, code: usize) -> char {
+        match self.codes.get(code * 4..code * 4 + 4) {
+            Some(b) => char::from_u32(u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or('\u{FFFD}'),
+            None => '\u{FFFD}',
         }
     }
 }
 
-fn decode_utf16_surface(pool: &[u8], off: usize) -> String {
-    let mut s = String::new();
-    decode_utf16_into(pool, off, &mut s);
-    s
+struct PoolChars<'a> {
+    pool: Pool<'a>,
+    body: &'a [u8],
+    at: usize,
 }
+
+impl Iterator for PoolChars<'_> {
+    type Item = char;
+
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        let &b0 = self.body.get(self.at)?;
+        let b0 = b0 as usize;
+        if b0 < self.pool.one_byte {
+            self.at += 1;
+            return Some(self.pool.code_char(b0));
+        }
+        let lo = *self.body.get(self.at + 1)? as usize;
+        self.at += 2;
+        Some(self.pool.code_char(self.pool.one_byte + ((b0 - self.pool.one_byte) << 8 | lo)))
+    }
+}
+
+/// Packs `(pair_idx, cost, code, pool offset, last)` records into an ENTR section.
+fn pack_entries(records: &[(u16, i16, u64, u64, bool)], pair_count: usize) -> Result<Vec<u8>> {
+    let cost_bias = records.iter().map(|r| i32::from(r.1)).min().unwrap_or(0);
+    let cost_max = records.iter().map(|r| (i32::from(r.1) - cost_bias) as u64).max().unwrap_or(0);
+    let off_max = records.iter().map(|r| r.3).max().unwrap_or(0);
+    let pair_bits = bits_for(pair_count.saturating_sub(1) as u64);
+    let cost_bits = bits_for(cost_max);
+    let off_bits = bits_for(off_max);
+    if off_bits > 25 {
+        return Err(format_err("string pool too large"));
+    }
+    let bits = 5 + off_bits + pair_bits + cost_bits;
+    let size = bits.div_ceil(8) as usize;
+    if size > 8 {
+        return Err(format_err("entry record wider than 64 bits"));
+    }
+    let mut out = Vec::with_capacity(ENTR_HEADER + records.len() * size + ENTR_PAD);
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[size as u8, pair_bits as u8, cost_bits as u8, off_bits as u8]);
+    out.extend_from_slice(&cost_bias.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for &(pair, cost, code, off, last) in records {
+        let w = u64::from(last)
+            | (code << 1)
+            | (off << 5)
+            | (u64::from(pair) << (5 + off_bits))
+            | (((i32::from(cost) - cost_bias) as u64) << (5 + off_bits + pair_bits));
+        out.extend_from_slice(&w.to_le_bytes()[..size]);
+    }
+    out.extend_from_slice(&[0; ENTR_PAD]);
+    Ok(out)
+}
+
+/// Builds the char code table for `heads`: most frequent chars first, as many one-byte
+/// codes as fit. Returns `(one_byte_codes, chars)`.
+fn build_char_codes<'s>(heads: impl Iterator<Item = &'s str>) -> Result<(usize, Vec<char>)> {
+    let mut freq: HashMap<char, u64> = HashMap::new();
+    for h in heads {
+        for c in h.chars() {
+            *freq.entry(c).or_default() += 1;
+        }
+    }
+    let mut chars: Vec<(char, u64)> = freq.into_iter().collect();
+    chars.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let n = chars.len();
+    let one_byte = (0..=256usize)
+        .rev()
+        .find(|&k| k + (256 - k) * 256 >= n)
+        .ok_or_else(|| format_err("too many distinct chars in surfaces"))?;
+    Ok((one_byte, chars.into_iter().map(|(c, _)| c).collect()))
+}
+
+fn encode_pool_string(out: &mut Vec<u8>, s: &str, code_of: &HashMap<char, usize>, one_byte: usize) {
+    let mut body = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let code = code_of[&c];
+        if code < one_byte {
+            body.push(code as u8);
+        } else {
+            let rest = code - one_byte;
+            body.push((one_byte + (rest >> 8)) as u8);
+            body.push((rest & 0xFF) as u8);
+        }
+    }
+    write_varint(out, body.len());
+    out.extend_from_slice(&body);
+}
+
+/// Field widths of the packed entry records, read once at load.
+#[derive(Clone, Copy, Default)]
+struct EntryLayout {
+    count: usize,
+    size: usize,
+    off_bits: u32,
+    pair_bits: u32,
+    cost_bits: u32,
+    cost_bias: i32,
+}
+
+/// Bit-packed entry records (see the module docs).
+#[derive(Clone, Copy)]
+pub struct EntryTable<'a> {
+    records: &'a [u8],
+    count: usize,
+    size: usize,
+    off_bits: u32,
+    pair_bits: u32,
+    cost_bits: u32,
+    cost_bias: i32,
+}
+
+impl EntryLayout {
+    /// Parses the ENTR header of `section` and checks its size.
+    fn parse(section: &[u8]) -> Result<Self> {
+        if section.len() < ENTR_HEADER {
+            return Err(format_err("entry section size"));
+        }
+        let count = read_u32(section, 0) as usize;
+        let (size, pair_bits, cost_bits, off_bits) =
+            (section[4] as usize, u32::from(section[5]), u32::from(section[6]), u32::from(section[7]));
+        let cost_bias = read_u32(section, 8) as i32;
+        let bits = 5 + off_bits + pair_bits + cost_bits;
+        if !(1..=8).contains(&size)
+            || bits > (size * 8) as u32
+            || off_bits > 25
+            || pair_bits > 16
+            || cost_bits > 16
+            || count.checked_mul(size).and_then(|n| n.checked_add(ENTR_HEADER + ENTR_PAD)) != Some(section.len())
+        {
+            return Err(format_err("entry section size"));
+        }
+        Ok(EntryLayout {
+            count,
+            size,
+            off_bits,
+            pair_bits,
+            cost_bits,
+            cost_bias,
+        })
+    }
+}
+
+impl<'a> EntryTable<'a> {
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// `(pair_idx, cost, tail)` of record `i`, or `None` past the end.
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<(u16, i16, u32)> {
+        if i >= self.count {
+            return None;
+        }
+        let at = i * self.size;
+        let w = u64::from_le_bytes(self.records.get(at..at + 8)?.try_into().ok()?);
+        let mask = |bits: u32| (1u64 << bits) - 1;
+        let last = (w & 1) as u32;
+        let code = (w >> 1) & 0xF;
+        let off = ((w >> 5) & mask(self.off_bits)) as u32;
+        let pair = ((w >> (5 + self.off_bits)) & mask(self.pair_bits)) as u16;
+        let cost = ((w >> (5 + self.off_bits + self.pair_bits)) & mask(self.cost_bits)) as i32 + self.cost_bias;
+        let (kind, sfx) = match code {
+            CODE_READING => (KIND_READING, 0),
+            CODE_KATAKANA => (KIND_KATAKANA, 0),
+            n => (KIND_STORED, n as u32),
+        };
+        let tail = off | (sfx << SFX_SHIFT) | (kind << 29) | (last << 31);
+        Some((pair, cost as i16, tail))
+    }
+
+    /// Records from `first` through the last one of its group.
+    #[inline]
+    pub fn group(self, first: usize) -> impl Iterator<Item = (u16, i16, u32)> + 'a {
+        let mut i = first;
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let r = self.get(i)?;
+            i += 1;
+            done = r.2 & LAST_IN_GROUP_BIT != 0;
+            Some(r)
+        })
+    }
+}
+
+fn bits_for(max: u64) -> u32 {
+    64 - max.leading_zeros()
+}
+
+/// Pool offset of a stored surface.
+#[inline]
+fn str_off(tail: u32) -> usize {
+    (tail & (MAX_STR_OFFSET as u32)) as usize
+}
+
+/// The reading suffix a stored surface ends with (the last `sfx` chars of `reading`).
+#[inline]
+fn reading_suffix(reading: &str, tail: u32) -> &str {
+    let n = ((tail >> SFX_SHIFT) & 0xF) as usize;
+    if n == 0 {
+        return "";
+    }
+    match reading.char_indices().rev().nth(n - 1) {
+        Some((i, _)) => &reading[i..],
+        None => reading,
+    }
+}
+
+/// Number of trailing chars `surface` and `reading` share, at most [`MAX_SFX`], keeping
+/// at least one char of `surface` for the pool.
+fn shared_suffix_chars(surface: &str, reading: &str) -> usize {
+    let n = surface
+        .chars()
+        .rev()
+        .zip(reading.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    n.min(MAX_SFX).min(surface.chars().count().saturating_sub(1))
+}
+
+
 
 struct Segb {
     size: usize,
@@ -484,7 +715,10 @@ pub struct Dictionary {
     kana_roots: Box<[KanaRoot; 192]>,
     posp: Range<usize>,
     entries: Range<usize>,
+    entry_layout: EntryLayout,
     strings: Range<usize>,
+    str_codes: Range<usize>,
+    str_one_byte: usize,
     conn: ConnectionView,
     posc: Range<usize>,
     posn_offsets: Range<usize>,
@@ -554,7 +788,7 @@ impl Dictionary {
         let keys_range = get(TAG_KEYS)?;
         let posp_sec = get(TAG_POSP)?;
         let entries = get(TAG_ENTR)?;
-        let strings = get(TAG_STRS)?;
+        let strs_sec = get(TAG_STRS)?;
         let conn_sec = get(TAG_CONN)?;
         let posc_sec = get(TAG_POSC)?;
         let posn_sec = get(TAG_POSN)?;
@@ -567,9 +801,31 @@ impl Dictionary {
         if posp_expected != Some(posp_sec.len()) {
             return Err(format_err("pos pair section size"));
         }
-        if entries.len() % ENTRY_SIZE != 0 {
-            return Err(format_err("entry section size"));
+        let entry_layout = EntryLayout::parse(&b[entries.clone()])?;
+        let entries = entries.start + ENTR_HEADER..entries.end;
+        if strs_sec.len() < 8 {
+            return Err(format_err("string section size"));
         }
+        let str_one_byte = read_u32(b, strs_sec.start) as usize;
+        let code_count = read_u32(b, strs_sec.start + 4) as usize;
+        let codes_end = code_count
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(strs_sec.start + 8))
+            .filter(|&e| e <= strs_sec.end)
+            .ok_or_else(|| format_err("string code table size"))?;
+        if str_one_byte > 256 {
+            return Err(format_err("string code table size"));
+        }
+        let str_codes = strs_sec.start + 8..codes_end;
+        if b[str_codes.clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|c| char::from_u32(u32::from_le_bytes(*c)).is_none())
+        {
+            return Err(format_err("invalid char in string code table"));
+        }
+        let strings = codes_end..strs_sec.end;
         let conn = ConnectionView::parse(b, conn_sec)?;
         let conn_size = conn.size();
         if posc_sec.len() < 4 {
@@ -671,7 +927,10 @@ impl Dictionary {
             kana_roots,
             posp: posp_sec.start + 4..posp_sec.end,
             entries,
+            entry_layout,
             strings,
+            str_codes,
+            str_one_byte,
             conn,
             posc: posc_sec.start + 4..posc_sec.end,
             posn_offsets: posn_sec.start + 4..offsets_end,
@@ -689,6 +948,31 @@ impl Dictionary {
         self.data.as_ref().as_ref()
     }
 
+    /// The packed entry records.
+    #[inline]
+    pub fn entry_table(&self) -> EntryTable<'_> {
+        let l = self.entry_layout;
+        EntryTable {
+            records: &self.bytes()[self.entries.clone()],
+            count: l.count,
+            size: l.size,
+            off_bits: l.off_bits,
+            pair_bits: l.pair_bits,
+            cost_bits: l.cost_bits,
+            cost_bias: l.cost_bias,
+        }
+    }
+
+    #[inline]
+    fn pool(&self) -> Pool<'_> {
+        let b = self.bytes();
+        Pool {
+            one_byte: self.str_one_byte,
+            codes: &b[self.str_codes.clone()],
+            bytes: &b[self.strings.clone()],
+        }
+    }
+
     #[inline]
     pub fn raw_bytes(&self) -> &[u8] {
         self.bytes()
@@ -700,7 +984,7 @@ impl Dictionary {
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entries.len() / ENTRY_SIZE
+        self.entry_table().len()
     }
 
     pub fn key_count(&self) -> usize {
@@ -845,14 +1129,10 @@ impl Dictionary {
         self.pos_pair(pair_idx as usize)
     }
 
-    /// Raw entry records (`[pair_idx: u16, cost: i16, tail: u32]`) and POS pair table (`[lid: u16, rid: u16]`).
+    /// Entry records and the POS pair table (`[lid: u16, rid: u16]`).
     #[inline]
-    pub fn entries_and_posp(&self) -> (&[[u8; ENTRY_SIZE]], &[[u8; 4]]) {
-        let b = self.bytes();
-        (
-            b[self.entries.clone()].as_chunks::<ENTRY_SIZE>().0,
-            b[self.posp.clone()].as_chunks::<4>().0,
-        )
+    pub fn entries_and_posp(&self) -> (EntryTable<'_>, &[[u8; 4]]) {
+        (self.entry_table(), self.bytes()[self.posp.clone()].as_chunks::<4>().0)
     }
 
     #[inline]
@@ -899,39 +1179,18 @@ impl Dictionary {
     }
 
     fn group_count(&self, first: u32) -> u32 {
-        let total = self.entry_count();
-        let b = self.bytes();
-        let mut i = first as usize;
-        let mut count = 0u32;
-        while i < total {
-            let at = self.entries.start + i * ENTRY_SIZE;
-            let tail = read_u32(b, at + 4);
-            count += 1;
-            if tail & LAST_IN_GROUP_BIT != 0 {
-                break;
-            }
-            i += 1;
-        }
-        count
+        self.entry_table().group(first as usize).count() as u32
     }
 
     pub fn token<'a>(&'a self, reading: &'a str, index: u32) -> Option<Token<'a>> {
-        let i = index as usize;
-        if i >= self.entry_count() {
-            return None;
-        }
-        let b = self.bytes();
-        let at = self.entries.start + i * ENTRY_SIZE;
-        let pair_idx = read_u16(b, at) as usize;
-        let (lid, rid) = self.pos_pair(pair_idx);
-        let cost = read_u16(b, at + 2) as i16;
-        let tail = read_u32(b, at + 4);
+        let (pair_idx, cost, tail) = self.entry_table().get(index as usize)?;
+        let (lid, rid) = self.pos_pair(pair_idx as usize);
         let kind = (tail >> 29) & 0x3;
         let surface = match kind {
             KIND_STORED => {
-                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
-                let pool = &b[self.strings.clone()];
-                Cow::Owned(decode_utf16_surface(pool, off))
+                let mut s: String = self.pool().chars(str_off(tail)).collect();
+                s.push_str(reading_suffix(reading, tail));
+                Cow::Owned(s)
             }
             KIND_READING => Cow::Borrowed(reading),
             KIND_KATAKANA => Cow::Owned(hiragana_to_katakana(reading)),
@@ -1112,40 +1371,17 @@ impl Dictionary {
     /// Iterates raw `(pair_idx, cost, tail)` in the group starting at `first` without reading `POSP`.
     #[inline]
     pub fn for_each_group_raw(&self, first: u32, mut f: impl FnMut(u16, i16, u32)) {
-        let b = self.bytes();
-        let start_byte = (first as usize).saturating_mul(ENTRY_SIZE);
-        let entries_slice = &b[self.entries.clone()];
-        if start_byte >= entries_slice.len() {
-            return;
-        }
-        for chunk in entries_slice[start_byte..].as_chunks::<ENTRY_SIZE>().0 {
-            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]);
-            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
-            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        for (pair_idx, cost, tail) in self.entry_table().group(first as usize) {
             f(pair_idx, cost, tail);
-            if tail & LAST_IN_GROUP_BIT != 0 {
-                break;
-            }
         }
     }
 
     /// Iterates `(cost, tail)` for `KIND_STORED` entries in the group starting at `first` without reading `POSP`.
     #[inline]
     pub fn for_each_group_stored(&self, first: u32, mut f: impl FnMut(i16, u32)) {
-        let b = self.bytes();
-        let start_byte = (first as usize).saturating_mul(ENTRY_SIZE);
-        let entries_slice = &b[self.entries.clone()];
-        if start_byte >= entries_slice.len() {
-            return;
-        }
-        for chunk in entries_slice[start_byte..].as_chunks::<ENTRY_SIZE>().0 {
-            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        for (_, cost, tail) in self.entry_table().group(first as usize) {
             if ((tail >> 29) & 0x3) == KIND_STORED {
-                let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
                 f(cost, tail);
-            }
-            if tail & LAST_IN_GROUP_BIT != 0 {
-                break;
             }
         }
     }
@@ -1153,25 +1389,8 @@ impl Dictionary {
     /// Iterates entries in the group starting at `first` without decoding their surfaces.
     #[inline]
     pub fn for_each_group_entry(&self, first: u32, mut f: impl FnMut(EntryMeta)) {
-        let b = self.bytes();
-        let start_byte = (first as usize).saturating_mul(ENTRY_SIZE);
-        let entries_slice = &b[self.entries.clone()];
-        if start_byte >= entries_slice.len() {
-            return;
-        }
-        let posp_chunks = b[self.posp.clone()].as_chunks::<4>().0;
-        for (idx, chunk) in (first..).zip(entries_slice[start_byte..].as_chunks::<ENTRY_SIZE>().0) {
-            let pair_idx = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
-            let (lid, rid) = if let Some(p) = posp_chunks.get(pair_idx) {
-                (
-                    u16::from_le_bytes([p[0], p[1]]),
-                    u16::from_le_bytes([p[2], p[3]]),
-                )
-            } else {
-                (0, 0)
-            };
-            let cost = u16::from_le_bytes([chunk[2], chunk[3]]) as i16;
-            let tail = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        for (idx, (pair_idx, cost, tail)) in (first..).zip(self.entry_table().group(first as usize)) {
+            let (lid, rid) = self.pos_pair(pair_idx as usize);
             f(EntryMeta {
                 index: idx,
                 lid,
@@ -1179,9 +1398,6 @@ impl Dictionary {
                 cost,
                 tail,
             });
-            if tail & LAST_IN_GROUP_BIT != 0 {
-                break;
-            }
         }
     }
 
@@ -1191,9 +1407,8 @@ impl Dictionary {
         let kind = (tail >> 29) & 0x3;
         match kind {
             KIND_STORED => {
-                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
-                let pool = &self.bytes()[self.strings.clone()];
-                decode_utf16_into(pool, off, out);
+                out.extend(self.pool().chars(str_off(tail)));
+                out.push_str(reading_suffix(reading, tail));
             }
             KIND_READING => out.push_str(reading),
             KIND_KATAKANA => hiragana_to_katakana_into(reading, out),
@@ -1219,20 +1434,11 @@ impl Dictionary {
                 }
             }
             KIND_STORED => {
-                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
-                let pool = &self.bytes()[self.strings.clone()];
-                let Some(chunks) = utf16_slice(pool, off) else {
-                    return target.is_empty();
+                let suffix = reading_suffix(reading, tail);
+                let Some(head) = target.strip_suffix(suffix) else {
+                    return false;
                 };
-                let mut a = char::decode_utf16(chunks.iter().map(|&c| u16::from_le_bytes(c)));
-                let mut b = target.chars();
-                loop {
-                    match (a.next(), b.next()) {
-                        (Some(Ok(ca)), Some(cb)) if ca == cb => continue,
-                        (None, None) => return true,
-                        _ => return false,
-                    }
-                }
+                self.pool().chars(str_off(tail)).eq(head.chars())
             }
             _ => target.is_empty(),
         }
@@ -1245,15 +1451,10 @@ impl Dictionary {
         match kind {
             KIND_READING | KIND_KATAKANA => reading.bytes().any(|b| b.is_ascii_digit()),
             KIND_STORED => {
-                let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
-                let pool = &self.bytes()[self.strings.clone()];
-                let Some(chunks) = utf16_slice(pool, off) else {
-                    return false;
-                };
-                chunks.iter().any(|&c| {
-                    let u = u16::from_le_bytes(c);
-                    (b'0' as u16..=b'9' as u16).contains(&u)
-                })
+                if reading_suffix(reading, tail).bytes().any(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+                self.pool().chars(str_off(tail)).any(|c| c.is_ascii_digit())
             }
             _ => false,
         }
@@ -1401,9 +1602,32 @@ impl DictionaryBuilder {
         // POS pairs, string pool, and entry records.
         let mut pos_pairs: Vec<(u16, u16)> = Vec::new();
         let mut pos_pair_map: HashMap<(u16, u16), u16> = HashMap::new();
+        // Surface split per entry: (kind, pool head, shared reading-suffix chars).
+        let splits: Vec<(u32, &str, usize)> = entries
+            .iter()
+            .map(|e| {
+                if e.surface == e.reading {
+                    (KIND_READING, "", 0)
+                } else if e.surface == hiragana_to_katakana(&e.reading) {
+                    (KIND_KATAKANA, "", 0)
+                } else {
+                    let sfx = shared_suffix_chars(&e.surface, &e.reading);
+                    let head = match sfx.checked_sub(1) {
+                        Some(k) => e.surface.char_indices().rev().nth(k).map_or("", |(i, _)| &e.surface[..i]),
+                        None => e.surface.as_str(),
+                    };
+                    (KIND_STORED, head, sfx)
+                }
+            })
+            .collect();
+        let mut unique_heads: Vec<&str> = splits.iter().filter(|s| s.0 == KIND_STORED).map(|s| s.1).collect();
+        unique_heads.sort_unstable();
+        unique_heads.dedup();
+        let (one_byte, code_chars) = build_char_codes(unique_heads.iter().copied())?;
+        let code_of: HashMap<char, usize> = code_chars.iter().enumerate().map(|(i, &c)| (c, i)).collect();
         let mut strings: Vec<u8> = Vec::new();
         let mut string_offsets: HashMap<&str, u32> = HashMap::new();
-        let mut entr: Vec<u8> = Vec::with_capacity(entries.len() * ENTRY_SIZE);
+        let mut records: Vec<(u16, i16, u64, u64, bool)> = Vec::with_capacity(entries.len());
         for (idx, e) in entries.iter().enumerate() {
             let pair = (e.lid, e.rid);
             let pair_idx = match pos_pair_map.get(&pair) {
@@ -1417,36 +1641,42 @@ impl DictionaryBuilder {
                 }
             };
 
-            let (kind, off) = if e.surface == e.reading {
-                (KIND_READING, 0u32)
-            } else if e.surface == hiragana_to_katakana(&e.reading) {
-                (KIND_KATAKANA, 0u32)
+            let (kind, head, sfx) = splits[idx];
+            let (kind, off) = if kind != KIND_STORED {
+                (kind, 0u32)
             } else {
-                let o = match string_offsets.get(e.surface.as_str()) {
+                let o = match string_offsets.get(head) {
                     Some(&o) => o,
                     None => {
                         if strings.len() > MAX_STR_OFFSET {
                             return Err(format_err("string pool too large"));
                         }
                         let o = strings.len() as u32;
-                        write_varint(&mut strings, e.surface.encode_utf16().count());
-                        for u in e.surface.encode_utf16() {
-                            strings.extend_from_slice(&u.to_le_bytes());
-                        }
-                        string_offsets.insert(e.surface.as_str(), o);
+                        encode_pool_string(&mut strings, head, &code_of, one_byte);
+                        string_offsets.insert(head, o);
                         o
                     }
                 };
-                (KIND_STORED, o)
+                (KIND_STORED, o | ((sfx as u32) << SFX_SHIFT))
             };
 
             let is_last = idx + 1 == entries.len() || entries[idx + 1].reading != e.reading;
-            let tail = off | (kind << 29) | if is_last { LAST_IN_GROUP_BIT } else { 0 };
-
-            entr.extend_from_slice(&pair_idx.to_le_bytes());
-            entr.extend_from_slice(&e.cost.to_le_bytes());
-            entr.extend_from_slice(&tail.to_le_bytes());
+            let code = match kind {
+                KIND_READING => CODE_READING,
+                KIND_KATAKANA => CODE_KATAKANA,
+                _ => u64::from(off >> SFX_SHIFT),
+            };
+            records.push((pair_idx, e.cost, code, u64::from(off & MAX_STR_OFFSET as u32), is_last));
         }
+        let entr = pack_entries(&records, pos_pairs.len())?;
+
+        let mut strs = Vec::with_capacity(8 + code_chars.len() * 4 + strings.len());
+        strs.extend_from_slice(&(one_byte as u32).to_le_bytes());
+        strs.extend_from_slice(&(code_chars.len() as u32).to_le_bytes());
+        for c in &code_chars {
+            strs.extend_from_slice(&(*c as u32).to_le_bytes());
+        }
+        strs.extend_from_slice(&strings);
 
         let mut posp = Vec::with_capacity(4 + pos_pairs.len() * 4);
         posp.extend_from_slice(&(pos_pairs.len() as u32).to_le_bytes());
@@ -1532,7 +1762,7 @@ impl DictionaryBuilder {
             (TAG_KEYS, &keys),
             (TAG_POSP, &posp),
             (TAG_ENTR, &entr),
-            (TAG_STRS, &strings),
+            (TAG_STRS, &strs),
             (TAG_CONN, &conn_bytes),
             (TAG_POSC, &posc),
             (TAG_POSN, &posn),
@@ -1622,6 +1852,146 @@ mod tests {
             })
             .collect();
         assert_eq!(first_surfaces, vec!["点", "天気"]);
+    }
+
+    /// Stored surfaces share their pool string when they differ only in a suffix that
+    /// the reading ends with (書く / 書き -> 書), and every accessor sees the full surface.
+    #[test]
+    fn stored_surfaces_share_the_reading_suffix() {
+        let words = [
+            ("かく", "書く"),
+            ("かき", "書き"),
+            ("たべさせられる", "食べさせられる"),
+            ("おかし", "かし"),
+            ("あいう", "あいウ"),
+            ("ねこ1", "猫1"),
+            ("いっか", "\u{20B9F}か"),
+            ("ながいおくりがなのあるごくごくまれなことば", "長いおくりがなのあるごくごくまれなことば"),
+        ];
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(
+            words
+                .iter()
+                .map(|&(reading, surface)| RawEntry {
+                    reading: reading.into(),
+                    lid: 1,
+                    rid: 1,
+                    cost: 100,
+                    surface: surface.into(),
+                })
+                .collect(),
+        );
+        b.set_connection(ConnectionMatrix { size: 2, costs: vec![0; 4] });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+
+        let mut offsets = Vec::new();
+        for &(reading, surface) in &words {
+            let tokens = dict.lookup(reading);
+            assert_eq!(tokens.len(), 1, "{reading}");
+            assert_eq!(&*tokens[0].surface, surface, "{reading}");
+            let first = dict.lookup_group(reading).unwrap();
+            dict.for_each_group_entry(first, |m| {
+                assert!(m.is_stored(), "{reading}");
+                let mut out = String::from("x");
+                dict.push_entry_surface(reading, m.tail, &mut out);
+                assert_eq!(out, format!("x{surface}"), "{reading}");
+                assert!(dict.entry_surface_eq(reading, m.tail, surface), "{reading}");
+                assert!(!dict.entry_surface_eq(reading, m.tail, &format!("{surface}あ")), "{reading}");
+                assert!(
+                    !dict.entry_surface_eq(reading, m.tail, &surface.chars().skip(1).collect::<String>()),
+                    "{reading}"
+                );
+                assert_eq!(
+                    dict.entry_surface_has_ascii_digit(reading, m.tail),
+                    surface.bytes().any(|b| b.is_ascii_digit()),
+                    "{reading}"
+                );
+                offsets.push(str_off(m.tail));
+            });
+        }
+        assert_eq!(offsets[0], offsets[1], "書く and 書き share 書");
+    }
+
+    /// More distinct chars than one-byte codes: rare chars get two-byte codes, and a
+    /// corrupt code table is rejected at load.
+    #[test]
+    fn two_byte_char_codes_roundtrip() {
+        let kanji: Vec<char> = (0x4E00u32..0x4E00 + 600).filter_map(char::from_u32).collect();
+        let mut entries = Vec::new();
+        for (i, pair) in kanji.chunks(2).enumerate() {
+            // Earlier chars repeat more often, so they get the one-byte codes.
+            let surface: String = std::iter::repeat_n(pair[0], 1 + (300 - i) / 50).chain([pair[1]]).collect();
+            entries.push(RawEntry {
+                reading: format!("か{i:03}"),
+                lid: 1,
+                rid: 1,
+                cost: 100,
+                surface,
+            });
+        }
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(entries.clone());
+        b.set_connection(ConnectionMatrix { size: 2, costs: vec![0; 4] });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        let bytes = b.build().unwrap();
+        let dict = Dictionary::from_bytes(bytes.clone()).unwrap();
+        assert!(dict.str_one_byte < 256, "some codes must be two bytes");
+        for e in &entries {
+            let tokens = dict.lookup(&e.reading);
+            assert_eq!(&*tokens[0].surface, e.surface.as_str(), "{}", e.reading);
+        }
+
+        // Corrupt the first code table entry into a surrogate.
+        let mut bad = bytes;
+        let at = dict.str_codes.start;
+        bad[at..at + 4].copy_from_slice(&0xD800u32.to_le_bytes());
+        assert!(Dictionary::from_bytes(bad).is_err());
+    }
+
+    /// Packed entry records keep every field: negative costs, many POS pairs, all
+    /// surface kinds and group ends; a truncated ENTR section is rejected.
+    #[test]
+    fn packed_entries_roundtrip() {
+        let mut entries = Vec::new();
+        for i in 0..699u16 {
+            entries.push(RawEntry {
+                reading: format!("あ{}", i / 3),
+                lid: i % 40,
+                rid: (i * 7) % 40,
+                cost: (i as i16) * 37 - 9000,
+                surface: match i % 3 {
+                    0 => format!("あ{}", i / 3),
+                    1 => format!("ア{}", i / 3),
+                    _ => format!("亜{i}"),
+                },
+            });
+        }
+        let mut b = DictionaryBuilder::new();
+        b.add_entries(entries.clone());
+        b.set_connection(ConnectionMatrix { size: 40, costs: vec![0; 1600] });
+        b.set_pos_names((0..40).map(|i| format!("名詞,{i}")).collect());
+        let bytes = b.build().unwrap();
+        let dict = Dictionary::from_bytes(bytes.clone()).unwrap();
+        assert_eq!(dict.entry_count(), entries.len());
+        assert!(dict.entry_layout.size < 8, "record size {}", dict.entry_layout.size);
+        for e in &entries {
+            let tokens = dict.lookup(&e.reading);
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| t.lid == e.lid && t.rid == e.rid && t.cost == e.cost && t.surface == e.surface),
+                "{} {}",
+                e.reading,
+                e.surface
+            );
+            assert_eq!(tokens.len(), 3, "{}", e.reading);
+        }
+
+        let mut bad = bytes;
+        let entr = dict.entries.start - ENTR_HEADER;
+        bad[entr..entr + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Dictionary::from_bytes(bad).is_err());
     }
 
     /// The kana jump tables must agree with a plain FST walk, including keys that end
@@ -1953,10 +2323,10 @@ mod tests {
 
     #[test]
     fn surface_kinds_and_varint_roundtrip() {
-        let surface_100 = "漢".repeat(100); // 100 UTF-16 code units -> 1-byte varint
-        let surface_200 = "漢".repeat(200); // 200 UTF-16 code units -> 2-byte varint
+        let surface_100 = "漢".repeat(100); // 100 one-byte codes -> 1-byte length varint
+        let surface_200 = "漢".repeat(200); // 200 one-byte codes -> 2-byte length varint
         assert_eq!(surface_200.encode_utf16().count(), 200);
-        let non_bmp = "𠮷野家"; // '𠮷' is a surrogate pair (2 UTF-16 code units)
+        let non_bmp = "𠮷野家"; // outside the BMP
         assert_eq!(non_bmp.encode_utf16().count(), 4);
 
         let mut b = DictionaryBuilder::new();
