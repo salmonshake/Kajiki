@@ -10,6 +10,11 @@ gpui = "0.3.0"
 # runtime_shaders: compile the Metal shaders at startup, so building does not
 # need Xcode's `metal` tool.
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+futures = "0.3"
+ime-protocol = { version = "0.1.0", path = "../ime-protocol" }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 ime-core = { version = "0.1.0", path = "../ime-core" }

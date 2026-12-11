@@ -1,0 +1,369 @@
+//! ReMozc's UI helper: draws the candidate window, the prediction list and the
+//! input-mode HUD for ime-bridge.
+//!
+//! Usage: `remozc-candidates <socket path>`. The bridge listens on the socket;
+//! this process connects, reads `ToUi` frames and writes `FromUi` frames back
+//! (candidate clicks). A reader thread forwards frames to GPUI's main thread
+//! through a futures channel. The process quits when it cannot reach the
+//! bridge for a while, so it never outlives the input method.
+
+use std::cell::{Cell, RefCell};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui::{
+    App, AsyncApp, Bounds, Pixels, Point, Size, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, point, prelude::*, px, size,
+};
+use ime_protocol::{FromUi, ToUi, read_frame, write_frame};
+use ime_ui::candidate_window::CandidateWindow;
+use ime_ui::mode_hud::ModeHud;
+use ime_ui::model::{CandidateItem, CandidateList, InputMode, PredictionList};
+use ime_ui::placement::{panel_width, place_panel, prediction_panel_width};
+use ime_ui::prediction::PredictionWindow;
+use ime_ui::strings::{Annotation, Locale};
+use ime_ui::theme::{
+    ANNOTATION_GAP, ANNOTATION_MAX_WIDTH, FONT_SIZE_MD, FONT_SIZE_XS, FOOTER_HEIGHT, HUD_SIZE,
+    INDEX_GAP, INDEX_WIDTH, PANEL_PADDING, PREDICTION_HEADER_HEIGHT, ROW_HEIGHT, ROW_PADDING_X,
+};
+use ime_ui::{application, panel};
+
+/// How long to keep retrying the socket before giving up.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(15);
+const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const HUD_DURATION: Duration = Duration::from_millis(1000);
+
+enum Event {
+    Connected(UnixStream),
+    Message(ToUi),
+    GiveUp,
+}
+
+/// Connects to the bridge and forwards every frame; reconnects after a drop.
+fn reader_thread(path: PathBuf, tx: UnboundedSender<Event>) {
+    let mut waited = Duration::ZERO;
+    loop {
+        match UnixStream::connect(&path) {
+            Ok(stream) => {
+                waited = Duration::ZERO;
+                let Ok(writer) = stream.try_clone() else {
+                    continue;
+                };
+                if tx.unbounded_send(Event::Connected(writer)).is_err() {
+                    return;
+                }
+                let mut reader = stream;
+                while let Ok(Some(msg)) = read_frame::<_, ToUi>(&mut reader) {
+                    if tx.unbounded_send(Event::Message(msg)).is_err() {
+                        return;
+                    }
+                }
+                // The bridge went away: hide everything while we try again.
+                let _ = tx.unbounded_send(Event::Message(ToUi::Hide));
+            }
+            Err(_) => {
+                if waited >= CONNECT_PATIENCE {
+                    let _ = tx.unbounded_send(Event::GiveUp);
+                    return;
+                }
+                std::thread::sleep(RETRY_INTERVAL);
+                waited += RETRY_INTERVAL;
+            }
+        }
+    }
+}
+
+fn locale(l: ime_protocol::Locale) -> Locale {
+    match l {
+        ime_protocol::Locale::Ja => Locale::Ja,
+        ime_protocol::Locale::En => Locale::En,
+    }
+}
+
+fn input_mode(m: ime_protocol::InputMode) -> InputMode {
+    use ime_protocol::InputMode as P;
+    match m {
+        P::Hiragana => InputMode::Hiragana,
+        P::FullWidthKatakana => InputMode::FullWidthKatakana,
+        P::HalfWidthAlphanumeric => InputMode::HalfWidthAlphanumeric,
+        P::FullWidthAlphanumeric => InputMode::FullWidthAlphanumeric,
+        P::HalfWidthKatakana => InputMode::HalfWidthKatakana,
+    }
+}
+
+fn item(i: ime_protocol::Item) -> CandidateItem {
+    use ime_protocol::Annotation as P;
+    let annotation = i.annotation.map(|a| match a {
+        P::FullWidth => Annotation::FullWidth,
+        P::HalfWidth => Annotation::HalfWidth,
+        P::PlatformDependent => Annotation::PlatformDependent,
+        P::OldKanji => Annotation::OldKanji,
+        P::Name => Annotation::Name,
+        P::Company => Annotation::Company,
+        P::ProperNoun => Annotation::ProperNoun,
+        P::Date => Annotation::Date,
+        P::Other(s) => Annotation::Other(s.into()),
+    });
+    CandidateItem::new(i.text, annotation)
+}
+
+fn bounds(r: ime_protocol::Rect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(r.x as f32), px(r.y as f32)),
+        size(px(r.width as f32), px(r.height.max(1.0) as f32)),
+    )
+}
+
+/// Rough advance width of `text`: full-width glyphs are one em, ASCII and
+/// half-width kana about half. Good enough to size the panel; text that is a
+/// little wider is cut with an ellipsis by the view.
+fn text_width(text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&c) {
+                font_size * 0.6
+            } else {
+                font_size
+            }
+        })
+        .sum()
+}
+
+fn row_width(item: &CandidateItem, locale: Locale) -> Pixels {
+    let annotation = item.annotation.as_ref().map_or(0.0, |a| {
+        ANNOTATION_GAP + text_width(&a.label(locale), FONT_SIZE_XS).min(ANNOTATION_MAX_WIDTH)
+    });
+    px(PANEL_PADDING * 2.0
+        + 2.0
+        + ROW_PADDING_X * 2.0
+        + INDEX_WIDTH
+        + INDEX_GAP
+        + text_width(&item.text, FONT_SIZE_MD)
+        + annotation)
+}
+
+fn candidate_size(list: &CandidateList, locale: Locale) -> Size<Pixels> {
+    let rows = list.page_items().len() as f32;
+    let footer = if list.show_footer() {
+        FOOTER_HEIGHT + PANEL_PADDING + 1.0
+    } else {
+        0.0
+    };
+    let width = panel_width(list.page_items().iter().map(|i| row_width(i, locale)));
+    size(
+        width,
+        px(PANEL_PADDING * 2.0 + 2.0 + rows * ROW_HEIGHT + footer),
+    )
+}
+
+fn prediction_size(list: &PredictionList, locale: Locale) -> Size<Pixels> {
+    let rows = list.items().len() as f32;
+    let width = prediction_panel_width(list.items().iter().map(|i| row_width(i, locale)));
+    size(
+        width,
+        px(PANEL_PADDING * 2.0 + 2.0 + PREDICTION_HEADER_HEIGHT + 3.0 + rows * ROW_HEIGHT),
+    )
+}
+
+/// The usable area of the display that contains `anchor` (the primary display
+/// when none does).
+fn visible_area(cx: &App, anchor: Bounds<Pixels>) -> Bounds<Pixels> {
+    let displays = cx.displays();
+    displays
+        .iter()
+        .find(|d| d.bounds().contains(&anchor.origin))
+        .or_else(|| displays.first())
+        .map(|d| d.visible_bounds())
+        .unwrap_or(anchor)
+}
+
+/// Resizes `window` through GPUI, then moves it to `origin` and shows it.
+/// GPUI applies the resize on its foreground executor, so the move is queued
+/// behind it: AppKit keeps the bottom-left corner on resize, and moving first
+/// would leave the panel shifted.
+fn present<V: 'static>(
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<V>,
+    panel_size: Size<Pixels>,
+    origin: Point<Pixels>,
+) {
+    if window.viewport_size() != panel_size {
+        window.resize(panel_size);
+    }
+    cx.spawn_in(window, async move |_, cx| {
+        let _ = cx.update(|window, _| panel::show_top_left(window, origin));
+    })
+    .detach();
+}
+
+fn offscreen_options(w: f32, h: f32) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(-20000.0), px(-20000.0)),
+            size(px(w), px(h)),
+        ))),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        ..Default::default()
+    }
+}
+
+struct Panels {
+    candidates: WindowHandle<CandidateWindow>,
+    prediction: WindowHandle<PredictionWindow>,
+    hud: WindowHandle<ModeHud>,
+    /// The bridge connection, for click reports.
+    writer: Rc<RefCell<Option<UnixStream>>>,
+    /// Bumped on every HUD show, so only the latest timer hides it.
+    hud_generation: Rc<Cell<u64>>,
+}
+
+impl Panels {
+    fn hide_candidates(&self, cx: &mut AsyncApp) {
+        let _ = self
+            .candidates
+            .update(cx, |_, window, _| panel::hide(window));
+    }
+
+    fn hide_prediction(&self, cx: &mut AsyncApp) {
+        let _ = self
+            .prediction
+            .update(cx, |_, window, _| panel::hide(window));
+    }
+
+    fn hide_hud(&self, cx: &mut AsyncApp) {
+        let _ = self.hud.update(cx, |_, window, _| panel::hide(window));
+    }
+
+    fn handle(&self, msg: ToUi, cx: &mut AsyncApp) {
+        match msg {
+            ToUi::Candidates {
+                anchor,
+                items,
+                selected,
+                locale: l,
+            } => {
+                let l = locale(l);
+                let mut list = CandidateList::new(items.into_iter().map(item).collect());
+                list.select(selected);
+                let panel_size = candidate_size(&list, l);
+                let anchor = bounds(anchor);
+                let area = cx.update(|cx| visible_area(cx, anchor));
+                let origin: Point<Pixels> = place_panel(anchor, panel_size, area);
+                let writer = self.writer.clone();
+                let _ = self.candidates.update(cx, |view, window, cx| {
+                    *view = CandidateWindow::new(list, l).on_select(move |index| {
+                        if let Some(stream) = writer.borrow_mut().as_mut() {
+                            let _ = write_frame(stream, &FromUi::CandidateClicked { index });
+                        }
+                    });
+                    present(window, cx, panel_size, origin);
+                    cx.notify();
+                });
+                self.hide_prediction(cx);
+            }
+            ToUi::Prediction {
+                anchor,
+                items,
+                selected,
+                locale: l,
+            } => {
+                let l = locale(l);
+                let mut list = PredictionList::new(items.into_iter().map(item).collect());
+                if let Some(i) = selected {
+                    list.select(i);
+                }
+                let panel_size = prediction_size(&list, l);
+                let anchor = bounds(anchor);
+                let area = cx.update(|cx| visible_area(cx, anchor));
+                let origin = place_panel(anchor, panel_size, area);
+                let _ = self.prediction.update(cx, |view, window, cx| {
+                    *view = PredictionWindow::new(list, l);
+                    present(window, cx, panel_size, origin);
+                    cx.notify();
+                });
+                self.hide_candidates(cx);
+            }
+            ToUi::ModeHud { anchor, mode } => {
+                let panel_size = size(px(HUD_SIZE), px(HUD_SIZE));
+                let anchor = bounds(anchor);
+                let area = cx.update(|cx| visible_area(cx, anchor));
+                let origin = place_panel(anchor, panel_size, area);
+                let _ = self.hud.update(cx, |view, window, cx| {
+                    view.set_mode(input_mode(mode));
+                    present(window, cx, panel_size, origin);
+                    cx.notify();
+                });
+                let generation = self.hud_generation.get() + 1;
+                self.hud_generation.set(generation);
+                let current = self.hud_generation.clone();
+                let hud = self.hud;
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    cx.background_executor().timer(HUD_DURATION).await;
+                    if current.get() == generation {
+                        let _ = hud.update(cx, |_, window, _| panel::hide(window));
+                    }
+                })
+                .detach();
+            }
+            ToUi::Hide => {
+                self.hide_candidates(cx);
+                self.hide_prediction(cx);
+                self.hide_hud(cx);
+            }
+        }
+    }
+}
+
+fn main() {
+    let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) else {
+        eprintln!("usage: remozc-candidates <socket path>");
+        std::process::exit(2);
+    };
+    let (tx, mut rx) = unbounded::<Event>();
+    std::thread::spawn(move || reader_thread(path, tx));
+
+    application().run(move |cx: &mut App| {
+        let candidates = cx.open_window(offscreen_options(220.0, 64.0), |_, cx| {
+            cx.new(|_| CandidateWindow::new(CandidateList::new(Vec::new()), Locale::Ja))
+        });
+        let prediction = cx.open_window(offscreen_options(200.0, 64.0), |_, cx| {
+            cx.new(|_| PredictionWindow::new(PredictionList::new(Vec::new()), Locale::Ja))
+        });
+        let hud = cx.open_window(offscreen_options(HUD_SIZE, HUD_SIZE), |_, cx| {
+            cx.new(|_| ModeHud::new(InputMode::Hiragana, Locale::Ja))
+        });
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let (Ok(candidates), Ok(prediction), Ok(hud)) =
+                (candidates.await, prediction.await, hud.await)
+            else {
+                cx.update(|cx| cx.quit());
+                return;
+            };
+            let panels = Panels {
+                candidates,
+                prediction,
+                hud,
+                writer: Rc::new(RefCell::new(None)),
+                hud_generation: Rc::new(Cell::new(0)),
+            };
+            panels.handle(ToUi::Hide, cx);
+            while let Some(event) = rx.next().await {
+                match event {
+                    Event::Connected(stream) => *panels.writer.borrow_mut() = Some(stream),
+                    Event::Message(msg) => panels.handle(msg, cx),
+                    Event::GiveUp => break,
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}

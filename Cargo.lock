@@ -2396,9 +2396,14 @@ dependencies = [
 name = "ime-ui"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui",
  "gpui_platform",
  "ime-core",
+ "ime-protocol",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@
 pub mod candidate_window;
 pub mod mode_hud;
 pub mod model;
+pub mod panel;
 pub mod placement;
 pub mod prediction;
 pub mod strings;

@@ -75,6 +75,14 @@ pub enum FromUi {
     CandidateClicked { index: usize },
 }
 
+impl Rect {
+    /// Converts a rectangle in AppKit screen coordinates (bottom-left origin of
+    /// the primary screen, y up) to this type's top-left coordinates.
+    pub fn from_appkit(x: f64, y: f64, width: f64, height: f64, primary_screen_height: f64) -> Self {
+        Rect { x, y: primary_screen_height - (y + height), width, height }
+    }
+}
+
 /// Largest accepted frame body, to fail fast on a corrupt stream.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
 
@@ -141,6 +149,16 @@ mod tests {
             width: 120.0,
             height: 24.0,
         }
+    }
+
+    #[test]
+    fn converts_appkit_rect() {
+        // A caret on a display above a 1169-pt-high primary screen.
+        let r = Rect::from_appkit(651.0, 1222.0, 1.0, 18.0, 1169.0);
+        assert_eq!(r, Rect { x: 651.0, y: -71.0, width: 1.0, height: 18.0 });
+        // Near the bottom of the primary screen.
+        let r = Rect::from_appkit(10.0, 100.0, 1.0, 20.0, 1000.0);
+        assert_eq!(r, Rect { x: 10.0, y: 880.0, width: 1.0, height: 20.0 });
     }
 
     #[test]
