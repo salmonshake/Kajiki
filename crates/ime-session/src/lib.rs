@@ -442,7 +442,8 @@ impl<C: Converter> Session<C> {
         self.state = State::Converting(Converting {
             segments,
             focus: 0,
-            window_open: false,
+            // The candidate window opens with the first conversion.
+            window_open: true,
         });
         self.respond(true, None)
     }

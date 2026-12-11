@@ -169,16 +169,9 @@ fn prediction_size(list: &PredictionList, locale: Locale) -> Size<Pixels> {
     )
 }
 
-/// The usable area of the display that contains `anchor` (the primary display
-/// when none does).
-fn visible_area(cx: &App, anchor: Bounds<Pixels>) -> Bounds<Pixels> {
-    let displays = cx.displays();
-    displays
-        .iter()
-        .find(|d| d.bounds().contains(&anchor.origin))
-        .or_else(|| displays.first())
-        .map(|d| d.visible_bounds())
-        .unwrap_or(anchor)
+/// The usable area of the screen showing `anchor`.
+fn visible_area(anchor: Bounds<Pixels>) -> Bounds<Pixels> {
+    panel::visible_area_for(&panel::screen_areas(), anchor).unwrap_or(anchor)
 }
 
 /// Resizes `window` through GPUI, then moves it to `origin` and shows it.
@@ -255,7 +248,7 @@ impl Panels {
                 list.select(selected);
                 let panel_size = candidate_size(&list, l);
                 let anchor = bounds(anchor);
-                let area = cx.update(|cx| visible_area(cx, anchor));
+                let area = visible_area(anchor);
                 let origin: Point<Pixels> = place_panel(anchor, panel_size, area);
                 let writer = self.writer.clone();
                 let _ = self.candidates.update(cx, |view, window, cx| {
@@ -282,7 +275,7 @@ impl Panels {
                 }
                 let panel_size = prediction_size(&list, l);
                 let anchor = bounds(anchor);
-                let area = cx.update(|cx| visible_area(cx, anchor));
+                let area = visible_area(anchor);
                 let origin = place_panel(anchor, panel_size, area);
                 let _ = self.prediction.update(cx, |view, window, cx| {
                     *view = PredictionWindow::new(list, l);
@@ -294,7 +287,7 @@ impl Panels {
             ToUi::ModeHud { anchor, mode } => {
                 let panel_size = size(px(HUD_SIZE), px(HUD_SIZE));
                 let anchor = bounds(anchor);
-                let area = cx.update(|cx| visible_area(cx, anchor));
+                let area = visible_area(anchor);
                 let origin = place_panel(anchor, panel_size, area);
                 let _ = self.hud.update(cx, |view, window, cx| {
                     view.set_mode(input_mode(mode));

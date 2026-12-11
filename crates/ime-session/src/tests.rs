@@ -157,7 +157,9 @@ fn space_converts() {
     assert_eq!(resp.preedit.text(), "記者");
     assert_eq!(resp.preedit.parts.len(), 1);
     assert_eq!(resp.preedit.parts[0].style, SegmentStyle::Focused);
-    assert!(resp.candidates.is_none());
+    // The window opens on the first Space, at the top candidate.
+    let view = resp.candidates.expect("window opens on the first Space");
+    assert_eq!(view.selected, 0);
 }
 
 #[test]
@@ -372,9 +374,19 @@ fn typing_commits_conversion() {
 fn digit_with_closed_window_commits_and_types() {
     let mut s = Session::new(fake());
     type_str(&mut s, "kisha");
-    let resp = press(&mut s, &[Key::Space, Key::Char('1')]);
+    // Close the window (Escape), then a digit is plain text again.
+    let resp = press(&mut s, &[Key::Space, Key::Escape, Key::Char('1')]);
     assert_eq!(resp.commit, Some("記者".to_string()));
     assert_eq!(resp.preedit.text(), "1");
+}
+
+#[test]
+fn digit_right_after_conversion_picks_a_candidate() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space, Key::Char('2')]);
+    assert_eq!(resp.commit, Some("汽車".to_string()));
+    assert!(resp.preedit.is_empty());
 }
 
 #[test]
