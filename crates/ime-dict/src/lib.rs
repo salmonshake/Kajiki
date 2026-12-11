@@ -1,11 +1,14 @@
 //! ReMozc binary dictionary: Mozc source parsers, builder, and mmap reader.
 
+pub mod boundary;
 pub mod error;
 pub mod format;
 pub mod mozc;
 pub mod mozc_extra;
 pub mod pos;
 pub mod segmenter;
+
+pub use boundary::PenaltyTable;
 
 pub use error::{DictError, Result};
 pub use format::{Dictionary, DictionaryBuilder, PrefixMatch, Storage, Token};

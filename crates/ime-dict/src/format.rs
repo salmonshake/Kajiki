@@ -20,6 +20,7 @@ use fst::raw::Output;
 use fst::{IntoStreamer, Map, MapBuilder, Set, Streamer};
 use rayon::slice::ParallelSliceMut;
 
+use crate::boundary::PenaltyTable;
 use crate::error::{DictError, Result};
 use crate::mozc::{ConnectionMatrix, RawEntry};
 use crate::pos::PosClass;
@@ -39,6 +40,8 @@ const TAG_POSN: [u8; 4] = *b"POSN";
 const TAG_SEGB: [u8; 4] = *b"SEGB";
 /// Optional: collocations (fst::Set of strings).
 const TAG_COLL: [u8; 4] = *b"COLL";
+/// Optional: boundary.def prefix/suffix penalties (count u32 | prefix u16[count] | suffix u16[count]).
+const TAG_BDRY: [u8; 4] = *b"BDRY";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -121,6 +124,8 @@ pub struct Dictionary {
     /// (size, bits range) when the dictionary carries segmenter rules.
     segb: Option<(usize, Range<usize>)>,
     collocations: Option<Set<SectionBytes>>,
+    /// (count, payload range) when the dictionary carries boundary.def penalties.
+    bdry: Option<(usize, Range<usize>)>,
 }
 
 impl Dictionary {
@@ -226,6 +231,21 @@ impl Dictionary {
             })?),
         };
 
+        let bdry = match sections.get(&TAG_BDRY) {
+            None => None,
+            Some(r) => {
+                if r.len() < 4 {
+                    return Err(format_err("boundary section size"));
+                }
+                let count = read_u32(b, r.start) as usize;
+                let expected = count.checked_mul(4).and_then(|n| n.checked_add(4));
+                if count != conn_size || expected != Some(r.len()) {
+                    return Err(format_err("boundary section size"));
+                }
+                Some((count, r.start + 4..r.end))
+            }
+        };
+
         let keys = Map::new(SectionBytes {
             data: Arc::clone(&data),
             range: keys_range,
@@ -241,6 +261,7 @@ impl Dictionary {
             posn_blob: offsets_end..posn_sec.end,
             segb,
             collocations,
+            bdry,
             data,
         })
     }
@@ -306,6 +327,35 @@ impl Dictionary {
         let bit = r * size + l;
         let byte = self.bytes()[range.start + bit / 8];
         Some(byte & (1 << (bit % 8)) != 0)
+    }
+
+    /// Whether the dictionary carries boundary.def penalties.
+    pub fn has_penalties(&self) -> bool {
+        self.bdry.is_some()
+    }
+
+    /// Penalty for a node that begins the conversion (0 if none / out of range).
+    pub fn prefix_penalty(&self, lid: u16) -> i32 {
+        let Some((count, range)) = &self.bdry else {
+            return 0;
+        };
+        let i = lid as usize;
+        if i >= *count {
+            return 0;
+        }
+        read_u16(self.bytes(), range.start + i * 2) as i32
+    }
+
+    /// Penalty for a node that ends the conversion (0 if none / out of range).
+    pub fn suffix_penalty(&self, rid: u16) -> i32 {
+        let Some((count, range)) = &self.bdry else {
+            return 0;
+        };
+        let i = rid as usize;
+        if i >= *count {
+            return 0;
+        }
+        read_u16(self.bytes(), range.start + (*count + i) * 2) as i32
     }
 
     pub fn pos_count(&self) -> usize {
@@ -435,6 +485,7 @@ pub struct DictionaryBuilder {
     pos_names: Vec<String>,
     boundaries: Option<BoundaryTable>,
     collocations: Vec<String>,
+    penalties: Option<PenaltyTable>,
 }
 
 impl DictionaryBuilder {
@@ -460,6 +511,10 @@ impl DictionaryBuilder {
 
     pub fn set_collocations(&mut self, collocations: Vec<String>) {
         self.collocations = collocations;
+    }
+
+    pub fn set_penalties(&mut self, table: PenaltyTable) {
+        self.penalties = Some(table);
     }
 
     pub fn entry_count(&self) -> usize {
@@ -578,6 +633,26 @@ impl DictionaryBuilder {
             Set::from_iter(items)?.as_fst().as_bytes().to_vec()
         };
 
+        let mut bdry = Vec::new();
+        if let Some(table) = &self.penalties {
+            if table.prefix.len() != conn.size || table.suffix.len() != conn.size {
+                return Err(format_err(format!(
+                    "boundary penalty size ({}, {}) does not match connection size {}",
+                    table.prefix.len(),
+                    table.suffix.len(),
+                    conn.size
+                )));
+            }
+            bdry.reserve(4 + conn.size * 4);
+            bdry.extend_from_slice(&(conn.size as u32).to_le_bytes());
+            for &p in &table.prefix {
+                bdry.extend_from_slice(&p.to_le_bytes());
+            }
+            for &s in &table.suffix {
+                bdry.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys),
             (TAG_ENTR, &entr),
@@ -591,6 +666,9 @@ impl DictionaryBuilder {
         }
         if !self.collocations.is_empty() {
             sections.push((TAG_COLL, &coll));
+        }
+        if self.penalties.is_some() {
+            sections.push((TAG_BDRY, &bdry));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
@@ -849,5 +927,56 @@ mod tests {
         let dict = subset();
         assert_eq!(dict.collocation_count(), 0);
         assert!(!dict.has_collocation("機械が", "止まる"));
+    }
+
+    #[test]
+    fn penalties_roundtrip() {
+        let mut b = DictionaryBuilder::new();
+        b.set_connection(ConnectionMatrix {
+            size: 3,
+            costs: vec![0; 9],
+        });
+        b.set_pos_names(vec![
+            "BOS/EOS,*".into(),
+            "名詞,一般,*,*,*,*,*".into(),
+            "名詞,数,漢数字,*,*,*,*".into(),
+        ]);
+        b.set_penalties(PenaltyTable {
+            prefix: vec![0, 800, 150],
+            suffix: vec![0, 300, 1000],
+        });
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        assert!(dict.has_penalties());
+        assert_eq!(dict.prefix_penalty(0), 0);
+        assert_eq!(dict.prefix_penalty(1), 800);
+        assert_eq!(dict.prefix_penalty(2), 150);
+        assert_eq!(dict.prefix_penalty(3), 0);
+        assert_eq!(dict.suffix_penalty(0), 0);
+        assert_eq!(dict.suffix_penalty(1), 300);
+        assert_eq!(dict.suffix_penalty(2), 1000);
+        assert_eq!(dict.suffix_penalty(99), 0);
+    }
+
+    #[test]
+    fn no_penalties_section() {
+        let dict = subset();
+        assert!(!dict.has_penalties());
+        assert_eq!(dict.prefix_penalty(1), 0);
+        assert_eq!(dict.suffix_penalty(1), 0);
+    }
+
+    #[test]
+    fn penalties_size_mismatch() {
+        let mut b = DictionaryBuilder::new();
+        b.set_connection(ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        b.set_penalties(PenaltyTable {
+            prefix: vec![0, 1, 2],
+            suffix: vec![0, 1],
+        });
+        assert!(matches!(b.build(), Err(DictError::Format(_))));
     }
 }
