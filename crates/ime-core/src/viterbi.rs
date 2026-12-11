@@ -48,11 +48,10 @@ impl Heap4 {
             let last = (first + 4).min(len);
             let mut best = first;
             let mut best_val = self.data[first];
-            for c in (first + 1)..last {
-                let cv = self.data[c];
+            for (i, &cv) in self.data[first + 1..last].iter().enumerate() {
                 if cv > best_val {
                     best_val = cv;
-                    best = c;
+                    best = first + 1 + i;
                 }
             }
             if best_val <= val {
