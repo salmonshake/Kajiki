@@ -40,4 +40,8 @@ let url = URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL
 let status = TISRegisterInputSource(url)
 print(status == noErr ? "registered" : "TISRegisterInputSource failed: \(status)")
 SWIFT
-echo "installed $DEST"
+# System Settings' keyboard pane keeps its own list of installed input
+# sources and does not notice new ones; drop it so the pane rebuilds it.
+# Quit and reopen System Settings afterwards.
+rm -f "$(getconf DARWIN_USER_CACHE_DIR)com.apple.Keyboard-Settings.extension/com.apple.IntlDataCache.le.kbdx"
+echo "installed $DEST (quit and reopen System Settings to see it in Input Sources)"
