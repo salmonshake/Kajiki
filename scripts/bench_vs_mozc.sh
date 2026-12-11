@@ -18,7 +18,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 cargo build -q --release -p ime-core --example evaluate
-OURS=target/release/examples/evaluate
+OURS=${CARGO_TARGET_DIR:-target}/release/examples/evaluate
 
 # The same conversion cases in each engine's input format.
 cat $MOZC_SRC/data/test/quality_regression_test/{oss,regression}.tsv \
