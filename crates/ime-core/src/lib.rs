@@ -5,6 +5,7 @@
 //! with user learning ([`history`]). [`Engine`] ties them together.
 
 pub mod candidate;
+pub mod collocation;
 pub mod engine;
 pub mod history;
 pub mod kana;
