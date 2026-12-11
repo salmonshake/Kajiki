@@ -122,6 +122,29 @@ impl UserHistory {
         self.entries.remove(&make_key(reading, surface)).is_some()
     }
 
+    /// Entries whose reading starts with `prefix` and is longer than it
+    /// (in chars), newest first (`last_used` descending), as (reading, surface, entry).
+    pub fn starting_with(&self, prefix: &str) -> Vec<(String, String, HistoryEntry)> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let prefix_chars = prefix.chars().count();
+        let mut matches: Vec<(String, String, HistoryEntry)> = self
+            .entries
+            .iter()
+            .filter_map(|(key, &entry)| {
+                let (reading, surface) = key.split_once('\t')?;
+                if reading.starts_with(prefix) && reading.chars().count() > prefix_chars {
+                    Some((reading.to_string(), surface.to_string(), entry))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matches.sort_by_key(|(_, _, entry)| Reverse(entry.last_used));
+        matches
+    }
+
     /// JSON で保存する。親ディレクトリが無ければ作る。path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に書いてから rename する。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent()
@@ -281,5 +304,27 @@ mod tests {
         let err = UserHistory::load(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_with_filters_and_orders() {
+        let mut h = UserHistory::new();
+        h.record("てんき", "天気");
+        h.record("てんき", "転機");
+        h.record("てん", "点");
+        h.record("にほん", "日本");
+
+        let got: Vec<(String, String)> = h
+            .starting_with("てん")
+            .into_iter()
+            .map(|(r, s, _)| (r, s))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("てんき".to_string(), "転機".to_string()),
+                ("てんき".to_string(), "天気".to_string()),
+            ]
+        );
     }
 }

@@ -862,6 +862,53 @@ impl Engine {
         compose_segments(reading, candidates, segments, history);
     }
 
+    /// Completions of a partly typed reading, best first, at most `limit`.
+    /// Only readings longer than `prefix` count (the exact reading is what
+    /// conversion is for).
+    pub fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut results: Vec<Candidate> = {
+            let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+            history
+                .starting_with(prefix)
+                .into_iter()
+                .map(|(reading, surface, _)| {
+                    Candidate::new(surface, reading, 0, CandidateSource::History)
+                })
+                .collect()
+        };
+
+        let prefix_chars = prefix.chars().count();
+        let mut dict_cands = Vec::new();
+        let mut surface = String::new();
+        for (reading, m) in self.dict.predictive_search(prefix, 1000) {
+            if reading.chars().count() <= prefix_chars {
+                continue;
+            }
+            self.dict.for_each_group_entry(m.first, |e| {
+                surface.clear();
+                self.dict.push_entry_surface(&reading, e.tail, &mut surface);
+                if surface != reading {
+                    dict_cands.push(Candidate::new(
+                        surface.as_str(),
+                        reading.as_str(),
+                        e.cost as i32,
+                        CandidateSource::Conversion,
+                    ));
+                }
+            });
+        }
+        dict_cands.sort_by_key(|c| c.cost);
+
+        results.extend(dict_cands);
+        let mut seen = std::collections::HashSet::with_capacity(results.len());
+        results.retain(|c| seen.insert(c.surface.clone()));
+        results.truncate(limit);
+        results
+    }
+
     /// Records a committed candidate (sentence or segment) and its words.
     pub fn learn(&self, candidate: &Candidate) {
         self.history
@@ -2082,5 +2129,43 @@ mod tests {
     fn engine_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Engine>();
+    }
+
+    #[test]
+    fn predict_completes_longer_readings() {
+        let e = engine();
+        let cands = e.predict("にほ", 10);
+        assert_eq!(surfaces(&cands), vec!["日本", "日本語"]);
+    }
+
+    #[test]
+    fn predict_skips_the_exact_reading() {
+        let e = engine();
+        let cands = e.predict("てん", 10);
+        assert_eq!(surfaces(&cands), vec!["天気", "転機"]);
+    }
+
+    #[test]
+    fn predict_orders_by_cost_and_limits() {
+        let e = engine();
+        let cands = e.predict("きか", 1);
+        assert_eq!(surfaces(&cands), vec!["機会"]);
+    }
+
+    #[test]
+    fn predict_empty_inputs() {
+        let e = engine();
+        assert!(e.predict("", 5).is_empty());
+        assert!(e.predict("にほ", 0).is_empty());
+        assert!(e.predict("ぬぬ", 5).is_empty());
+    }
+
+    #[test]
+    fn predict_puts_history_first() {
+        let e = engine();
+        e.learn(&Candidate::new("転機", "てんき", 0, CandidateSource::Conversion));
+        let cands = e.predict("てん", 10);
+        assert_eq!(surfaces(&cands), vec!["転機", "天気"]);
+        assert_eq!(cands[0].source, CandidateSource::History);
     }
 }
