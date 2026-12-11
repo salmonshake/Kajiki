@@ -24,6 +24,8 @@ pub enum Key {
 
 const MIN_PREDICT_CHARS: usize = 1;
 const PREDICT_LIMIT: usize = 5;
+/// From this many typed chars, the conversion of the whole input comes first.
+const REALTIME_FIRST_CHARS: usize = 4;
 
 /// What the session needs from the conversion engine (a fake in tests).
 pub trait Converter {
@@ -370,7 +372,25 @@ impl<C: Converter> Session<C> {
             self.prediction = None;
             return;
         }
-        let items = self.converter.predict(reading, PREDICT_LIMIT);
+        // The whole input converted (what Space would give), so the panel keeps
+        // showing something once no dictionary word starts with a long input.
+        // Completions lead while the input is short ("ありが" → "ありがとう").
+        let conversion = self
+            .converter
+            .convert(reading)
+            .candidates
+            .into_iter()
+            .next()
+            .filter(|c| c.surface != reading);
+        let completions = self.converter.predict(reading, PREDICT_LIMIT);
+        let mut items: Vec<Candidate> = Vec::with_capacity(PREDICT_LIMIT);
+        let long = reading.chars().count() >= REALTIME_FIRST_CHARS;
+        let (first, rest) = if long { (conversion, None) } else { (None, conversion) };
+        for c in first.into_iter().chain(completions).chain(rest) {
+            if items.len() < PREDICT_LIMIT && !items.iter().any(|i| i.surface == c.surface) {
+                items.push(c);
+            }
+        }
         self.prediction = if items.is_empty() {
             None
         } else {

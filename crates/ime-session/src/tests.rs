@@ -580,7 +580,8 @@ fn predictions_appear_from_two_chars() {
     let resp2 = type_str(&mut s, "shi");
     let pred = resp2.predictions.expect("predictions should appear");
     let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
-    assert_eq!(surfaces, vec!["記者会見", "岸辺"]);
+    // Completions first, then the conversion of the input ("きし" → 岸).
+    assert_eq!(surfaces, vec!["記者会見", "岸辺", "岸"]);
     assert_eq!(pred.selected, None);
     assert_eq!(resp2.preedit.text(), "きし");
 }
@@ -604,8 +605,11 @@ fn tab_cycles_predictions() {
     let resp2 = s.handle(Key::Tab);
     assert_eq!(resp2.predictions.as_ref().unwrap().selected, Some(1));
 
+    // Three items now (two completions and the conversion), then it wraps.
     let resp3 = s.handle(Key::Tab);
-    assert_eq!(resp3.predictions.as_ref().unwrap().selected, Some(0));
+    assert_eq!(resp3.predictions.as_ref().unwrap().selected, Some(2));
+    let resp4 = s.handle(Key::Tab);
+    assert_eq!(resp4.predictions.as_ref().unwrap().selected, Some(0));
 }
 
 #[test]
@@ -656,7 +660,7 @@ fn typing_refreshes_predictions() {
     let pred = resp.predictions.expect("predictions should refresh");
     assert_eq!(pred.selected, None);
     let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
-    assert_eq!(surfaces, vec!["記者会見"]);
+    assert_eq!(surfaces, vec!["記者会見", "記者"]);
 }
 
 #[test]
@@ -690,5 +694,17 @@ fn pending_romaji_keeps_predictions() {
     let resp = type_str(&mut s, "kishik");
     assert_eq!(resp.preedit.text(), "きしk");
     let view = resp.predictions.expect("predictions stay while romaji is pending");
-    assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者会見", "岸辺"]);
+    assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者会見", "岸辺", "岸"]);
+}
+
+#[test]
+fn long_input_shows_its_conversion() {
+    let mut s = Session::new(fake());
+    // No completion starts with "きしゃにのる", but its conversion is offered
+    // first, so the panel stays up and Tab + Enter commits it.
+    let resp = type_str(&mut s, "kishaninoru");
+    let view = resp.predictions.expect("the conversion keeps the panel up");
+    assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者に乗る"]);
+    let resp = press(&mut s, &[Key::Tab, Key::Enter]);
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
 }
