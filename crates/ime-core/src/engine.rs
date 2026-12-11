@@ -347,6 +347,9 @@ thread_local! {
     static CONVERT_SCRATCH: RefCell<ConvertScratch> = RefCell::new(ConvertScratch::default());
 }
 
+/// Cost added per extra reading char of a dictionary prediction.
+const PREDICT_EXTRA_CHAR_COST: i32 = 200;
+
 /// Thread-safe conversion engine. Conversions take a read lock on the history;
 /// learning takes a short write lock.
 pub struct Engine {
@@ -360,6 +363,9 @@ pub struct Engine {
     name_ids: Vec<u16>,
     /// Precomputed flag per POS id: `pos_name(id).starts_with("副詞,")`.
     adverb_ids: Vec<bool>,
+    /// POS ids worth offering as predictions: not functional words, and for
+    /// conjugating words only the base form (no 連用形 "供し" and the like).
+    predict_ok: Vec<bool>,
     /// Precomputed per-POS bit flags (`POS_FUNCTIONAL`, `POS_NUMBER`, `POS_PREFIX`).
     pos_flags: Vec<u8>,
     /// Connection costs with Mozc's particle-omission bonus.
@@ -379,12 +385,21 @@ impl Engine {
             .collect();
         let pos_count = dict.pos_count();
         let mut adverb_ids = vec![false; pos_count];
+        let mut predict_ok = vec![true; pos_count];
         dict.for_each_pos_name(|id, name| {
             let idx = id as usize;
             if idx < pos_count {
                 adverb_ids[idx] = name.starts_with("副詞,");
+                // Field 6 of an IPA POS name is the conjugation form.
+                let form = name.split(',').nth(5).unwrap_or("*");
+                predict_ok[idx] = form == "*" || form == "基本形";
             }
         });
+        for (idx, ok) in predict_ok.iter_mut().enumerate() {
+            if dict.pos_class(idx as u16).is_functional() {
+                *ok = false;
+            }
+        }
         let pos_flags = (0..pos_count)
             .map(|i| {
                 let c = dict.pos_class(i as u16);
@@ -407,6 +422,7 @@ impl Engine {
             connector,
             name_ids,
             adverb_ids,
+            predict_ok,
             pos_flags,
             dict: Arc::new(dict),
             lattice_opts,
@@ -863,6 +879,9 @@ impl Engine {
     }
 
     /// Completions of a partly typed reading, best first, at most `limit`.
+    /// Dictionary entries rank by word cost plus `PREDICT_EXTRA_CHAR_COST` per
+    /// reading char beyond the first one past `prefix`; only base forms of
+    /// content words are offered.
     /// Only readings longer than `prefix` count (the exact reading is what
     /// conversion is for).
     pub fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
@@ -887,17 +906,20 @@ impl Engine {
             if reading.chars().count() <= prefix_chars {
                 continue;
             }
+            // Longer completions are less likely to be what is being typed.
+            let extra = (reading.chars().count() - prefix_chars - 1) as i32;
             self.dict.for_each_group_entry(m.first, |e| {
+                if !self.predict_ok.get(e.lid as usize).copied().unwrap_or(true) {
+                    return;
+                }
                 surface.clear();
                 self.dict.push_entry_surface(&reading, e.tail, &mut surface);
-                if surface != reading {
-                    dict_cands.push(Candidate::new(
-                        surface.as_str(),
-                        reading.as_str(),
-                        e.cost as i32,
-                        CandidateSource::Conversion,
-                    ));
-                }
+                dict_cands.push(Candidate::new(
+                    surface.as_str(),
+                    reading.as_str(),
+                    e.cost as i32 + PREDICT_EXTRA_CHAR_COST * extra,
+                    CandidateSource::Conversion,
+                ));
             });
         }
         dict_cands.sort_by_key(|c| c.cost);
