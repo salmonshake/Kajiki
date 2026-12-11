@@ -1,0 +1,103 @@
+//! NSEvent key-down data → `ime_session::Key`. Pure, so it is unit tested.
+
+use ime_session::Key;
+
+pub const KEY_RETURN: u16 = 36;
+pub const KEY_TAB: u16 = 48;
+pub const KEY_SPACE: u16 = 49;
+pub const KEY_DELETE: u16 = 51;
+pub const KEY_ESCAPE: u16 = 53;
+pub const KEY_ENTER: u16 = 76;
+pub const KEY_EISU: u16 = 102;
+pub const KEY_KANA: u16 = 104;
+pub const KEY_LEFT: u16 = 123;
+pub const KEY_RIGHT: u16 = 124;
+pub const KEY_DOWN: u16 = 125;
+pub const KEY_UP: u16 = 126;
+
+/// Modifier state of a key event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub option: bool,
+    pub command: bool,
+}
+
+/// Maps a key-down to a session key. `None` means the input method should not
+/// handle it (shortcuts, Tab, function keys…), so the client gets it.
+pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> {
+    if mods.command || mods.control {
+        return None;
+    }
+    let key = match key_code {
+        KEY_RETURN | KEY_ENTER => Key::Enter,
+        KEY_SPACE => Key::Space,
+        KEY_DELETE => Key::Backspace,
+        KEY_ESCAPE => Key::Escape,
+        KEY_EISU => Key::Eisu,
+        KEY_KANA => Key::Kana,
+        KEY_LEFT if mods.shift => Key::ShiftLeft,
+        KEY_RIGHT if mods.shift => Key::ShiftRight,
+        KEY_LEFT => Key::Left,
+        KEY_RIGHT => Key::Right,
+        KEY_DOWN => Key::Down,
+        KEY_UP => Key::Up,
+        KEY_TAB => return None,
+        _ => {
+            let mut chars = characters.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() || c.is_control() || is_function_key(c) {
+                return None;
+            }
+            Key::Char(c)
+        }
+    };
+    Some(key)
+}
+
+/// AppKit puts F-keys, Home, Page Up and the like in the private-use range
+/// U+F700–U+F8FF.
+fn is_function_key(c: char) -> bool {
+    ('\u{F700}'..='\u{F8FF}').contains(&c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: Modifiers = Modifiers { shift: false, control: false, option: false, command: false };
+    const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
+
+    #[test]
+    fn letters_and_symbols_are_chars() {
+        assert_eq!(map_key(0, "a", NONE), Some(Key::Char('a')));
+        assert_eq!(map_key(0, "A", SHIFT), Some(Key::Char('A')));
+        assert_eq!(map_key(27, "-", NONE), Some(Key::Char('-')));
+    }
+
+    #[test]
+    fn special_keys() {
+        assert_eq!(map_key(KEY_RETURN, "\r", NONE), Some(Key::Enter));
+        assert_eq!(map_key(KEY_ENTER, "\u{3}", NONE), Some(Key::Enter));
+        assert_eq!(map_key(KEY_SPACE, " ", NONE), Some(Key::Space));
+        assert_eq!(map_key(KEY_DELETE, "\u{7f}", NONE), Some(Key::Backspace));
+        assert_eq!(map_key(KEY_ESCAPE, "\u{1b}", NONE), Some(Key::Escape));
+        assert_eq!(map_key(KEY_EISU, "", NONE), Some(Key::Eisu));
+        assert_eq!(map_key(KEY_KANA, "", NONE), Some(Key::Kana));
+        assert_eq!(map_key(KEY_LEFT, "\u{F702}", NONE), Some(Key::Left));
+        assert_eq!(map_key(KEY_LEFT, "\u{F702}", SHIFT), Some(Key::ShiftLeft));
+        assert_eq!(map_key(KEY_RIGHT, "\u{F703}", SHIFT), Some(Key::ShiftRight));
+        assert_eq!(map_key(KEY_UP, "\u{F700}", NONE), Some(Key::Up));
+        assert_eq!(map_key(KEY_DOWN, "\u{F701}", NONE), Some(Key::Down));
+    }
+
+    #[test]
+    fn shortcuts_tab_and_function_keys_pass_through() {
+        assert_eq!(map_key(8, "c", Modifiers { command: true, ..NONE }), None);
+        assert_eq!(map_key(0, "a", Modifiers { control: true, ..NONE }), None);
+        assert_eq!(map_key(KEY_TAB, "\t", NONE), None);
+        assert_eq!(map_key(122, "\u{F704}", NONE), None); // F1
+        assert_eq!(map_key(0, "", NONE), None);
+    }
+}

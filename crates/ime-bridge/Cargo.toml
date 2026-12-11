@@ -1,0 +1,15 @@
+[package]
+name = "ime-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ReMozc's InputMethodKit server: key events in, marked and committed text out"
+
+[dependencies]
+ime-core = { version = "0.1.0", path = "../ime-core" }
+ime-protocol = { version = "0.1.0", path = "../ime-protocol" }
+ime-session = { version = "0.1.0", path = "../ime-session" }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSEvent", "NSResponder"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSAttributedString", "NSBundle", "NSDictionary", "NSGeometry", "NSRange", "NSString"] }
+objc2-input-method-kit = "0.3.2"
