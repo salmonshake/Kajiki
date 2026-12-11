@@ -7,7 +7,7 @@
 //!   KEYS fst::Map reading -> first_entry_index
 //!   POSP count u32 | count x (lid u16 | rid u16)
 //!   ENTR [pos_pair u16 | cost i16 | tail u32] (8 bytes each; off:29 | kind:2 | last:1)
-//!   STRS deduplicated UTF-8 string pool (LEB128 varint len + UTF-8 bytes)
+//!   STRS deduplicated UTF-16 string pool (LEB128 varint code-unit len + little-endian u16 units)
 //!   CONN compressed connection matrix (see `connection.rs`)
 //!   POSC count u32 | u8[count] (PosClass)
 //!   POSN count u32 | u32[count + 1] offsets | UTF-8 blob
@@ -30,7 +30,7 @@ use crate::pos::PosClass;
 use crate::segmenter::BoundaryTable;
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const ENTRY_SIZE: usize = 8;
 
 const TAG_KEYS: [u8; 4] = *b"KEYS";
@@ -40,7 +40,7 @@ const TAG_STRS: [u8; 4] = *b"STRS";
 const TAG_CONN: [u8; 4] = *b"CONN";
 const TAG_POSC: [u8; 4] = *b"POSC";
 const TAG_POSN: [u8; 4] = *b"POSN";
-/// Optional: bunsetsu boundary bits (size u32 | bits).
+/// Optional: bunsetsu boundary bits (size u32 | R u32 | C u32 | row_class[size] u16 | col_class[size] u16 | bits).
 const TAG_SEGB: [u8; 4] = *b"SEGB";
 /// Optional: collocations (fst::Set of strings).
 const TAG_COLL: [u8; 4] = *b"COLL";
@@ -160,6 +160,113 @@ fn read_varint(b: &[u8], mut at: usize) -> Option<(usize, usize)> {
     }
 }
 
+fn decode_utf16_surface(pool: &[u8], off: usize) -> String {
+    let Some((unit_count, start)) = read_varint(pool, off) else {
+        return String::new();
+    };
+    let Some(byte_len) = unit_count.checked_mul(2) else {
+        return String::new();
+    };
+    let Some(end) = start.checked_add(byte_len) else {
+        return String::new();
+    };
+    let Some(bytes) = pool.get(start..end) else {
+        return String::new();
+    };
+    let units = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c));
+    let mut s = String::with_capacity(unit_count);
+    for r in char::decode_utf16(units) {
+        let Ok(ch) = r else {
+            return String::new();
+        };
+        s.push(ch);
+    }
+    s
+}
+
+struct Segb {
+    size: usize,
+    col_classes: usize,
+    row_class: Range<usize>,
+    col_class: Range<usize>,
+    bits: Range<usize>,
+}
+
+fn encode_segb(table: &BoundaryTable) -> Vec<u8> {
+    let size = table.size;
+    let words = size.div_ceil(64);
+    let mut row_map: HashMap<Vec<u64>, u16> = HashMap::new();
+    let mut row_reps: Vec<u16> = Vec::new();
+    let mut row_class: Vec<u16> = Vec::with_capacity(size);
+    let mut buf = vec![0u64; words];
+
+    for r in 0..size {
+        buf.fill(0);
+        for l in 0..size {
+            if table.get(r as u16, l as u16) {
+                buf[l / 64] |= 1u64 << (l % 64);
+            }
+        }
+        let rc = match row_map.get(&buf) {
+            Some(&c) => c,
+            None => {
+                let c = row_reps.len() as u16;
+                row_reps.push(r as u16);
+                row_map.insert(buf.clone(), c);
+                c
+            }
+        };
+        row_class.push(rc);
+    }
+
+    let mut col_map: HashMap<Vec<u64>, u16> = HashMap::new();
+    let mut col_reps: Vec<u16> = Vec::new();
+    let mut col_class: Vec<u16> = Vec::with_capacity(size);
+    for l in 0..size {
+        buf.fill(0);
+        for r in 0..size {
+            if table.get(r as u16, l as u16) {
+                buf[r / 64] |= 1u64 << (r % 64);
+            }
+        }
+        let cc = match col_map.get(&buf) {
+            Some(&c) => c,
+            None => {
+                let c = col_reps.len() as u16;
+                col_reps.push(l as u16);
+                col_map.insert(buf.clone(), c);
+                c
+            }
+        };
+        col_class.push(cc);
+    }
+
+    let r_classes = row_reps.len();
+    let c_classes = col_reps.len();
+    let bit_bytes = (r_classes * c_classes).div_ceil(8);
+    let mut segb = Vec::with_capacity(12 + size * 4 + bit_bytes);
+    segb.extend_from_slice(&(size as u32).to_le_bytes());
+    segb.extend_from_slice(&(r_classes as u32).to_le_bytes());
+    segb.extend_from_slice(&(c_classes as u32).to_le_bytes());
+    for rc in row_class {
+        segb.extend_from_slice(&rc.to_le_bytes());
+    }
+    for cc in col_class {
+        segb.extend_from_slice(&cc.to_le_bytes());
+    }
+    let bits_start = segb.len();
+    segb.resize(bits_start + bit_bytes, 0);
+    for (rc, &rep_r) in row_reps.iter().enumerate() {
+        for (cc, &rep_l) in col_reps.iter().enumerate() {
+            if table.get(rep_r, rep_l) {
+                let bit = rc * c_classes + cc;
+                segb[bits_start + bit / 8] |= 1 << (bit % 8);
+            }
+        }
+    }
+    segb
+}
+
 /// Read-only dictionary over an owned buffer or a memory map.
 pub struct Dictionary {
     data: Arc<Storage>,
@@ -171,8 +278,8 @@ pub struct Dictionary {
     posc: Range<usize>,
     posn_offsets: Range<usize>,
     posn_blob: Range<usize>,
-    /// (size, bits range) when the dictionary carries segmenter rules.
-    segb: Option<(usize, Range<usize>)>,
+    /// Class-compressed segmenter rules, when present.
+    segb: Option<Segb>,
     collocations: Option<Set<SectionBytes>>,
     /// (count, payload range) when the dictionary carries boundary.def penalties.
     bdry: Option<(usize, Range<usize>)>,
@@ -199,10 +306,10 @@ impl Dictionary {
             return Err(format_err("bad magic"));
         }
         let version = read_u32(b, 8);
-        if version == 1 {
-            return Err(format_err(
-                "unsupported dictionary version 1; please rebuild the dictionary with ime-dictc",
-            ));
+        if version < VERSION {
+            return Err(format_err(format!(
+                "unsupported dictionary version {version}; please rebuild the dictionary with ime-dictc"
+            )));
         }
         if version != VERSION {
             return Err(format_err(format!("unsupported version {version}")));
@@ -271,14 +378,46 @@ impl Dictionary {
         let segb = match sections.get(&TAG_SEGB) {
             None => None,
             Some(r) => {
-                if r.len() < 4 {
+                if r.len() < 12 {
                     return Err(format_err("segmenter section size"));
                 }
                 let size = read_u32(b, r.start) as usize;
-                if size != conn_size || r.len() != 4 + (size * size).div_ceil(8) {
+                let row_classes = read_u32(b, r.start + 4) as usize;
+                let col_classes = read_u32(b, r.start + 8) as usize;
+                if size != conn_size || (size > 0 && (row_classes == 0 || col_classes == 0)) {
                     return Err(format_err("segmenter section size"));
                 }
-                Some((size, r.start + 4..r.end))
+                let class_bytes = size
+                    .checked_mul(4)
+                    .ok_or_else(|| format_err("segmenter section size"))?;
+                let rc_cells = row_classes
+                    .checked_mul(col_classes)
+                    .ok_or_else(|| format_err("segmenter section size"))?;
+                let expected = 12usize
+                    .checked_add(class_bytes)
+                    .and_then(|n| n.checked_add(rc_cells.div_ceil(8)))
+                    .ok_or_else(|| format_err("segmenter section size"))?;
+                if r.len() != expected {
+                    return Err(format_err("segmenter section size"));
+                }
+                let row_class = r.start + 12..r.start + 12 + size * 2;
+                let col_class = row_class.end..row_class.end + size * 2;
+                let bits = col_class.end..r.end;
+                for i in 0..size {
+                    if read_u16(b, row_class.start + i * 2) as usize >= row_classes {
+                        return Err(format_err("segmenter row class out of range"));
+                    }
+                    if read_u16(b, col_class.start + i * 2) as usize >= col_classes {
+                        return Err(format_err("segmenter col class out of range"));
+                    }
+                }
+                Some(Segb {
+                    size,
+                    col_classes,
+                    row_class,
+                    col_class,
+                    bits,
+                })
             }
         };
 
@@ -375,13 +514,16 @@ impl Dictionary {
     /// Segment boundary between a word with right id `rid` and the next word's `lid`,
     /// or `None` when the dictionary has no segmenter rules.
     pub fn is_boundary(&self, rid: u16, lid: u16) -> Option<bool> {
-        let (size, range) = self.segb.as_ref()?;
+        let segb = self.segb.as_ref()?;
         let (r, l) = (rid as usize, lid as usize);
-        if r >= *size || l >= *size {
+        if r >= segb.size || l >= segb.size {
             return Some(true);
         }
-        let bit = r * size + l;
-        let byte = self.bytes()[range.start + bit / 8];
+        let b = self.bytes();
+        let rc = read_u16(b, segb.row_class.start + r * 2) as usize;
+        let cc = read_u16(b, segb.col_class.start + l * 2) as usize;
+        let bit = rc * segb.col_classes + cc;
+        let byte = b[segb.bits.start + bit / 8];
         Some(byte & (1 << (bit % 8)) != 0)
     }
 
@@ -492,11 +634,7 @@ impl Dictionary {
             KIND_STORED => {
                 let off = (tail & (MAX_STR_OFFSET as u32)) as usize;
                 let pool = &b[self.strings.clone()];
-                let s = read_varint(pool, off)
-                    .and_then(|(len, start)| pool.get(start..start.checked_add(len)?))
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                    .unwrap_or("");
-                Cow::Borrowed(s)
+                Cow::Owned(decode_utf16_surface(pool, off))
             }
             KIND_READING => Cow::Borrowed(reading),
             KIND_KATAKANA => Cow::Owned(hiragana_to_katakana(reading)),
@@ -685,8 +823,10 @@ impl DictionaryBuilder {
                             return Err(format_err("string pool too large"));
                         }
                         let o = strings.len() as u32;
-                        write_varint(&mut strings, e.surface.len());
-                        strings.extend_from_slice(e.surface.as_bytes());
+                        write_varint(&mut strings, e.surface.encode_utf16().count());
+                        for u in e.surface.encode_utf16() {
+                            strings.extend_from_slice(&u.to_le_bytes());
+                        }
                         string_offsets.insert(e.surface.as_str(), o);
                         o
                     }
@@ -751,8 +891,7 @@ impl DictionaryBuilder {
                     table.size, conn.size
                 )));
             }
-            segb.extend_from_slice(&(table.size as u32).to_le_bytes());
-            segb.extend_from_slice(&table.bits);
+            segb = encode_segb(table);
         }
         let coll = if self.collocations.is_empty() {
             Vec::new()
@@ -997,12 +1136,53 @@ mod tests {
         let rules = crate::segmenter::parse_segmenter_def(include_str!("../../../data/test/segmenter.def")).unwrap();
         let boundaries = crate::segmenter::compile_boundaries(&rules, &pos_names).unwrap();
         b.set_pos_names(pos_names);
-        b.set_boundaries(boundaries);
+        b.set_boundaries(boundaries.clone());
         let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
         assert!(dict.has_segmenter());
         assert_eq!(dict.is_boundary(2, 6), Some(false));
         assert_eq!(dict.is_boundary(6, 1), Some(true));
         assert_eq!(dict.is_boundary(14, 1), Some(false));
+        for r in 0..boundaries.size as u16 {
+            for l in 0..boundaries.size as u16 {
+                assert_eq!(dict.is_boundary(r, l), Some(boundaries.get(r, l)));
+            }
+        }
+        assert_eq!(dict.is_boundary(boundaries.size as u16, 0), Some(true));
+        assert_eq!(dict.is_boundary(0, boundaries.size as u16), Some(true));
+    }
+
+    #[test]
+    fn segmenter_all_rows_equal_encodes_single_row_class() {
+        let size = 4usize;
+        let mut bits = vec![0u8; (size * size).div_ceil(8)];
+        for r in 0..size {
+            for l in 0..size {
+                if l % 2 == 0 {
+                    let bit = r * size + l;
+                    bits[bit / 8] |= 1 << (bit % 8);
+                }
+            }
+        }
+        let table = BoundaryTable { size, bits };
+        let encoded = encode_segb(&table);
+        assert_eq!(read_u32(&encoded, 0), size as u32);
+        assert_eq!(read_u32(&encoded, 4), 1); // R == 1
+        assert_eq!(read_u32(&encoded, 8), 2); // C == 2 (even vs odd columns)
+
+        let mut b = DictionaryBuilder::new();
+        b.set_connection(ConnectionMatrix {
+            size,
+            costs: vec![0; size * size],
+        });
+        b.set_pos_names(vec!["BOS/EOS,*".into(); size]);
+        b.set_boundaries(table.clone());
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        for r in 0..size as u16 {
+            for l in 0..size as u16 {
+                assert_eq!(dict.is_boundary(r, l), Some(table.get(r, l)));
+            }
+        }
+        assert_eq!(dict.is_boundary(size as u16, 0), Some(true));
     }
 
     #[test]
@@ -1119,24 +1299,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_version_1_with_rebuild_hint() {
-        let mut bytes = Vec::with_capacity(HEADER_SIZE);
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        match Dictionary::from_bytes(bytes) {
-            Err(DictError::Format(msg)) => assert!(
-                msg.contains("ime-dictc"),
-                "expected rebuild hint mentioning ime-dictc, got: {msg}"
-            ),
-            other => panic!("expected DictError::Format, got {}", other.err().unwrap()),
+    fn rejects_older_versions_with_rebuild_hint() {
+        for old_version in [1u32, 2u32] {
+            let mut bytes = Vec::with_capacity(HEADER_SIZE);
+            bytes.extend_from_slice(&MAGIC);
+            bytes.extend_from_slice(&old_version.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            match Dictionary::from_bytes(bytes) {
+                Err(DictError::Format(msg)) => assert!(
+                    msg.contains("ime-dictc"),
+                    "expected rebuild hint mentioning ime-dictc for version {old_version}, got: {msg}"
+                ),
+                other => panic!(
+                    "expected DictError::Format for version {old_version}, got {}",
+                    other.err().unwrap()
+                ),
+            }
         }
     }
 
     #[test]
     fn surface_kinds_and_varint_roundtrip() {
-        let long_surface = "漢".repeat(100); // 300 bytes -> 2-byte varint
-        assert_eq!(long_surface.len(), 300);
+        let surface_100 = "漢".repeat(100); // 100 UTF-16 code units -> 1-byte varint
+        let surface_200 = "漢".repeat(200); // 200 UTF-16 code units -> 2-byte varint
+        assert_eq!(surface_200.encode_utf16().count(), 200);
+        let non_bmp = "𠮷野家"; // '𠮷' is a surrogate pair (2 UTF-16 code units)
+        assert_eq!(non_bmp.encode_utf16().count(), 4);
 
         let mut b = DictionaryBuilder::new();
         b.add_entries(vec![
@@ -1166,7 +1354,21 @@ mod tests {
                 lid: 1,
                 rid: 2,
                 cost: 400,
-                surface: long_surface.clone(), // kind 0: 300-byte surface
+                surface: surface_100.clone(), // kind 0: 100-unit surface (1-byte varint)
+            },
+            RawEntry {
+                reading: "あいう".into(),
+                lid: 1,
+                rid: 2,
+                cost: 500,
+                surface: surface_200.clone(), // kind 0: 200-unit surface (2-byte varint)
+            },
+            RawEntry {
+                reading: "あいう".into(),
+                lid: 1,
+                rid: 2,
+                cost: 600,
+                surface: non_bmp.into(), // kind 0: surrogate pair
             },
             RawEntry {
                 reading: "ゔぁゝゞ".into(),
@@ -1190,7 +1392,7 @@ mod tests {
 
         // lookup
         let tokens = dict.lookup("あいう");
-        assert_eq!(tokens.len(), 4);
+        assert_eq!(tokens.len(), 6);
         assert_eq!(&*tokens[0].surface, "あいう");
         assert!(matches!(tokens[0].surface, Cow::Borrowed(_)));
         assert_eq!((tokens[0].lid, tokens[0].rid, tokens[0].cost), (1, 2, 100));
@@ -1200,12 +1402,20 @@ mod tests {
         assert_eq!((tokens[1].lid, tokens[1].rid, tokens[1].cost), (2, 1, 200));
 
         assert_eq!(&*tokens[2].surface, "愛憂");
-        assert!(matches!(tokens[2].surface, Cow::Borrowed(_)));
+        assert!(matches!(tokens[2].surface, Cow::Owned(_)));
         assert_eq!((tokens[2].lid, tokens[2].rid, tokens[2].cost), (1, 1, 300));
 
-        assert_eq!(&*tokens[3].surface, long_surface);
-        assert!(matches!(tokens[3].surface, Cow::Borrowed(_)));
+        assert_eq!(&*tokens[3].surface, surface_100);
+        assert!(matches!(tokens[3].surface, Cow::Owned(_)));
         assert_eq!((tokens[3].lid, tokens[3].rid, tokens[3].cost), (1, 2, 400));
+
+        assert_eq!(&*tokens[4].surface, surface_200);
+        assert!(matches!(tokens[4].surface, Cow::Owned(_)));
+        assert_eq!((tokens[4].lid, tokens[4].rid, tokens[4].cost), (1, 2, 500));
+
+        assert_eq!(&*tokens[5].surface, non_bmp);
+        assert!(matches!(tokens[5].surface, Cow::Owned(_)));
+        assert_eq!((tokens[5].lid, tokens[5].rid, tokens[5].cost), (1, 2, 600));
 
         let vu_tokens = dict.lookup("ゔぁゝゞ");
         assert_eq!(vu_tokens.len(), 1);
@@ -1217,7 +1427,7 @@ mod tests {
         let input = "あいうえお";
         let matches = dict.common_prefix_search(input);
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].count, 4);
+        assert_eq!(matches[0].count, 6);
         let cp_tokens: Vec<_> = dict
             .tokens(&input[..matches[0].len], matches[0].first, matches[0].count)
             .collect();
@@ -1227,7 +1437,7 @@ mod tests {
         let pred = dict.predictive_search("あい", 10);
         assert_eq!(pred.len(), 1);
         assert_eq!(pred[0].0, "あいう");
-        assert_eq!(pred[0].1.count, 4);
+        assert_eq!(pred[0].1.count, 6);
         let pred_tokens: Vec<_> = dict
             .tokens(&pred[0].0, pred[0].1.first, pred[0].1.count)
             .collect();
