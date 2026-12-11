@@ -682,3 +682,13 @@ fn enter_without_selection_commits_kana() {
     let resp = s.handle(Key::Enter);
     assert_eq!(resp.commit, Some("きし".to_string()));
 }
+
+#[test]
+fn pending_romaji_keeps_predictions() {
+    let mut s = Session::new(fake());
+    // "kishik": the trailing "k" is still romaji, so predictions stay those of "きし".
+    let resp = type_str(&mut s, "kishik");
+    assert_eq!(resp.preedit.text(), "きしk");
+    let view = resp.predictions.expect("predictions stay while romaji is pending");
+    assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者会見", "岸辺"]);
+}

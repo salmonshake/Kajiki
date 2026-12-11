@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -174,21 +174,43 @@ fn visible_area(anchor: Bounds<Pixels>) -> Bounds<Pixels> {
     panel::visible_area_for(&panel::screen_areas(), anchor).unwrap_or(anchor)
 }
 
-/// Resizes `window` through GPUI, then moves it to `origin` and shows it.
-/// GPUI applies the resize on its foreground executor, so the move is queued
-/// behind it: AppKit keeps the bottom-left corner on resize, and moving first
-/// would leave the panel shifted.
+/// Whether to print show/frame latencies to stderr (`REMOZC_UI_TRACE=1`).
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("REMOZC_UI_TRACE").is_some())
+}
+
+/// Moves the panel to `origin`, shows it, and (when tracing) reports how long
+/// after `start` it was shown and drawn.
+fn show(window: &mut gpui::Window, origin: Point<Pixels>, start: Instant) {
+    panel::show_top_left(window, origin);
+    if tracing() {
+        let shown = start.elapsed();
+        window.on_next_frame(move |_, _| {
+            eprintln!("trace: shown {shown:?} drawn {:?}", start.elapsed());
+        });
+    }
+}
+
+/// Resizes `window` through GPUI if needed, then moves it to `origin` and
+/// shows it. GPUI applies a resize on its foreground executor, so the move is
+/// queued behind it: AppKit keeps the bottom-left corner on resize, and moving
+/// first would leave the panel shifted. Without a resize the panel is shown
+/// right away.
 fn present<V: 'static>(
     window: &mut gpui::Window,
     cx: &mut gpui::Context<V>,
     panel_size: Size<Pixels>,
     origin: Point<Pixels>,
 ) {
-    if window.viewport_size() != panel_size {
-        window.resize(panel_size);
+    let start = Instant::now();
+    if window.viewport_size() == panel_size {
+        show(window, origin, start);
+        return;
     }
+    window.resize(panel_size);
     cx.spawn_in(window, async move |_, cx| {
-        let _ = cx.update(|window, _| panel::show_top_left(window, origin));
+        let _ = cx.update(|window, _| show(window, origin, start));
     })
     .detach();
 }
@@ -204,6 +226,10 @@ fn offscreen_options(w: f32, h: f32) -> WindowOptions {
         show: true,
         kind: WindowKind::PopUp,
         is_movable: false,
+        // This app never becomes active, so GPUI's default ~30 fps cap for
+        // inactive windows would apply to every update. Draw at full rate.
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
         ..Default::default()
     }
 }

@@ -69,6 +69,12 @@ impl UiLink {
         }
     }
 
+    /// Starts the helper now, so the first candidate window does not wait for
+    /// it to launch (GPUI start-up and shader compilation take a while).
+    pub fn warm_up(&self) {
+        self.ensure_helper();
+    }
+
     fn ensure_helper(&self) {
         let Some(path) = &self.helper_path else { return };
         let Ok(mut helper) = self.helper.lock() else { return };

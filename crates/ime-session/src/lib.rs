@@ -22,7 +22,7 @@ pub enum Key {
     Tab,
 }
 
-const MIN_PREDICT_CHARS: usize = 2;
+const MIN_PREDICT_CHARS: usize = 1;
 const PREDICT_LIMIT: usize = 5;
 
 /// What the session needs from the conversion engine (a fake in tests).
@@ -362,12 +362,15 @@ impl<C: Converter> Session<C> {
             self.prediction = None;
             return;
         };
-        let reading = composer.peek_finished();
+        // Predict from the kana typed so far: romaji still pending ("kis" is
+        // "き" + "s") would find nothing and make the panel blink per key.
+        let finished = composer.peek_finished();
+        let reading = finished.trim_end_matches(|c: char| c.is_ascii_alphabetic());
         if reading.chars().count() < MIN_PREDICT_CHARS {
             self.prediction = None;
             return;
         }
-        let items = self.converter.predict(&reading, PREDICT_LIMIT);
+        let items = self.converter.predict(reading, PREDICT_LIMIT);
         self.prediction = if items.is_empty() {
             None
         } else {

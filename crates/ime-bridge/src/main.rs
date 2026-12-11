@@ -167,8 +167,12 @@ fn main() {
     let _server: Option<Retained<IMKServer>> = unsafe {
         msg_send![IMKServer::alloc(), initWithName: &*connection, bundleIdentifier: bundle_id.as_deref()]
     };
-    // Load the dictionary now rather than on the first key.
+    // Load the dictionary and start the UI helper now rather than on the
+    // first key.
     let _ = engine();
+    if let Some(ui) = ui() {
+        ui.warm_up();
+    }
 
     NSApplication::sharedApplication(mtm).run();
 }
