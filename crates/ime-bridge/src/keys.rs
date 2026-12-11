@@ -25,7 +25,8 @@ pub struct Modifiers {
 }
 
 /// Maps a key-down to a session key. `None` means the input method should not
-/// handle it (shortcuts, Tab, function keys…), so the client gets it.
+/// handle it (shortcuts, function keys…), so the client gets it. Tab goes to
+/// the session, which passes it through when nothing is being typed.
 pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> {
     if mods.command || mods.control {
         return None;
@@ -43,7 +44,7 @@ pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> 
         KEY_RIGHT => Key::Right,
         KEY_DOWN => Key::Down,
         KEY_UP => Key::Up,
-        KEY_TAB => return None,
+        KEY_TAB => Key::Tab,
         _ => {
             let mut chars = characters.chars();
             let c = chars.next()?;
@@ -89,14 +90,14 @@ mod tests {
         assert_eq!(map_key(KEY_LEFT, "\u{F702}", SHIFT), Some(Key::ShiftLeft));
         assert_eq!(map_key(KEY_RIGHT, "\u{F703}", SHIFT), Some(Key::ShiftRight));
         assert_eq!(map_key(KEY_UP, "\u{F700}", NONE), Some(Key::Up));
+        assert_eq!(map_key(KEY_TAB, "\t", NONE), Some(Key::Tab));
         assert_eq!(map_key(KEY_DOWN, "\u{F701}", NONE), Some(Key::Down));
     }
 
     #[test]
-    fn shortcuts_tab_and_function_keys_pass_through() {
+    fn shortcuts_and_function_keys_pass_through() {
         assert_eq!(map_key(8, "c", Modifiers { command: true, ..NONE }), None);
         assert_eq!(map_key(0, "a", Modifiers { control: true, ..NONE }), None);
-        assert_eq!(map_key(KEY_TAB, "\t", NONE), None);
         assert_eq!(map_key(122, "\u{F704}", NONE), None); // F1
         assert_eq!(map_key(0, "", NONE), None);
     }

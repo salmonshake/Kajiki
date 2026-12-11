@@ -128,6 +128,7 @@ impl Controller {
             && !text.is_empty()
         {
             insert_text(client, &text);
+            crate::save_history_soon();
         }
         self.hide_ui();
     }
@@ -155,8 +156,19 @@ impl Controller {
                 self.ivars().ui_shown.set(true);
                 ACTIVE.with(|a| *a.borrow_mut() = Some(self.retain()));
             }
+        } else if let Some(view) = &response.predictions {
+            // Predictions hang under the start of the composition.
+            let anchor = caret_rect(client, 0);
+            let items = view.items.iter().map(|c| Item { text: c.surface.clone(), annotation: annotation(c.source) }).collect();
+            if let Some(ui) = ui() {
+                ui.send(&ToUi::Prediction { anchor, items, selected: view.selected, locale: locale() });
+                self.ivars().ui_shown.set(true);
+            }
         } else {
             self.hide_ui();
+        }
+        if response.commit.is_some() {
+            crate::save_history_soon();
         }
         if let Some(mode) = response.mode_changed {
             let mode = match mode {

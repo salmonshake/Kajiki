@@ -15,6 +15,7 @@ mod main_queue;
 mod ui_link;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ime_core::{Engine, EngineConfig};
@@ -53,6 +54,27 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             Engine::open(&dic, config).ok().map(Arc::new)
         })
         .clone()
+}
+
+/// Writes the learned history a couple of seconds after a commit, on a
+/// background thread; commits in the meantime share the one write.
+pub(crate) fn save_history_soon() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(engine) = engine() else {
+        PENDING.store(false, Ordering::Release);
+        return;
+    };
+    let spawned = std::thread::Builder::new().name("save-history".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        PENDING.store(false, Ordering::Release);
+        let _ = engine.save_history();
+    });
+    if spawned.is_err() {
+        PENDING.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) fn ui() -> Option<&'static UiLink> {
