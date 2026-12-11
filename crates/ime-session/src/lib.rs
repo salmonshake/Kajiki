@@ -1,2 +1,324 @@
 //! Input session: the state machine between key events and the text client.
 //! It knows nothing about macOS; ime-bridge maps NSEvent to `Key` and applies `Response`.
+
+use ime_core::{Candidate, CandidateSource, Composer, Conversion, Engine};
+
+/// A key event, already decoded by the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Space,
+    Enter,
+    Backspace,
+    Escape,
+    Left,
+    Right,
+    Up,
+    Down,
+    ShiftLeft,
+    ShiftRight,
+    Eisu,
+    Kana,
+}
+
+/// What the session needs from the conversion engine (a fake in tests).
+pub trait Converter {
+    fn convert(&self, reading: &str) -> Conversion;
+    fn learn(&self, candidate: &Candidate);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Hiragana,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentStyle {
+    Input,
+    Converted,
+    Focused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreeditPart {
+    pub text: String,
+    pub style: SegmentStyle,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Preedit {
+    pub parts: Vec<PreeditPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateView {
+    pub items: Vec<Candidate>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Response {
+    /// false: the key was not consumed and the client should handle it.
+    pub handled: bool,
+    /// Text to insert (commit) before showing `preedit`.
+    pub commit: Option<String>,
+    /// The marked text after this key (empty = none).
+    pub preedit: Preedit,
+    /// The candidate window, when it is open.
+    pub candidates: Option<CandidateView>,
+    /// Set when the input mode changed on this key.
+    pub mode_changed: Option<Mode>,
+}
+
+pub struct Session<C: Converter> {
+    converter: C,
+    mode: Mode,
+    state: State,
+}
+
+enum State {
+    Empty,
+    Composing(Composer),
+    Converting(Converting),
+}
+
+struct Seg {
+    reading: String,
+    candidates: Vec<Candidate>,
+    selected: usize,
+}
+
+struct Converting {
+    segments: Vec<Seg>,
+    focus: usize,
+    window_open: bool,
+}
+
+impl Converter for Engine {
+    fn convert(&self, reading: &str) -> Conversion {
+        self.convert(reading)
+    }
+
+    fn learn(&self, candidate: &Candidate) {
+        self.learn(candidate);
+    }
+}
+
+impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
+    fn convert(&self, reading: &str) -> Conversion {
+        (**self).convert(reading)
+    }
+
+    fn learn(&self, candidate: &Candidate) {
+        (**self).learn(candidate);
+    }
+}
+
+impl Preedit {
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for part in &self.parts {
+            out.push_str(&part.text);
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.iter().all(|p| p.text.is_empty())
+    }
+
+    /// UTF-16 offset of the start of the Focused part, or of the end when none is focused.
+    pub fn focus_utf16(&self) -> usize {
+        let mut offset = 0;
+        for part in &self.parts {
+            if part.style == SegmentStyle::Focused {
+                return offset;
+            }
+            offset += part.text.encode_utf16().count();
+        }
+        offset
+    }
+}
+
+impl<C: Converter> Session<C> {
+    pub fn new(converter: C) -> Self {
+        Self {
+            converter,
+            mode: Mode::Hiragana,
+            state: State::Empty,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn handle(&mut self, key: Key) -> Response {
+        if self.mode == Mode::Direct {
+            return self.respond(false, None);
+        }
+
+        match &mut self.state {
+            State::Empty => match key {
+                Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                    let mut composer = Composer::new();
+                    composer.push(c);
+                    self.state = State::Composing(composer);
+                    self.respond(true, None)
+                }
+                _ => self.respond(false, None),
+            },
+            State::Composing(composer) => match key {
+                Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                    composer.push(c);
+                    self.respond(true, None)
+                }
+                Key::Backspace => {
+                    composer.backspace();
+                    if composer.is_empty() {
+                        self.state = State::Empty;
+                    }
+                    self.respond(true, None)
+                }
+                Key::Escape => {
+                    self.state = State::Empty;
+                    self.respond(true, None)
+                }
+                Key::Enter => {
+                    let committed = composer.finish();
+                    self.state = State::Empty;
+                    self.respond(true, Some(committed))
+                }
+                Key::Space | Key::Down => {
+                    let reading = composer.finish();
+                    self.start_conversion(reading)
+                }
+                _ => self.respond(true, None),
+            },
+            State::Converting(_) => self.handle_converting(key),
+        }
+    }
+
+    /// Commits whatever is pending (the client lost focus). Learns converted candidates.
+    pub fn commit_all(&mut self) -> Option<String> {
+        match std::mem::replace(&mut self.state, State::Empty) {
+            State::Empty => None,
+            State::Composing(mut composer) => Some(composer.finish()),
+            State::Converting(converting) => {
+                let mut committed = String::new();
+                for seg in &converting.segments {
+                    if let Some(cand) = seg.candidates.get(seg.selected) {
+                        committed.push_str(&cand.surface);
+                        self.converter.learn(cand);
+                    }
+                }
+                Some(committed)
+            }
+        }
+    }
+
+    fn handle_converting(&mut self, key: Key) -> Response {
+        match key {
+            Key::Enter => {
+                let commit = self.commit_all();
+                self.respond(true, commit)
+            }
+            _ => self.respond(true, None),
+        }
+    }
+
+    fn make_seg(reading: String, candidates: Vec<Candidate>) -> Seg {
+        let mut seg = Seg {
+            reading,
+            candidates,
+            selected: 0,
+        };
+        if seg.candidates.is_empty() {
+            seg.candidates.push(Candidate::new(
+                &seg.reading,
+                &seg.reading,
+                0,
+                CandidateSource::Hiragana,
+            ));
+        }
+        seg
+    }
+
+    fn start_conversion(&mut self, reading: String) -> Response {
+        let conversion = self.converter.convert(&reading);
+        let segments = if conversion.segments.is_empty() {
+            vec![Self::make_seg(reading, conversion.candidates)]
+        } else {
+            conversion
+                .segments
+                .into_iter()
+                .map(|s| Self::make_seg(s.reading, s.candidates))
+                .collect()
+        };
+        self.state = State::Converting(Converting {
+            segments,
+            focus: 0,
+            window_open: false,
+        });
+        self.respond(true, None)
+    }
+
+    fn preedit(&self) -> Preedit {
+        match &self.state {
+            State::Empty => Preedit::default(),
+            State::Composing(composer) => Preedit {
+                parts: vec![PreeditPart {
+                    text: composer.preedit(),
+                    style: SegmentStyle::Input,
+                }],
+            },
+            State::Converting(conv) => {
+                let parts = conv
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, seg)| {
+                        let text = seg
+                            .candidates
+                            .get(seg.selected)
+                            .map(|c| c.surface.clone())
+                            .unwrap_or_default();
+                        let style = if i == conv.focus {
+                            SegmentStyle::Focused
+                        } else {
+                            SegmentStyle::Converted
+                        };
+                        PreeditPart { text, style }
+                    })
+                    .collect();
+                Preedit { parts }
+            }
+        }
+    }
+
+    fn candidate_view(&self) -> Option<CandidateView> {
+        match &self.state {
+            State::Converting(conv) if conv.window_open => {
+                conv.segments.get(conv.focus).map(|seg| CandidateView {
+                    items: seg.candidates.clone(),
+                    selected: seg.selected,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn respond(&self, handled: bool, commit: Option<String>) -> Response {
+        Response {
+            handled,
+            commit,
+            preedit: self.preedit(),
+            candidates: self.candidate_view(),
+            mode_changed: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
