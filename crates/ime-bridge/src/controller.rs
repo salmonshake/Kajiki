@@ -29,8 +29,9 @@ const HILITE_RAW_TEXT: isize = 2;
 const HILITE_CONVERTED_TEXT: isize = 4;
 const HILITE_SELECTED_CONVERTED_TEXT: isize = 5;
 
-/// TIS property tag for the text service input mode (`'immd'`).
-const K_TEXT_SERVICE_INPUT_MODE_PROPERTY_TAG: isize = 0x696d6d64;
+/// TextServices.h `kTextServiceInputModePropertyTag` (= `kTSMDocumentInputModePropertyTag`, `'imim'`):
+/// the tag of the input-mode value IMK sends when an input mode is chosen.
+const K_TEXT_SERVICE_INPUT_MODE_PROPERTY_TAG: isize = 0x696d_696d;
 
 thread_local! {
     /// The controller whose candidate window is showing (main thread only), so
@@ -432,6 +433,11 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_mode_tag_is_imim() {
+        assert_eq!(K_TEXT_SERVICE_INPUT_MODE_PROPERTY_TAG, u32::from_be_bytes(*b"imim") as isize);
+    }
 
     #[test]
     fn settings_menu_title_is_localized() {
