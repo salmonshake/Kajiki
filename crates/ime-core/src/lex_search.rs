@@ -2,9 +2,9 @@
 //!
 //! Pass 1 (`ViterbiScratch`) produces forward costs and a pruned backward cost for
 //! every lattice node. This module re-runs a small Viterbi DP over only the pruned
-//! nodes, folding in coarse lexical-stem bigram costs (`LEXB`), adverb skipping, and
-//! user-history protection, then enumerates the N-best paths with an exact backward
-//! A* over the resulting state graph.
+//! nodes, folding in coarse lexical-stem bigram costs (`LEXB`) and adverb skipping,
+//! then enumerates the N-best paths with an exact backward A* over the resulting
+//! state graph.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -17,7 +17,6 @@ use ime_dict::{Dictionary, Kana2Cache};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::connector::Connector;
-use crate::history::UserHistory;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
 use crate::viterbi::{ConnCost, FastConn, Span, ViterbiScratch, INF};
 
@@ -30,15 +29,6 @@ pub(crate) const MAX_PRUNED_HOMOPHONES: usize = 12;
 pub(crate) const MAX_STATES_PER_POS: usize = 24;
 /// Safety cap on the number of backward A* pops.
 const MAX_LEX_POPS: usize = 10_000;
-
-// History-protection flags on `PrunedNode`.
-const HIST_SELF: u8 = 1 << 0;
-const HIST_SPAN: u8 = 1 << 1;
-// Protection/suppression bits carried by `LexState::state_hist`.
-const PREV_PROTECTED: u8 = 1 << 0;
-const PREV_SUPPRESSED: u8 = 1 << 1;
-const NON_ADV_PROTECTED: u8 = 1 << 2;
-const NON_ADV_SUPPRESSED: u8 = 1 << 3;
 
 /// Engine id for the train workspace's `Kana2Cache` (a single fixed id suffices:
 /// the workspace is used with one dictionary at a time).
@@ -77,7 +67,6 @@ struct PrunedNode {
     bwd_after: i32,
     lex_tag: u8,
     stem_id: u16,
-    history_flags: u8,
 }
 
 /// A sentence-local interned stem. `stem_id == 0` means "no stem (BOS)"; ids `1..`
@@ -95,7 +84,6 @@ struct LexState {
     rid: u16,
     prev_stem: u16,
     prev_non_adv: u16,
-    state_hist: u8,
     fwd_cost: i32,
     beam_score: i32,
     edge_head: u32,
@@ -118,28 +106,8 @@ struct LexAStarState {
 }
 
 #[inline]
-fn pack_state_key(rid: u16, prev_stem: u16, prev_non_adv: u16, state_hist: u8) -> u64 {
-    (u64::from(rid) << 40)
-        | (u64::from(prev_stem) << 24)
-        | (u64::from(prev_non_adv) << 8)
-        | u64::from(state_hist)
-}
-
-#[inline]
-fn apply_hist_guard(
-    raw: i32,
-    src_prot: bool,
-    src_supp: bool,
-    dst_prot: bool,
-    dst_supp: bool,
-) -> i32 {
-    if src_supp || dst_supp {
-        raw.max(0) // no bonus for a non-learned competitor
-    } else if src_prot || dst_prot {
-        raw.min(0) // no penalty on a learned word
-    } else {
-        raw
-    }
+fn pack_state_key(rid: u16, prev_stem: u16, prev_non_adv: u16) -> u64 {
+    (u64::from(rid) << 40) | (u64::from(prev_stem) << 24) | (u64::from(prev_non_adv) << 8)
 }
 
 /// Reusable Pass-2 workspace (thread-local in the inference engine, owned by
@@ -164,7 +132,6 @@ pub(crate) struct LexSearchScratch {
     tmp_cands: Vec<(usize, u32, i32, FastNode)>,
     tmp_group_map: FxHashMap<u64, usize>,
     tmp_group_keys: Vec<u64>,
-    tmp_ends: Vec<u16>,
 }
 
 impl LexSearchScratch {
@@ -184,7 +151,6 @@ impl LexSearchScratch {
         self.tmp_cands.clear();
         self.tmp_group_map.clear();
         self.tmp_group_keys.clear();
-        self.tmp_ends.clear();
 
         let n = span.end + 1;
         if self.pnode_offsets.len() < n {
@@ -278,52 +244,7 @@ impl LexSearchScratch {
             bwd_after,
             lex_tag,
             stem_id,
-            history_flags: 0,
         });
-    }
-
-    /// Sets `HIST_SELF` / `HIST_SPAN` on the pruned nodes appended for one begin
-    /// position (all sharing `begin == pos`).
-    fn apply_history_flags(
-        &mut self,
-        dict: &Dictionary,
-        lattice: &FastLattice,
-        reading: &str,
-        start: usize,
-        history: &UserHistory,
-        surf_cache: &mut NodeSurfCache,
-    ) {
-        for i in start..self.pnodes.len() {
-            let pn = self.pnodes[i];
-            let node = lattice.node(pn.lattice_idx);
-            let r_slice = lattice.reading_slice(reading, pn.begin as usize, pn.end as usize);
-            let hit = if node.is_reading_surface() {
-                history.get(r_slice, r_slice).is_some()
-            } else {
-                let surf = surf_cache.get_or_decode(dict, lattice, reading, pn.lattice_idx, node);
-                history.get(r_slice, surf).is_some()
-            };
-            if hit {
-                self.pnodes[i].history_flags |= HIST_SELF;
-            }
-        }
-        self.tmp_ends.clear();
-        for i in start..self.pnodes.len() {
-            if self.pnodes[i].history_flags & HIST_SELF != 0 {
-                let e = self.pnodes[i].end;
-                if !self.tmp_ends.contains(&e) {
-                    self.tmp_ends.push(e);
-                }
-            }
-        }
-        if self.tmp_ends.is_empty() {
-            return;
-        }
-        for i in start..self.pnodes.len() {
-            if self.tmp_ends.contains(&self.pnodes[i].end) {
-                self.pnodes[i].history_flags |= HIST_SPAN;
-            }
-        }
     }
 
     /// Builds the pruned subgraph and forward DP, initializing the backward A*.
@@ -340,18 +261,15 @@ impl LexSearchScratch {
         best_p1_cost: i32,
         conn: &mut C,
         lex_tags: &[u8],
-        history: &UserHistory,
         surf_cache: &mut NodeSurfCache,
         scorer: &S,
     ) -> bool {
         self.clear(span);
         let threshold = sat_add(best_p1_cost, PRUNE_MARGIN);
-        let has_history = !history.is_empty();
 
         // ---- Step 1: prune + extract content words ----
         for pos in span.begin..span.end {
             self.pnode_offsets[pos] = self.pnodes.len() as u32;
-            let start = self.pnodes.len();
             let (b_start, slice) = lattice.begin_slice(pos);
 
             if lattice.homophone_count() > 0 {
@@ -438,10 +356,6 @@ impl LexSearchScratch {
                 }
                 self.tmp_cands = cands;
             }
-
-            if has_history {
-                self.apply_history_flags(dict, lattice, reading, start, history, surf_cache);
-            }
         }
         self.pnode_offsets[span.end] = self.pnodes.len() as u32;
 
@@ -464,7 +378,6 @@ impl LexSearchScratch {
             rid: span.left_rid,
             prev_stem: 0,
             prev_non_adv: 0,
-            state_hist: 0,
             fwd_cost: 0,
             beam_score: best_p1_cost,
             edge_head: u32::MAX,
@@ -488,7 +401,6 @@ impl LexSearchScratch {
                             sa.rid,
                             sa.prev_stem,
                             sa.prev_non_adv,
-                            sa.state_hist,
                         )
                             .cmp(&(
                                 sb.beam_score,
@@ -496,7 +408,6 @@ impl LexSearchScratch {
                                 sb.rid,
                                 sb.prev_stem,
                                 sb.prev_non_adv,
-                                sb.state_hist,
                             ))
                     });
                     st_list.truncate(MAX_STATES_PER_POS);
@@ -514,8 +425,6 @@ impl LexSearchScratch {
 
             for v_idx in p_start..p_end {
                 let v = self.pnodes[v_idx];
-                let v_prot = (v.history_flags & HIST_SELF) != 0;
-                let v_supp = (v.history_flags & HIST_SPAN) != 0 && !v_prot;
                 let v_is_adv = v.lex_tag == LEX_TAG_ADV;
 
                 for &st_idx in &st_list {
@@ -526,56 +435,32 @@ impl LexSearchScratch {
                         continue;
                     }
 
-                    let (next_prev, next_non_adv, next_hist, lex_delta) =
+                    let (next_prev, next_non_adv, lex_delta) =
                         if v.lex_tag == LEX_TAG_IGNORE {
-                            (st.prev_stem, st.prev_non_adv, st.state_hist, 0)
+                            (st.prev_stem, st.prev_non_adv, 0)
                         } else {
                             let d1 = if st.prev_stem != 0 {
-                                apply_hist_guard(
-                                    self.lookup_pair(st.prev_stem, v.stem_id, scorer),
-                                    st.state_hist & PREV_PROTECTED != 0,
-                                    st.state_hist & PREV_SUPPRESSED != 0,
-                                    v_prot,
-                                    v_supp,
-                                )
+                                self.lookup_pair(st.prev_stem, v.stem_id, scorer)
                             } else {
                                 0
                             };
                             let prev_is_adv = st.prev_stem != 0
                                 && self.local_stems[(st.prev_stem - 1) as usize].tag == LEX_TAG_ADV;
                             let d2 = if prev_is_adv && st.prev_non_adv != 0 {
-                                apply_hist_guard(
-                                    self.lookup_pair(st.prev_non_adv, v.stem_id, scorer),
-                                    st.state_hist & NON_ADV_PROTECTED != 0,
-                                    st.state_hist & NON_ADV_SUPPRESSED != 0,
-                                    v_prot,
-                                    v_supp,
-                                )
+                                self.lookup_pair(st.prev_non_adv, v.stem_id, scorer)
                             } else {
                                 0
                             };
                             let lex_delta = d1.saturating_add(d2);
-                            let v_self_bits = if v_prot {
-                                PREV_PROTECTED
-                            } else if v_supp {
-                                PREV_SUPPRESSED
-                            } else {
-                                0
-                            };
-                            let (np, nna, nh) = if v_is_adv {
+                            let (np, nna) = if v_is_adv {
                                 let next_prev = v.stem_id;
                                 let next_non_adv =
                                     if prev_is_adv { st.prev_non_adv } else { st.prev_stem };
-                                let non_adv_bits = if prev_is_adv {
-                                    st.state_hist & (NON_ADV_PROTECTED | NON_ADV_SUPPRESSED)
-                                } else {
-                                    (st.state_hist & (PREV_PROTECTED | PREV_SUPPRESSED)) << 2
-                                };
-                                (next_prev, next_non_adv, v_self_bits | non_adv_bits)
+                                (next_prev, next_non_adv)
                             } else {
-                                (v.stem_id, 0, v_self_bits)
+                                (v.stem_id, 0)
                             };
-                            (np, nna, nh, lex_delta)
+                            (np, nna, lex_delta)
                         };
 
                     let edge_cost = c_conn
@@ -585,7 +470,7 @@ impl LexSearchScratch {
                     let cand_fwd = st.fwd_cost.saturating_add(edge_cost).min(INF);
 
                     let end_pos = v.end as usize;
-                    let key = pack_state_key(v.rid, next_prev, next_non_adv, next_hist);
+                    let key = pack_state_key(v.rid, next_prev, next_non_adv);
                     let beam = sat_add(cand_fwd, v.bwd_after);
 
                     if let Some(&tgt_idx) = self.state_maps[end_pos].get(&key) {
@@ -616,7 +501,6 @@ impl LexSearchScratch {
                             rid: v.rid,
                             prev_stem: next_prev,
                             prev_non_adv: next_non_adv,
-                            state_hist: next_hist,
                             fwd_cost: cand_fwd,
                             beam_score: beam,
                             edge_head: edge_idx,
@@ -698,13 +582,11 @@ impl LexSearchScratch {
     }
 }
 
-/// A content word of a path, with its Pass-2 protection status.
+/// A content word of a path.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StemCtx {
     pub tag: u8,
     pub stem: String,
-    pub protected: bool,
-    pub suppressed: bool,
 }
 
 /// Lexical context around one bunsetsu (segment) of the best path.
@@ -730,7 +612,6 @@ pub(crate) struct SegmentLexContext {
 /// Wired into `engine.rs` by the next task; kept `pub(crate)` and marked
 /// `#[allow(dead_code)]` until then.
 #[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_segment_contexts(
     dict: &Dictionary,
     lattice: &FastLattice,
@@ -738,18 +619,13 @@ pub(crate) fn extract_segment_contexts(
     best_nodes: &[u32],
     spans: &[Span],
     lex_tags: &[u8],
-    history: &UserHistory,
     surf_cache: &mut NodeSurfCache,
 ) -> Vec<SegmentLexContext> {
-    let has_history = !history.is_empty();
-
     // Collect the content words of the best path, tagged with their node ordinal.
     struct Cw {
         node_ord: usize,
         tag: u8,
         stem: String,
-        protected: bool,
-        suppressed: bool,
     }
     let mut words: Vec<Cw> = Vec::new();
     for (ord, &idx) in best_nodes.iter().enumerate() {
@@ -760,29 +636,10 @@ pub(crate) fn extract_segment_contexts(
         }
         let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
         let stem = lex_stem(tag, surf).to_string();
-        let mut protected = false;
-        let mut suppressed = false;
-        if has_history {
-            let r_slice = lattice.reading_slice(reading, node.begin as usize, node.end as usize);
-            protected = history.get(r_slice, surf).is_some();
-            if !protected {
-                suppressed = span_has_history(
-                    dict,
-                    lattice,
-                    reading,
-                    node.begin as usize,
-                    node.end as usize,
-                    history,
-                    surf_cache,
-                );
-            }
-        }
         words.push(Cw {
             node_ord: ord,
             tag,
             stem,
-            protected,
-            suppressed,
         });
     }
 
@@ -805,8 +662,6 @@ pub(crate) fn extract_segment_contexts(
             let to_ctx = |w: &Cw| StemCtx {
                 tag: w.tag,
                 stem: w.stem.clone(),
-                protected: w.protected,
-                suppressed: w.suppressed,
             };
             if let Some(&prev) = before.last() {
                 if prev.tag == LEX_TAG_ADV {
@@ -839,8 +694,6 @@ pub(crate) fn extract_segment_contexts(
             let to_ctx = |w: &Cw| StemCtx {
                 tag: w.tag,
                 stem: w.stem.clone(),
-                protected: w.protected,
-                suppressed: w.suppressed,
             };
             if let Some(&next) = after.first() {
                 right[0] = Some(to_ctx(next));
@@ -871,53 +724,8 @@ pub(crate) fn extract_segment_contexts(
     out
 }
 
-/// Returns `true` when some lattice node sharing `(begin, end)` is in `history`.
-#[allow(dead_code)]
-fn span_has_history(
-    dict: &Dictionary,
-    lattice: &FastLattice,
-    reading: &str,
-    begin: usize,
-    end: usize,
-    history: &UserHistory,
-    surf_cache: &mut NodeSurfCache,
-) -> bool {
-    if history.is_empty() {
-        return false;
-    }
-    let (start, slice) = lattice.begin_slice(begin);
-    for (off, u) in slice.iter().enumerate() {
-        if u.end as usize != end {
-            continue;
-        }
-        let u_idx = start + off as u32;
-        let mut idx = u_idx;
-        let mut node = *u;
-        loop {
-            let r_slice = lattice.reading_slice(reading, begin, end);
-            let hit = if node.is_reading_surface() {
-                history.get(r_slice, r_slice).is_some()
-            } else {
-                let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
-                history.get(r_slice, surf).is_some()
-            };
-            if hit {
-                return true;
-            }
-            match lattice.next_homophone(idx) {
-                Some((next, _)) => {
-                    idx = next;
-                    node = lattice.node(next);
-                }
-                None => break,
-            }
-        }
-    }
-    false
-}
-
 /// Scores a candidate segment (`seg_nodes`) against its left/right lexical context
-/// using exactly the Pass-2 2-gram + adverb-skip + history-protection rules.
+/// using exactly the Pass-2 2-gram + adverb-skip rules.
 ///
 /// Wired into `engine.rs` by the next task.
 #[allow(dead_code)]
@@ -929,14 +737,11 @@ pub(crate) fn segment_lex_bonus(
     seg_nodes: &[u32],
     ctx: &SegmentLexContext,
     lex_tags: &[u8],
-    history: &UserHistory,
     surf_cache: &mut NodeSurfCache,
 ) -> i32 {
     struct Entry {
         tag: u8,
         stem: String,
-        protected: bool,
-        suppressed: bool,
         /// 0 = left, 1 = segment, 2 = right.
         region: u8,
     }
@@ -949,8 +754,6 @@ pub(crate) fn segment_lex_bonus(
         entries.push(Entry {
             tag: s.tag,
             stem: s.stem.clone(),
-            protected: s.protected,
-            suppressed: s.suppressed,
             region: 0,
         });
     }
@@ -958,8 +761,6 @@ pub(crate) fn segment_lex_bonus(
         entries.push(Entry {
             tag: s.tag,
             stem: s.stem.clone(),
-            protected: s.protected,
-            suppressed: s.suppressed,
             region: 0,
         });
     }
@@ -973,28 +774,9 @@ pub(crate) fn segment_lex_bonus(
         }
         let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
         let stem = lex_stem(tag, surf).to_string();
-        let mut protected = false;
-        let mut suppressed = false;
-        if !history.is_empty() {
-            let r_slice = lattice.reading_slice(reading, node.begin as usize, node.end as usize);
-            protected = history.get(r_slice, surf).is_some();
-            if !protected {
-                suppressed = span_has_history(
-                    dict,
-                    lattice,
-                    reading,
-                    node.begin as usize,
-                    node.end as usize,
-                    history,
-                    surf_cache,
-                );
-            }
-        }
         entries.push(Entry {
             tag,
             stem,
-            protected,
-            suppressed,
             region: 1,
         });
     }
@@ -1006,8 +788,6 @@ pub(crate) fn segment_lex_bonus(
         entries.push(Entry {
             tag: s.tag,
             stem: s.stem.clone(),
-            protected: s.protected,
-            suppressed: s.suppressed,
             region: 2,
         });
     }
@@ -1017,8 +797,6 @@ pub(crate) fn segment_lex_bonus(
         entries.push(Entry {
             tag: s.tag,
             stem: s.stem.clone(),
-            protected: s.protected,
-            suppressed: s.suppressed,
             region: 2,
         });
     }
@@ -1030,31 +808,20 @@ pub(crate) fn segment_lex_bonus(
     let mut prev_non_adv: Option<&Entry> = None;
     for cur in &entries {
         if let Some(p) = prev {
-            let d1 = apply_hist_guard(
-                dict.lex_bigram_cost_by_hash(lex_pair_hash(p.tag, &p.stem, cur.tag, &cur.stem)),
-                p.protected,
-                p.suppressed,
-                cur.protected,
-                cur.suppressed,
-            );
+            let d1 =
+                dict.lex_bigram_cost_by_hash(lex_pair_hash(p.tag, &p.stem, cur.tag, &cur.stem));
             if p.region == 1 || cur.region == 1 {
                 total = total.saturating_add(d1);
             }
             if p.tag == LEX_TAG_ADV
                 && let Some(pna) = prev_non_adv
             {
-                let d2 = apply_hist_guard(
-                    dict.lex_bigram_cost_by_hash(lex_pair_hash(
-                        pna.tag,
-                        &pna.stem,
-                        cur.tag,
-                        &cur.stem,
-                    )),
-                    pna.protected,
-                    pna.suppressed,
-                    cur.protected,
-                    cur.suppressed,
-                );
+                let d2 = dict.lex_bigram_cost_by_hash(lex_pair_hash(
+                    pna.tag,
+                    &pna.stem,
+                    cur.tag,
+                    &cur.stem,
+                ));
                 if pna.region == 1 || cur.region == 1 || p.region == 1 {
                     total = total.saturating_add(d2);
                 }
@@ -1082,8 +849,7 @@ pub struct DecodedNode {
 }
 
 /// Standalone decoder used by the lexical-bigram trainer: it runs the exact same
-/// lattice build + Pass-1 + Pass-2 pipeline as the inference engine, with an empty
-/// user history.
+/// lattice build + Pass-1 + Pass-2 pipeline as the inference engine.
 #[derive(Default)]
 pub struct LexTrainWorkspace {
     lattice: FastLattice,
@@ -1121,7 +887,6 @@ impl LexTrainWorkspace {
         out.clear();
         self.surf_buf.clear();
 
-        let empty_history = UserHistory::default();
         self.kana2_cache.prepare(TRAIN_ENGINE_ID);
         self.lattice.build(
             dict,
@@ -1162,7 +927,6 @@ impl LexTrainWorkspace {
                 best_p1,
                 &mut conn,
                 lex_tags,
-                &empty_history,
                 &mut self.surf_cache,
                 scorer,
             );
@@ -1349,8 +1113,8 @@ impl LexTrainWorkspace {
         Some(base_cost)
     }
 
-    /// Lex bigram total (2-gram + adverb skip, no history protection) over a
-    /// decoded path, matching Pass 2 exactly for an empty history.
+    /// Lex bigram total (2-gram + adverb skip) over a decoded path, matching
+    /// Pass 2 exactly.
     pub fn path_lex_bonus<S: LexScorer>(&self, nodes: &[DecodedNode], lex_tags: &[u8], scorer: &S) -> i32 {
         let mut total = 0i32;
         let mut prev: Option<(u8, &str)> = None;
@@ -1477,7 +1241,6 @@ mod tests {
         best_p1: i32,
         conn: &mut FastConn<'_>,
         lex_tags: &[u8],
-        history: &UserHistory,
         surf_cache: &mut NodeSurfCache,
     ) -> Vec<(Vec<u32>, i32)> {
         let mut lex = LexSearchScratch::default();
@@ -1491,7 +1254,6 @@ mod tests {
                 best_p1,
                 conn,
                 lex_tags,
-                history,
                 surf_cache,
                 dict,
             ),
@@ -1688,21 +1450,6 @@ mod tests {
             .collect()
     }
 
-    fn surface_of_path(
-        dict: &Dictionary,
-        lattice: &FastLattice,
-        reading: &str,
-        nodes: &[u32],
-        surf_cache: &mut NodeSurfCache,
-    ) -> String {
-        let mut s = String::new();
-        for &idx in nodes {
-            let n = lattice.node(idx);
-            s.push_str(surf_cache.get_or_decode(dict, lattice, reading, idx, n));
-        }
-        s
-    }
-
     fn enumeration_entries() -> Vec<RawEntry> {
         vec![
             e("あめ", 1, 1, 1000, "雨"),
@@ -1735,7 +1482,6 @@ mod tests {
         let dict = make_dict(enumeration_entries(), enumeration_lex());
         let lex_tags = lex_tags_for(&dict);
         let reading = "あめひどくふる";
-        let history = UserHistory::default();
         let lattice = build_lattice(&dict, reading, false);
         let whole = Span {
             begin: 0,
@@ -1759,7 +1505,6 @@ mod tests {
             best_p1,
             &mut conn,
             &lex_tags,
-            &history,
             &mut surf_cache,
         );
         let want = brute_paths(
@@ -1788,7 +1533,6 @@ mod tests {
         let dict = make_dict(enumeration_entries(), enumeration_lex());
         let lex_tags = lex_tags_for(&dict);
         let reading = "あめひどくふる";
-        let history = UserHistory::default();
         let connector = Connector::new(&dict, 0);
 
         let run = |lattice: &FastLattice| -> Vec<(i32, PathDesc)> {
@@ -1812,7 +1556,6 @@ mod tests {
                 best_p1,
                 &mut conn,
                 &lex_tags,
-                &history,
                 &mut surf_cache,
             );
             paths
@@ -1829,117 +1572,6 @@ mod tests {
         let seq_lattice = build_lattice(&dict, reading, false);
         let par_lattice = build_lattice(&dict, reading, true);
         assert_eq!(run(&seq_lattice), run(&par_lattice));
-    }
-
-    #[test]
-    fn history_protection_left_and_right() {
-        // Learned word on the LEFT of the pair (飴 protected, 雨 suppressed).
-        let dict = make_dict(
-            vec![
-                e("あめ", 1, 1, 1000, "雨"),
-                e("あめ", 1, 1, 500, "飴"),
-                e("ふる", 3, 3, 1000, "降る"),
-                e("ふる", 3, 3, 2500, "振る"),
-            ],
-            vec![
-                (lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"), -2000),
-                (lex_pair_hash(LEX_TAG_NOUN, "飴", LEX_TAG_VERB, "降"), 1000),
-            ],
-        );
-        let lex_tags = lex_tags_for(&dict);
-        let reading = "あめふる";
-        let connector = Connector::new(&dict, 0);
-
-        let mut history = UserHistory::default();
-        history.record("あめ", "飴");
-
-        let lattice = build_lattice(&dict, reading, false);
-        let whole = Span {
-            begin: 0,
-            end: lattice.len(),
-            left_rid: 0,
-            right_lid: 0,
-        };
-
-        let winner = |h: &UserHistory| -> String {
-            let mut conn = FastConn::new(&dict, &connector);
-            let mut viterbi = ViterbiScratch::default();
-            let best_p1 = pass1(&lattice, whole, &mut viterbi, &mut conn);
-            let mut surf_cache = NodeSurfCache::default();
-            surf_cache.reset(lattice.node_count(), lattice.homophone_count());
-            let mut lex = LexSearchScratch::default();
-            assert!(lex.run(
-                &dict,
-                &lattice,
-                reading,
-                whole,
-                &viterbi,
-                best_p1,
-                &mut conn,
-                &lex_tags,
-                h,
-                &mut surf_cache,
-                &dict,
-            ));
-            let mut nodes = Vec::new();
-            let _ = lex.next_path_into(&mut nodes).unwrap();
-            surface_of_path(&dict, &lattice, reading, &nodes, &mut surf_cache)
-        };
-
-        // Without protection, the -2000 competitor bonus beats the learned word.
-        assert_eq!(winner(&UserHistory::default()), "雨降る");
-        // With protection, the learned word wins.
-        assert_eq!(winner(&history), "飴降る");
-
-        // Learned word on the RIGHT of the pair (降る protected, 振る suppressed).
-        let dict2 = make_dict(
-            vec![
-                e("あめ", 1, 1, 1000, "雨"),
-                e("あめ", 1, 1, 2000, "飴"),
-                e("ふる", 3, 3, 1000, "降る"),
-                e("ふる", 3, 3, 2500, "振る"),
-            ],
-            vec![
-                (lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"), 1000),
-                (lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "振"), -2100),
-            ],
-        );
-        let lex_tags2 = lex_tags_for(&dict2);
-        let mut history2 = UserHistory::default();
-        history2.record("ふる", "降る");
-        let lattice2 = build_lattice(&dict2, reading, false);
-        let whole2 = Span {
-            begin: 0,
-            end: lattice2.len(),
-            left_rid: 0,
-            right_lid: 0,
-        };
-        let winner2 = |h: &UserHistory| -> String {
-            let mut conn = FastConn::new(&dict2, &connector);
-            let mut viterbi = ViterbiScratch::default();
-            let best_p1 = pass1(&lattice2, whole2, &mut viterbi, &mut conn);
-            let mut surf_cache = NodeSurfCache::default();
-            surf_cache.reset(lattice2.node_count(), lattice2.homophone_count());
-            let mut lex = LexSearchScratch::default();
-            assert!(lex.run(
-                &dict2,
-                &lattice2,
-                reading,
-                whole2,
-                &viterbi,
-                best_p1,
-                &mut conn,
-                &lex_tags2,
-                h,
-                &mut surf_cache,
-                &dict2,
-            ));
-            let mut nodes = Vec::new();
-            let _ = lex.next_path_into(&mut nodes).unwrap();
-            surface_of_path(&dict2, &lattice2, reading, &nodes, &mut surf_cache)
-        };
-        assert_eq!(winner2(&UserHistory::default()), "雨振る");
-        assert_eq!(winner2(&history2), "雨降る");
     }
 
     #[test]

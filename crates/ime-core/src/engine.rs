@@ -534,7 +534,6 @@ impl Engine {
                     best_p1,
                     &mut conn,
                     &self.lex_tags,
-                    &history,
                     &mut scratch.surf_cache,
                     self.dict.as_ref(),
                 );
@@ -751,7 +750,6 @@ impl Engine {
                     &scratch.best_nodes,
                     &scratch.spans,
                     &self.lex_tags,
-                    &history,
                     bufs.surf_cache,
                 ))
             } else {
@@ -863,7 +861,6 @@ impl Engine {
                     best_p1,
                     &mut conn,
                     &self.lex_tags,
-                    &history,
                     &mut surf_cache,
                     self.dict.as_ref(),
                 );
@@ -907,7 +904,6 @@ impl Engine {
                 &best_nodes,
                 &spans,
                 &self.lex_tags,
-                &history,
                 &mut surf_cache,
             )
         });
@@ -2061,7 +2057,6 @@ impl Engine {
             best_seg_nodes,
             context,
             &self.lex_tags,
-            ctx.history,
             bufs.surf_cache,
         );
         paths.push(base.saturating_add(bonus), true, best_seg_nodes);
@@ -2082,7 +2077,6 @@ impl Engine {
                 bufs.path_nodes.as_slice(),
                 context,
                 &self.lex_tags,
-                ctx.history,
                 bufs.surf_cache,
             );
             paths.push(cost.saturating_add(bonus), false, bufs.path_nodes.as_slice());
@@ -2781,8 +2775,8 @@ mod tests {
         e.learn(&Candidate::new("振る", "ふる", 0, CandidateSource::Conversion));
         assert_eq!(e.convert("あめがふる").candidates[0].surface, "雨が振る");
 
-        // (b): learning 機会 suppresses the competing 機械, so its -2000 pair is
-        // clamped to zero and 機会が止まる stays first.
+        // (b): learning the 機会が segment reranks it ahead of the competing 機械が
+        // segment, so 機会が止まる stays first despite 機械's -2000 pair.
         let entries = vec![
             entry("きかい", 1, 1, 1000, "機会"),
             entry("きかい", 1, 1, 1100, "機械"),
@@ -2796,7 +2790,7 @@ mod tests {
         let e = Engine::new(build_engine_dict(entries, Some(lex), pos_names), EngineConfig::default())
             .expect("lex engine");
         assert_eq!(e.convert("きかいがとまる").candidates[0].surface, "機械が止まる");
-        e.learn(&Candidate::new("機会", "きかい", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new("機会が", "きかいが", 0, CandidateSource::Conversion));
         assert_eq!(e.convert("きかいがとまる").candidates[0].surface, "機会が止まる");
     }
 
