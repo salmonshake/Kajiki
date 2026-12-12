@@ -156,6 +156,34 @@ define_class!(
             unsafe { msg_send![super(self), activateServer: sender] }
         }
 
+        /// IMK calls this with the input mode's name (`com.apple.inputmethod.*`,
+        /// the keys of `tsInputModeListKey` in Info.plist) when the user picks
+        /// one of ReMozc's input sources: from the menu, with fn, or with the
+        /// Ctrl+Shift shortcuts. Like Mozc, the tag is not checked.
+        #[unsafe(method(setValue:forTag:client:))]
+        fn set_value_for_tag_client(
+            &self,
+            value: Option<&AnyObject>,
+            tag: isize,
+            sender: Option<&AnyObject>,
+        ) {
+            let mode = value
+                .and_then(|value| value.downcast_ref::<NSString>())
+                .and_then(|value| mode_from_mode_name(&value.to_string()));
+            if let Some(mode) = mode {
+                self.sync_settings();
+                let response =
+                    self.ivars().session.borrow_mut().as_mut().map(|session| session.set_mode(mode));
+                if let (Some(response), Some(client)) = (response, sender)
+                    && response.handled
+                {
+                    // The system already shows this mode: do not select it again.
+                    self.apply_inner(&response, client, false);
+                }
+            }
+            unsafe { msg_send![super(self), setValue: value, forTag: tag, client: sender] }
+        }
+
 
         #[unsafe(method_id(menu))]
         fn menu(&self) -> Option<Retained<NSMenu>> {
@@ -224,8 +252,14 @@ impl Controller {
         self.ivars().ui_shown.set(true);
     }
 
-    /// Writes a response to the client and panel.
+    /// Writes a response to the client and panel. A mode change made inside
+    /// ReMozc (Eisu / Kana keys) also selects the matching input source, so
+    /// the menu bar and fn follow it (Mozc's switchDisplayMode).
     fn apply(&self, response: &Response, client: &AnyObject) {
+        self.apply_inner(response, client, true);
+    }
+
+    fn apply_inner(&self, response: &Response, client: &AnyObject, select_input_source: bool) {
         let settings = self.ivars().settings.get();
         if let Some(text) = &response.commit {
             insert_text(client, text);
@@ -268,6 +302,19 @@ impl Controller {
         }
         if let Some(mode) = response.mode_changed {
             self.show_ui(Content::Hud { symbol: hud_symbol(mode) }, caret_rect(client, 0));
+            if select_input_source {
+                // Not every client implements the IMKTextInput mode selector.
+                // SAFETY: `client` is the IMK client object.
+                let responds: Bool =
+                    unsafe { msg_send![client, respondsToSelector: sel!(selectInputMode:)] };
+                if responds.as_bool() {
+                    let name = NSString::from_str(mode_name(mode));
+                    // SAFETY: the client conforms to IMKTextInput.
+                    unsafe {
+                        let _: () = msg_send![client, selectInputMode: &*name];
+                    }
+                }
+            }
         }
     }
 
@@ -300,6 +347,37 @@ impl Controller {
         unsafe {
             let _: () = msg_send![client, setMarkedText: &*marked, selectionRange: selection, replacementRange: not_found];
         }
+    }
+}
+
+/// Apple's standard input mode names, used as the keys of ReMozc's
+/// `tsInputModeListKey` (scripts/bundle.sh), as Mozc does.
+const MODE_HIRAGANA: &str = "com.apple.inputmethod.Japanese";
+const MODE_KATAKANA: &str = "com.apple.inputmethod.Japanese.Katakana";
+const MODE_HALFWIDTH_KANA: &str = "com.apple.inputmethod.Japanese.HalfWidthKana";
+const MODE_FULLWIDTH_ROMAN: &str = "com.apple.inputmethod.Japanese.FullWidthRoman";
+const MODE_ROMAN: &str = "com.apple.inputmethod.Roman";
+
+/// The session mode for an input mode name IMK sends.
+fn mode_from_mode_name(name: &str) -> Option<Mode> {
+    match name {
+        MODE_HIRAGANA => Some(Mode::Hiragana),
+        MODE_KATAKANA => Some(Mode::Katakana),
+        MODE_HALFWIDTH_KANA => Some(Mode::HalfWidthKatakana),
+        MODE_FULLWIDTH_ROMAN => Some(Mode::FullWidthRoman),
+        MODE_ROMAN => Some(Mode::Direct),
+        _ => None,
+    }
+}
+
+/// The input mode name for a session mode.
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Hiragana => MODE_HIRAGANA,
+        Mode::Katakana => MODE_KATAKANA,
+        Mode::HalfWidthKatakana => MODE_HALFWIDTH_KANA,
+        Mode::FullWidthRoman => MODE_FULLWIDTH_ROMAN,
+        Mode::Direct => MODE_ROMAN,
     }
 }
 
@@ -361,6 +439,20 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn mode_names_round_trip() {
+        for mode in [
+            Mode::Hiragana,
+            Mode::Katakana,
+            Mode::HalfWidthKatakana,
+            Mode::FullWidthRoman,
+            Mode::Direct,
+        ] {
+            assert_eq!(mode_from_mode_name(mode_name(mode)), Some(mode));
+        }
+        assert_eq!(mode_from_mode_name("com.apple.inputmethod.Korean"), None);
+    }
 
     #[test]
     fn settings_menu_title_is_localized() {

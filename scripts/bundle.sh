@@ -49,13 +49,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>TISInputSourceID</key><string>$BUNDLE_ID</string>
   <key>TISIntendedLanguage</key><string>ja</string>
   <key>tsInputMethodIconFileKey</key><string>icon.tiff</string>
+  <key>tsInputMethodCharacterRepertoireKey</key>
+  <array><string>Hira</string><string>Kana</string><string>Hani</string><string>Latn</string></array>
   <key>ComponentInputModeDict</key>
   <dict>
     <key>tsVisibleInputModeOrderedArrayKey</key>
-    <array><string>$BUNDLE_ID.Japanese</string></array>
+    <array>
+      <string>com.apple.inputmethod.Japanese</string>
+      <string>com.apple.inputmethod.Japanese.Katakana</string>
+      <string>com.apple.inputmethod.Japanese.HalfWidthKana</string>
+      <string>com.apple.inputmethod.Japanese.FullWidthRoman</string>
+      <string>com.apple.inputmethod.Roman</string>
+    </array>
     <key>tsInputModeListKey</key>
     <dict>
-      <key>$BUNDLE_ID.Japanese</key>
+      <key>com.apple.inputmethod.Japanese</key>
       <dict>
         <key>TISInputSourceID</key><string>$BUNDLE_ID.Japanese</string>
         <key>TISIntendedLanguage</key><string>ja</string>
@@ -63,6 +71,61 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <key>tsInputModePrimaryInScriptKey</key><true/>
         <key>tsInputModeIsVisibleKey</key><true/>
         <key>tsInputModeDefaultStateKey</key><true/>
+        <key>tsInputModeKeyEquivalentKey</key><string>J</string>
+        <key>tsInputModeKeyEquivalentModifiersKey</key><integer>4608</integer>
+        <key>tsInputModeJISKeyboardShortcutKey</key><integer>1</integer>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>com.apple.inputmethod.Japanese.Katakana</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.Katakana</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smJapanese</string>
+        <key>tsInputModePrimaryInScriptKey</key><false/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><true/>
+        <key>tsInputModeKeyEquivalentKey</key><string>K</string>
+        <key>tsInputModeKeyEquivalentModifiersKey</key><integer>4608</integer>
+        <key>tsInputModeJISKeyboardShortcutKey</key><integer>2</integer>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>com.apple.inputmethod.Japanese.HalfWidthKana</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.HalfWidthKana</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smJapanese</string>
+        <key>tsInputModePrimaryInScriptKey</key><false/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><true/>
+        <key>tsInputModeKeyEquivalentKey</key><string>:</string>
+        <key>tsInputModeKeyEquivalentModifiersKey</key><integer>4608</integer>
+        <key>tsInputModeJISKeyboardShortcutKey</key><integer>2</integer>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>com.apple.inputmethod.Japanese.FullWidthRoman</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.FullWidthRoman</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smJapanese</string>
+        <key>tsInputModePrimaryInScriptKey</key><false/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><true/>
+        <key>tsInputModeKeyEquivalentKey</key><string>L</string>
+        <key>tsInputModeKeyEquivalentModifiersKey</key><integer>4608</integer>
+        <key>tsInputModeJISKeyboardShortcutKey</key><integer>0</integer>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>com.apple.inputmethod.Roman</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.Roman</string>
+        <key>TISIntendedLanguage</key><string>en</string>
+        <key>tsInputModeScriptKey</key><string>smRoman</string>
+        <key>tsInputModePrimaryInScriptKey</key><true/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><true/>
+        <key>tsInputModeKeyEquivalentKey</key><string>;</string>
+        <key>tsInputModeKeyEquivalentModifiersKey</key><integer>4608</integer>
+        <key>tsInputModeJISKeyboardShortcutKey</key><integer>3</integer>
         <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
       </dict>
     </dict>
@@ -72,15 +135,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 
-# Display names for the input source list and the input menu (without them
-# macOS shows the raw input-mode ID). One input mode only: macOS greys out a
-# third-party input method whose extra modes are listed as separate input
-# sources, so katakana / full-width / alphanumeric are switched inside ReMozc
-# (Ctrl+Shift+J/K/L/;/', Eisu/Kana) and fn toggles between ABC and ReMozc.
+# Input modes follow Mozc / Google Japanese Input: the tsInputModeListKey keys
+# are Apple's standard input mode names (IMK passes them to
+# setValue:forTag:client:), each mode is its own input source (fn switches
+# between them), and Ctrl+Shift+J/K/:/L/; are the system's mode shortcuts.
+# Display names for the input source list and the input menu, keyed by
+# input source ID and by mode name.
+mode_ids=("$BUNDLE_ID.Japanese" "$BUNDLE_ID.Katakana" "$BUNDLE_ID.HalfWidthKana" "$BUNDLE_ID.FullWidthRoman" "$BUNDLE_ID.Roman")
+mode_keys=("com.apple.inputmethod.Japanese" "com.apple.inputmethod.Japanese.Katakana" "com.apple.inputmethod.Japanese.HalfWidthKana" "com.apple.inputmethod.Japanese.FullWidthRoman" "com.apple.inputmethod.Roman")
+names_ja=("ひらがな (ReMozc)" "カタカナ (ReMozc)" "半角カナ (ReMozc)" "全角英字 (ReMozc)" "英字 (ReMozc)")
+names_en=("Hiragana (ReMozc)" "Katakana (ReMozc)" "Half-width Katakana (ReMozc)" "Full-width Roman (ReMozc)" "Alphanumeric (ReMozc)")
 for lang in ja en; do
   mkdir -p "$APP/Contents/Resources/$lang.lproj"
-  printf '"CFBundleName" = "ReMozc";\n"CFBundleDisplayName" = "ReMozc";\n"%s.Japanese" = "ReMozc";\n"%s" = "ReMozc";\n' \
-    "$BUNDLE_ID" "$BUNDLE_ID" > "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+  out="$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+  printf '"CFBundleName" = "ReMozc";\n"CFBundleDisplayName" = "ReMozc";\n"%s" = "ReMozc";\n' "$BUNDLE_ID" > "$out"
+  for i in 0 1 2 3 4; do
+    if [ "$lang" = ja ]; then name=${names_ja[$i]}; else name=${names_en[$i]}; fi
+    printf '"%s" = "%s";\n"%s" = "%s";\n' "${mode_ids[$i]}" "$name" "${mode_keys[$i]}" "$name" >> "$out"
+  done
 done
 
 plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
