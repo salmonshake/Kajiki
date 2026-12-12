@@ -12,6 +12,7 @@ pub mod mozc_extra;
 pub mod pos;
 pub mod segmenter;
 pub(crate) mod strings;
+pub mod symbols;
 
 pub use boundary::PenaltyTable;
 
@@ -26,3 +27,4 @@ pub use lex::{
 pub use mozc::{ConnectionMatrix, ParseStats, RawEntry};
 pub use pos::PosClass;
 pub use segmenter::BoundaryTable;
+pub use symbols::{RawSymbolEntry, SymbolEntry, SymbolKind};

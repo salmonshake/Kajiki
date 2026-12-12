@@ -21,6 +21,7 @@
 //!   - `CONN`: column-clustered 2-level bitmap + bit-packed exception matrix (see `connection.rs`)
 //!   - `POSC`: count u32 | u8[count] (PosClass)
 //!   - `POSN`: front-coded B=16 POS name table
+//!   - `SYMB`: optional symbol/emoji/emoticon table (see `symbols.rs`)
 //!   - `SEGB`, `COLL`, `BDRY`: optional segmenter, collocation, and boundary penalty sections
 
 use std::borrow::Cow;
@@ -61,6 +62,8 @@ const TAG_COLL: [u8; 4] = *b"COLL";
 /// Optional: boundary.def prefix/suffix penalties (count u32 | prefix u16[count] | suffix u16[count]).
 const TAG_BDRY: [u8; 4] = *b"BDRY";
 const TAG_LEXB: [u8; 4] = *b"LEXB";
+/// Optional: symbols / emoji / emoticons (see [`crate::symbols`]).
+const TAG_SYMB: [u8; 4] = *b"SYMB";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -483,7 +486,8 @@ impl<'a> EntryTable<'a> {
                         }
                         SUB_HOT1_MULTI => {
                             r.ensure(sec.hot1_bits);
-                            let id = 1 + sec.hot0_count + r.read_bits_buffered(sec.hot1_bits) as u32;
+                            let id =
+                                1 + sec.hot0_count + r.read_bits_buffered(sec.hot1_bits) as u32;
                             prev_str_id = id;
                             id
                         }
@@ -700,7 +704,11 @@ fn split_surface<'a>(reading: &str, surface: &'a str) -> (u32, &'a str, u8, u8, 
     }
 
     let (p, s, pk, sk) = best;
-    let start_byte = if p < sl { surf_chars[p].0 } else { surface.len() };
+    let start_byte = if p < sl {
+        surf_chars[p].0
+    } else {
+        surface.len()
+    };
     let end_byte = if s == 0 {
         surface.len()
     } else if sl >= s {
@@ -943,6 +951,8 @@ pub struct Dictionary {
     bdry: Option<(usize, Range<usize>)>,
     /// Compact open-addressed lexical stem-bigram table, when present.
     lexb: Option<crate::lex::LexBigramTable>,
+    /// Symbol / emoji / emoticon table, when present.
+    symb: Option<crate::symbols::SymbolTable>,
 }
 
 impl Dictionary {
@@ -993,10 +1003,9 @@ impl Dictionary {
             sections.insert(tag, off..end);
         }
         let get = |tag: [u8; 4]| -> Result<Range<usize>> {
-            sections
-                .get(&tag)
-                .cloned()
-                .ok_or_else(|| format_err(format!("missing section {}", String::from_utf8_lossy(&tag))))
+            sections.get(&tag).cloned().ok_or_else(|| {
+                format_err(format!("missing section {}", String::from_utf8_lossy(&tag)))
+            })
         };
         let keys_sec = get(TAG_KEYS)?;
         let posp_sec = get(TAG_POSP)?;
@@ -1121,6 +1130,11 @@ impl Dictionary {
             Some(r) => Some(crate::lex::LexBigramTable::parse(b, r.clone())?),
         };
 
+        let symb = match sections.get(&TAG_SYMB) {
+            None => None,
+            Some(r) => Some(crate::symbols::SymbolTable::parse(b, r.clone())?),
+        };
+
         Ok(Dictionary {
             keys,
             posp: posp_sec.start + 4..posp_sec.end,
@@ -1137,6 +1151,7 @@ impl Dictionary {
             coll_first_chars,
             bdry,
             lexb,
+            symb,
             data,
         })
     }
@@ -1188,6 +1203,41 @@ impl Dictionary {
             Some(table) => table.get(self.bytes(), hash),
             None => 0,
         }
+    }
+
+    /// Whether the dictionary carries a `SYMB` section.
+    #[inline]
+    pub fn has_symbols(&self) -> bool {
+        self.symb.is_some()
+    }
+
+    /// Number of symbol / emoji / emoticon entries (0 when absent).
+    #[inline]
+    pub fn symbol_count(&self) -> usize {
+        self.symb.as_ref().map_or(0, |t| t.entry_count())
+    }
+
+    /// Calls `f` with every `(surface, kind)` registered for `reading`.
+    #[inline]
+    pub fn for_each_symbol(
+        &self,
+        reading: &str,
+        mut f: impl FnMut(&str, crate::symbols::SymbolKind),
+    ) {
+        if let Some(table) = &self.symb {
+            table.for_each(self.bytes(), reading, &mut f);
+        }
+    }
+
+    /// All symbol entries registered for `reading`, in stored order.
+    pub fn lookup_symbols<'a>(&'a self, reading: &str) -> Vec<crate::symbols::SymbolEntry<'a>> {
+        let mut out = Vec::new();
+        if let Some(table) = &self.symb {
+            table.for_each_ref(self.bytes(), reading, |surface, kind| {
+                out.push(crate::symbols::SymbolEntry { surface, kind });
+            });
+        }
+        out
     }
 
     #[inline]
@@ -1447,7 +1497,14 @@ impl Dictionary {
         self.entry_table().group(first as usize).count() as u32
     }
 
-    fn decode_token<'a>(&'a self, reading: &'a str, idx: u32, pair_idx: u16, cost: i16, tail: u32) -> Token<'a> {
+    fn decode_token<'a>(
+        &'a self,
+        reading: &'a str,
+        idx: u32,
+        pair_idx: u16,
+        cost: i16,
+        tail: u32,
+    ) -> Token<'a> {
         let (lid, rid) = self.pos_pair(pair_idx as usize);
         let kind = (tail >> 29) & 0x3;
         let surface = match kind {
@@ -1469,13 +1526,24 @@ impl Dictionary {
         }
     }
 
-    pub fn tokens<'a>(&'a self, reading: &'a str, first: u32, count: u32) -> impl Iterator<Item = Token<'a>> + 'a {
+    pub fn tokens<'a>(
+        &'a self,
+        reading: &'a str,
+        first: u32,
+        count: u32,
+    ) -> impl Iterator<Item = Token<'a>> + 'a {
         self.entry_table()
             .group(first as usize)
             .take(count as usize)
             .enumerate()
             .map(move |(off, (pair_idx, cost, tail))| {
-                self.decode_token(reading, first.wrapping_add(off as u32), pair_idx, cost, tail)
+                self.decode_token(
+                    reading,
+                    first.wrapping_add(off as u32),
+                    pair_idx,
+                    cost,
+                    tail,
+                )
             })
     }
 
@@ -1493,7 +1561,8 @@ impl Dictionary {
         cache: &mut Kana2Cache,
         f: impl FnMut(usize, u32),
     ) {
-        self.keys.for_each_prefix_cached(self.bytes(), input, cache, f);
+        self.keys
+            .for_each_prefix_cached(self.bytes(), input, cache, f);
     }
 
     /// Calls `f(byte_len, group_id)` for each reading that is a prefix of `input`.
@@ -1511,11 +1580,12 @@ impl Dictionary {
     /// Iterates `(cost, tail)` for `KIND_STORED` entries in the group `first` without reading `POSP`.
     #[inline]
     pub fn for_each_group_stored(&self, first: u32, mut f: impl FnMut(i16, u32)) {
-        self.entry_table().for_each_in_group(first as usize, |_, cost, tail| {
-            if ((tail >> 29) & 0x3) == KIND_STORED {
-                f(cost, tail);
-            }
-        });
+        self.entry_table()
+            .for_each_in_group(first as usize, |_, cost, tail| {
+                if ((tail >> 29) & 0x3) == KIND_STORED {
+                    f(cost, tail);
+                }
+            });
     }
 
     /// Iterates entries in the group `first` without decoding their surfaces.
@@ -1744,6 +1814,7 @@ pub struct DictionaryBuilder {
     collocations: Vec<String>,
     penalties: Option<PenaltyTable>,
     lex_bigrams: Option<(Vec<(u64, i32)>, i16)>,
+    symbols: Vec<crate::symbols::RawSymbolEntry>,
 }
 
 impl DictionaryBuilder {
@@ -1779,6 +1850,10 @@ impl DictionaryBuilder {
         self.lex_bigrams = Some((entries, scale));
     }
 
+    pub fn add_symbols(&mut self, entries: Vec<crate::symbols::RawSymbolEntry>) {
+        self.symbols.extend(entries);
+    }
+
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
@@ -1806,14 +1881,15 @@ impl DictionaryBuilder {
         }
         // Drop exact duplicates (keeping the lowest cost), then order by reading and cost.
         entries.par_sort_unstable_by(|a, b| {
-            (&a.reading, &a.surface, a.lid, a.rid, a.cost).cmp(&(
-                &b.reading, &b.surface, b.lid, b.rid, b.cost,
-            ))
+            (&a.reading, &a.surface, a.lid, a.rid, a.cost)
+                .cmp(&(&b.reading, &b.surface, b.lid, b.rid, b.cost))
         });
         entries.dedup_by(|b, a| {
             a.reading == b.reading && a.surface == b.surface && a.lid == b.lid && a.rid == b.rid
         });
-        entries.par_sort_by(|a, b| (&a.reading, a.cost, &a.surface).cmp(&(&b.reading, b.cost, &b.surface)));
+        entries.par_sort_by(|a, b| {
+            (&a.reading, a.cost, &a.surface).cmp(&(&b.reading, b.cost, &b.surface))
+        });
         if entries.len() > u32::MAX as usize {
             return Err(format_err("too many entries"));
         }
@@ -1891,12 +1967,18 @@ impl DictionaryBuilder {
         multi_with_freq.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         let hot0_count = multi_with_freq.len().min(HOT0_MULTI_CAP);
         let hot1_end = multi_with_freq.len().min(HOT0_MULTI_CAP + HOT1_MULTI_CAP);
-        let mut hot0_strs: Vec<&str> = multi_with_freq[..hot0_count].iter().map(|&(h, _)| h).collect();
+        let mut hot0_strs: Vec<&str> = multi_with_freq[..hot0_count]
+            .iter()
+            .map(|&(h, _)| h)
+            .collect();
         let mut hot1_strs: Vec<&str> = multi_with_freq[hot0_count..hot1_end]
             .iter()
             .map(|&(h, _)| h)
             .collect();
-        let mut cold_strs: Vec<&str> = multi_with_freq[hot1_end..].iter().map(|&(h, _)| h).collect();
+        let mut cold_strs: Vec<&str> = multi_with_freq[hot1_end..]
+            .iter()
+            .map(|&(h, _)| h)
+            .collect();
         hot0_strs.sort_unstable();
         hot1_strs.sort_unstable();
         cold_strs.sort_unstable();
@@ -1949,7 +2031,11 @@ impl DictionaryBuilder {
             all_first_costs[all_first_costs.len() / 2]
         };
         let mut pair_base_cost = vec![global_med; PAIR_BASE_CAP + 1];
-        for (p, cs) in first_costs_by_pair.iter_mut().enumerate().take(PAIR_BASE_CAP) {
+        for (p, cs) in first_costs_by_pair
+            .iter_mut()
+            .enumerate()
+            .take(PAIR_BASE_CAP)
+        {
             if !cs.is_empty() {
                 cs.sort_unstable();
                 pair_base_cost[p] = cs[cs.len() / 2];
@@ -2116,7 +2202,10 @@ impl DictionaryBuilder {
                     let hi = (zz >> COST_FIRST_SHIFT) as usize;
                     if hi < COST_FIRST_MAX_HI {
                         cf_huff.write(&mut ew, hi);
-                        ew.push_bits(u64::from(zz & ((1 << COST_FIRST_SHIFT) - 1)), COST_FIRST_SHIFT);
+                        ew.push_bits(
+                            u64::from(zz & ((1 << COST_FIRST_SHIFT) - 1)),
+                            COST_FIRST_SHIFT,
+                        );
                     } else {
                         cf_huff.write(&mut ew, COST_FIRST_MAX_HI);
                         ew.push_bits(u64::from(pe.cost as u16), 16);
@@ -2157,7 +2246,8 @@ impl DictionaryBuilder {
             }
             bit_pos += 1; // 0-terminator for this group
         }
-        let once_bv_bytes = encode_bitvec_stride(&once_bv_words, once_bv_bits, false, false, true, 7);
+        let once_bv_bytes =
+            encode_bitvec_stride(&once_bv_words, once_bv_bits, false, false, true, 7);
 
         let ff_t = flag_first_huff.encode_table();
         let fr_t = flag_rest_huff.encode_table();
@@ -2188,7 +2278,12 @@ impl DictionaryBuilder {
         entr.extend_from_slice(&(flag_first_table.len() as u16).to_le_bytes());
         entr.extend_from_slice(&(pair_base_cost.len() as u16).to_le_bytes());
         entr.extend_from_slice(&(COST_FIRST_MAX_HI as u16).to_le_bytes());
-        entr.extend_from_slice(&[pair_bits as u8, hot0_bits as u8, hot1_bits as u8, cold_bits as u8]);
+        entr.extend_from_slice(&[
+            pair_bits as u8,
+            hot0_bits as u8,
+            hot1_bits as u8,
+            cold_bits as u8,
+        ]);
         entr.extend_from_slice(&(flag_rest_table.len() as u16).to_le_bytes());
         entr.extend_from_slice(&[0u8; 12]);
         for &f in &flag_first_table {
@@ -2220,7 +2315,10 @@ impl DictionaryBuilder {
         }
 
         if conn.size > u16::MAX as usize {
-            return Err(format_err(format!("connection matrix too large: {}", conn.size)));
+            return Err(format_err(format!(
+                "connection matrix too large: {}",
+                conn.size
+            )));
         }
         let conn_bytes = connection::encode(&conn);
 
@@ -2276,6 +2374,12 @@ impl DictionaryBuilder {
             lexb = crate::lex::encode_lex_bigrams(entries, *scale);
         }
 
+        let symb = if self.symbols.is_empty() {
+            Vec::new()
+        } else {
+            crate::symbols::encode_symbols(&self.symbols)
+        };
+
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys_bytes),
             (TAG_POSP, &posp),
@@ -2296,6 +2400,9 @@ impl DictionaryBuilder {
         }
         if self.lex_bigrams.is_some() {
             sections.push((TAG_LEXB, &lexb));
+        }
+        if !self.symbols.is_empty() {
+            sections.push((TAG_SYMB, &symb));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
@@ -2329,8 +2436,10 @@ mod tests {
 
     fn subset() -> Dictionary {
         let mut b = DictionaryBuilder::new();
-        let (e0, _) = crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
-        let (e1, _) = crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary01.txt"));
+        let (e0, _) =
+            crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
+        let (e1, _) =
+            crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary01.txt"));
         b.add_entries(e0);
         b.add_entries(e1);
         b.set_connection(
@@ -2339,7 +2448,9 @@ mod tests {
             ))
             .unwrap(),
         );
-        b.set_pos_names(crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap());
+        b.set_pos_names(
+            crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap(),
+        );
         Dictionary::from_bytes(b.build().unwrap()).unwrap()
     }
 
@@ -2391,7 +2502,10 @@ mod tests {
             ("あいう", "あいウ"),
             ("ねこ1", "猫1"),
             ("いっか", "\u{20B9F}か"),
-            ("ながいおくりがなのあるごくごくまれなことば", "長いおくりがなのあるごくごくまれなことば"),
+            (
+                "ながいおくりがなのあるごくごくまれなことば",
+                "長いおくりがなのあるごくごくまれなことば",
+            ),
             ("ごーるでんうぃーく", "ゴールデン・ウィーク"),
             ("てれびをみる", "テレビを見る"),
         ];
@@ -2408,7 +2522,10 @@ mod tests {
                 })
                 .collect(),
         );
-        b.set_connection(ConnectionMatrix { size: 2, costs: vec![0; 4] });
+        b.set_connection(ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
         b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
         let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
 
@@ -2424,9 +2541,16 @@ mod tests {
                 dict.push_entry_surface(reading, m.tail, &mut out);
                 assert_eq!(out, format!("x{surface}"), "{reading}");
                 assert!(dict.entry_surface_eq(reading, m.tail, surface), "{reading}");
-                assert!(!dict.entry_surface_eq(reading, m.tail, &format!("{surface}あ")), "{reading}");
                 assert!(
-                    !dict.entry_surface_eq(reading, m.tail, &surface.chars().skip(1).collect::<String>()),
+                    !dict.entry_surface_eq(reading, m.tail, &format!("{surface}あ")),
+                    "{reading}"
+                );
+                assert!(
+                    !dict.entry_surface_eq(
+                        reading,
+                        m.tail,
+                        &surface.chars().skip(1).collect::<String>()
+                    ),
                     "{reading}"
                 );
                 assert_eq!(
@@ -2443,10 +2567,14 @@ mod tests {
     /// Many distinct chars roundtrip cleanly and a corrupt char table is rejected at load.
     #[test]
     fn two_byte_char_codes_roundtrip() {
-        let kanji: Vec<char> = (0x4E00u32..0x4E00 + 600).filter_map(char::from_u32).collect();
+        let kanji: Vec<char> = (0x4E00u32..0x4E00 + 600)
+            .filter_map(char::from_u32)
+            .collect();
         let mut entries = Vec::new();
         for (i, pair) in kanji.chunks(2).enumerate() {
-            let surface: String = std::iter::repeat_n(pair[0], 1 + (300 - i) / 50).chain([pair[1]]).collect();
+            let surface: String = std::iter::repeat_n(pair[0], 1 + (300 - i) / 50)
+                .chain([pair[1]])
+                .collect();
             entries.push(RawEntry {
                 reading: format!("か{i:03}"),
                 lid: 1,
@@ -2457,7 +2585,10 @@ mod tests {
         }
         let mut b = DictionaryBuilder::new();
         b.add_entries(entries.clone());
-        b.set_connection(ConnectionMatrix { size: 2, costs: vec![0; 4] });
+        b.set_connection(ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
         b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
         let bytes = b.build().unwrap();
         let dict = Dictionary::from_bytes(bytes.clone()).unwrap();
@@ -2502,7 +2633,10 @@ mod tests {
         }
         let mut b = DictionaryBuilder::new();
         b.add_entries(entries.clone());
-        b.set_connection(ConnectionMatrix { size: 40, costs: vec![0; 1600] });
+        b.set_connection(ConnectionMatrix {
+            size: 40,
+            costs: vec![0; 1600],
+        });
         b.set_pos_names((0..40).map(|i| format!("名詞,{i}")).collect());
         let bytes = b.build().unwrap();
         let dict = Dictionary::from_bytes(bytes.clone()).unwrap();
@@ -2515,9 +2649,10 @@ mod tests {
         for e in &entries {
             let tokens = dict.lookup(&e.reading);
             assert!(
-                tokens
-                    .iter()
-                    .any(|t| t.lid == e.lid && t.rid == e.rid && t.cost == e.cost && t.surface == e.surface),
+                tokens.iter().any(|t| t.lid == e.lid
+                    && t.rid == e.rid
+                    && t.cost == e.cost
+                    && t.surface == e.surface),
                 "{} {}",
                 e.reading,
                 e.surface
@@ -2545,7 +2680,16 @@ mod tests {
         let dict = subset();
         let mut cache = Kana2Cache::default();
         cache.prepare(1);
-        for input in ["いいてんき", "です", "でしょう", "はい", "きょうは", "てんきです", "ぬ", "ア"] {
+        for input in [
+            "いいてんき",
+            "です",
+            "でしょう",
+            "はい",
+            "きょうは",
+            "てんきです",
+            "ぬ",
+            "ア",
+        ] {
             let want: Vec<(usize, u32)> = dict
                 .common_prefix_search(input)
                 .iter()
@@ -2691,7 +2835,115 @@ mod tests {
         assert!(!dict.has_lex_bigrams());
         let hash = crate::lex::lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
         assert_eq!(dict.lex_bigram_cost_by_hash(hash), 0);
-        assert_eq!(dict.lex_bigram_cost(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"), 0);
+        assert_eq!(
+            dict.lex_bigram_cost(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"),
+            0
+        );
+    }
+
+    #[test]
+    fn symbols_roundtrip_through_builder() {
+        use crate::symbols::{RawSymbolEntry, SymbolEntry, SymbolKind};
+
+        let build = |with_symbols: bool| {
+            let mut b = DictionaryBuilder::new();
+            b.add_entries(vec![RawEntry {
+                reading: "あめ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 100,
+                surface: "雨".into(),
+            }]);
+            b.set_connection(ConnectionMatrix {
+                size: 2,
+                costs: vec![0; 4],
+            });
+            b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+            if with_symbols {
+                b.add_symbols(vec![
+                    RawSymbolEntry {
+                        reading: "やじるし".into(),
+                        surface: "→".into(),
+                        kind: SymbolKind::Symbol,
+                    },
+                    RawSymbolEntry {
+                        reading: "えがお".into(),
+                        surface: "😀".into(),
+                        kind: SymbolKind::Emoji,
+                    },
+                    RawSymbolEntry {
+                        reading: "えがお".into(),
+                        surface: "😁".into(),
+                        kind: SymbolKind::Emoji,
+                    },
+                    RawSymbolEntry {
+                        reading: "えがお".into(),
+                        surface: "😀".into(),
+                        kind: SymbolKind::Emoji,
+                    },
+                    RawSymbolEntry {
+                        reading: "かお".into(),
+                        surface: "(^^)".into(),
+                        kind: SymbolKind::Emoticon,
+                    },
+                ]);
+            }
+            Dictionary::from_bytes(b.build().unwrap()).unwrap()
+        };
+
+        let dict = build(true);
+        assert!(dict.has_symbols());
+        assert_eq!(dict.symbol_count(), 4);
+        assert_eq!(
+            dict.lookup_symbols("えがお"),
+            vec![
+                SymbolEntry {
+                    surface: "😀",
+                    kind: SymbolKind::Emoji,
+                },
+                SymbolEntry {
+                    surface: "😁",
+                    kind: SymbolKind::Emoji,
+                },
+            ]
+        );
+        assert_eq!(
+            dict.lookup_symbols("やじるし"),
+            vec![SymbolEntry {
+                surface: "→",
+                kind: SymbolKind::Symbol,
+            }]
+        );
+        assert_eq!(
+            dict.lookup_symbols("かお"),
+            vec![SymbolEntry {
+                surface: "(^^)",
+                kind: SymbolKind::Emoticon,
+            }]
+        );
+        assert!(dict.lookup_symbols("みつからない").is_empty());
+        let mut seen = Vec::new();
+        dict.for_each_symbol("えがお", |surface, kind| {
+            seen.push((surface.to_string(), kind))
+        });
+        assert_eq!(
+            seen,
+            vec![
+                ("😀".to_string(), SymbolKind::Emoji),
+                ("😁".to_string(), SymbolKind::Emoji),
+            ]
+        );
+        let mut none = 0;
+        dict.for_each_symbol("みつからない", |_, _| none += 1);
+        assert_eq!(none, 0);
+
+        let dict = build(false);
+        assert!(!dict.has_symbols());
+        assert_eq!(dict.symbol_count(), 0);
+        assert!(dict.lookup_symbols("えがお").is_empty());
+        let mut none = 0;
+        dict.for_each_symbol("えがお", |_, _| none += 1);
+        assert_eq!(none, 0);
     }
 
     #[test]
@@ -2723,8 +2975,10 @@ mod tests {
     #[test]
     fn segmenter_roundtrip() {
         let mut b = DictionaryBuilder::new();
-        let (e0, _) = crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
-        let (e1, _) = crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary01.txt"));
+        let (e0, _) =
+            crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
+        let (e1, _) =
+            crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary01.txt"));
         b.add_entries(e0);
         b.add_entries(e1);
         b.set_connection(
@@ -2733,8 +2987,11 @@ mod tests {
             ))
             .unwrap(),
         );
-        let pos_names = crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap();
-        let rules = crate::segmenter::parse_segmenter_def(include_str!("../../../data/test/segmenter.def")).unwrap();
+        let pos_names =
+            crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap();
+        let rules =
+            crate::segmenter::parse_segmenter_def(include_str!("../../../data/test/segmenter.def"))
+                .unwrap();
         let boundaries = crate::segmenter::compile_boundaries(&rules, &pos_names).unwrap();
         b.set_pos_names(pos_names);
         b.set_boundaries(boundaries.clone());
@@ -2802,7 +3059,9 @@ mod tests {
             ))
             .unwrap(),
         );
-        b.set_pos_names(crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap());
+        b.set_pos_names(
+            crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap(),
+        );
         b.set_boundaries(BoundaryTable {
             size: 3,
             bits: vec![0u8; 2],
@@ -3021,7 +3280,10 @@ mod tests {
         assert_eq!(vu_tokens.len(), 1);
         assert_eq!(&*vu_tokens[0].surface, "ヴァヽヾ");
         assert!(matches!(vu_tokens[0].surface, Cow::Owned(_)));
-        assert_eq!((vu_tokens[0].lid, vu_tokens[0].rid, vu_tokens[0].cost), (2, 2, 150));
+        assert_eq!(
+            (vu_tokens[0].lid, vu_tokens[0].rid, vu_tokens[0].cost),
+            (2, 2, 150)
+        );
 
         let input = "あいうえお";
         let matches = dict.common_prefix_search(input);
@@ -3132,8 +3394,14 @@ mod tests {
         let mut keys = Vec::new();
         dict.for_each_key(|key, key_id| keys.push((key.to_string(), key_id)));
         assert_eq!(keys.len(), dict.key_count());
-        assert!(keys.windows(2).all(|w| w[0].0.as_bytes() < w[1].0.as_bytes()));
-        assert!(keys.iter().all(|&(_, key_id)| (key_id as usize) < dict.key_count()));
+        assert!(
+            keys.windows(2)
+                .all(|w| w[0].0.as_bytes() < w[1].0.as_bytes())
+        );
+        assert!(
+            keys.iter()
+                .all(|&(_, key_id)| (key_id as usize) < dict.key_count())
+        );
 
         let offsets = dict.key_entry_offsets();
         assert_eq!(offsets.len(), dict.key_count() + 1);
