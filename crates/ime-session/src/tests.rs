@@ -1157,3 +1157,228 @@ fn page_keys_pass_through_when_not_converting() {
     }
     assert_eq!(s.handle(Key::Enter).commit, Some("か".to_string()));
 }
+
+#[test]
+fn katakana_mode_composes_and_commits() {
+    let mut s = Session::new(fake());
+    let resp = s.set_mode(Mode::Katakana);
+    assert!(resp.handled);
+    assert_eq!(resp.mode_changed, Some(Mode::Katakana));
+
+    // Finished kana are shown in katakana, pending romaji stays as typed.
+    let resp = type_str(&mut s, "ka");
+    assert_eq!(resp.preedit.text(), "カ");
+    let resp = type_str(&mut s, "k");
+    assert_eq!(resp.preedit.text(), "カk");
+    let resp = type_str(&mut s, "a");
+    assert_eq!(resp.preedit.text(), "カカ");
+    assert!(resp.predictions.is_none());
+
+    let resp = s.handle(Key::Enter);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("カカ".to_string()));
+    assert!(resp.preedit.is_empty());
+}
+
+#[test]
+fn katakana_mode_converts_and_escape_returns_to_katakana_preedit() {
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::Katakana);
+    type_str(&mut s, "kisha");
+    let resp = s.handle(Key::Space);
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "記者");
+    assert!(resp.candidates.is_some());
+    assert!(resp.predictions.is_none());
+
+    // First Escape closes the window; the second returns to the preedit.
+    let resp = s.handle(Key::Escape);
+    assert!(resp.candidates.is_none());
+    let resp = s.handle(Key::Escape);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![PreeditPart {
+            text: "キシャ".to_string(),
+            style: SegmentStyle::Input,
+        }]
+    );
+}
+
+#[test]
+fn halfwidth_katakana_mode_composes_commits_and_converts() {
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::HalfWidthKatakana);
+    let resp = type_str(&mut s, "gakkou");
+    assert_eq!(resp.preedit.text(), "ｶﾞｯｺｳ");
+    assert!(resp.predictions.is_none());
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("ｶﾞｯｺｳ".to_string()));
+
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::HalfWidthKatakana);
+    type_str(&mut s, "kisha");
+    let resp = s.handle(Key::Space);
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "記者");
+    assert!(resp.predictions.is_none());
+}
+
+#[test]
+fn fullwidth_roman_commits_fullwidth_ascii_immediately() {
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::FullWidthRoman);
+    let mut committed = String::new();
+    for c in "abc123!".chars() {
+        let resp = s.handle(Key::Char(c));
+        assert!(resp.handled, "{c} should be handled");
+        assert!(resp.preedit.is_empty(), "{c} should not start a preedit");
+        committed.push_str(resp.commit.as_deref().unwrap_or_default());
+    }
+    assert_eq!(committed, "ａｂｃ１２３！");
+}
+
+#[test]
+fn fullwidth_roman_space_depends_on_space_halfwidth() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            space_halfwidth: true,
+            ..Settings::default()
+        },
+    );
+    s.set_mode(Mode::FullWidthRoman);
+    let resp = s.handle(Key::Space);
+    assert!(!resp.handled);
+    assert_eq!(resp.commit, None);
+
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            space_halfwidth: false,
+            ..Settings::default()
+        },
+    );
+    s.set_mode(Mode::FullWidthRoman);
+    let resp = s.handle(Key::Space);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("\u{3000}".to_string()));
+    assert!(resp.preedit.is_empty());
+}
+
+#[test]
+fn fullwidth_roman_yen_key_is_fullwidth() {
+    for (yen_key, expected) in [(YenKey::Yen, "￥"), (YenKey::Backslash, "＼")] {
+        let mut s = Session::with_settings(
+            fake(),
+            Settings {
+                yen_key,
+                ..Settings::default()
+            },
+        );
+        s.set_mode(Mode::FullWidthRoman);
+        let resp = s.handle(Key::Yen);
+        assert!(resp.handled);
+        assert_eq!(resp.commit, Some(expected.to_string()));
+        assert!(resp.preedit.is_empty());
+    }
+}
+
+#[test]
+fn fullwidth_roman_passes_through_other_keys() {
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::FullWidthRoman);
+    for key in [
+        Key::Enter,
+        Key::Backspace,
+        Key::Left,
+        Key::Right,
+        Key::Up,
+        Key::Down,
+        Key::Tab,
+    ] {
+        let resp = s.handle(key);
+        assert!(!resp.handled, "{key:?} should pass through");
+        assert_eq!(resp.commit, None, "{key:?} should not commit");
+    }
+    let resp = s.handle(Key::Char('あ'));
+    assert!(!resp.handled);
+}
+
+#[test]
+fn mode_switch_commits_composition_in_the_previous_mode() {
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::Katakana);
+    type_str(&mut s, "ka");
+    let resp = s.handle(Key::ModeHiragana);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("カ".to_string()));
+    assert_eq!(resp.mode_changed, Some(Mode::Hiragana));
+    assert!(resp.preedit.is_empty());
+    assert_eq!(s.mode(), Mode::Hiragana);
+}
+
+#[test]
+fn disabled_mode_shortcuts_pass_through() {
+    let settings = Settings {
+        input_modes: ime_core::InputModes {
+            katakana: false,
+            fullwidth_roman: false,
+            halfwidth_katakana: false,
+        },
+        ..Settings::default()
+    };
+    let mut s = Session::with_settings(fake(), settings);
+    for key in [
+        Key::ModeKatakana,
+        Key::ModeFullWidthRoman,
+        Key::ModeHalfWidthKatakana,
+    ] {
+        let resp = s.handle(key);
+        assert!(!resp.handled, "{key:?} should pass through");
+        assert_eq!(resp.mode_changed, None, "{key:?}");
+        assert_eq!(s.mode(), Mode::Hiragana);
+    }
+
+    // Hiragana and Direct are always selectable.
+    assert!(s.handle(Key::Eisu).handled);
+    assert!(s.handle(Key::Kana).handled);
+}
+
+#[test]
+fn disabling_the_current_mode_returns_to_hiragana_when_empty() {
+    let mut s = Session::new(fake());
+    s.set_mode(Mode::FullWidthRoman);
+    s.set_settings(Settings {
+        input_modes: ime_core::InputModes {
+            fullwidth_roman: false,
+            ..ime_core::InputModes::default()
+        },
+        ..Settings::default()
+    });
+    assert_eq!(s.mode(), Mode::Hiragana);
+}
+
+#[test]
+fn set_mode_same_mode_does_nothing() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "ka");
+    let resp = s.set_mode(Mode::Hiragana);
+    assert!(!resp.handled);
+    assert_eq!(resp.mode_changed, None);
+    assert_eq!(resp.commit, None);
+    assert_eq!(resp.preedit.text(), "か");
+    assert_eq!(s.mode(), Mode::Hiragana);
+}
+
+#[test]
+fn set_mode_different_mode_commits_and_reports() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kisha");
+    let resp = s.set_mode(Mode::Katakana);
+    assert!(resp.handled);
+    // The pending composition is committed in the mode it was typed in.
+    assert_eq!(resp.commit, Some("きしゃ".to_string()));
+    assert_eq!(resp.mode_changed, Some(Mode::Katakana));
+    assert!(resp.preedit.is_empty());
+    assert_eq!(s.mode(), Mode::Katakana);
+}

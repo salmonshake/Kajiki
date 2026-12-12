@@ -21,6 +21,10 @@ pub enum Key {
     ShiftRight,
     Eisu,
     Kana,
+    ModeHiragana,
+    ModeKatakana,
+    ModeFullWidthRoman,
+    ModeHalfWidthKatakana,
     Tab,
     /// The JIS `¥` key.
     Yen,
@@ -51,6 +55,9 @@ pub trait Converter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Hiragana,
+    Katakana,
+    FullWidthRoman,
+    HalfWidthKatakana,
     Direct,
 }
 
@@ -214,28 +221,70 @@ impl<C: Converter> Session<C> {
         if matches!(self.state, State::Composing(_)) {
             self.update_prediction();
         }
+        if matches!(self.state, State::Empty) && !self.mode_enabled(self.mode) {
+            self.mode = Mode::Hiragana;
+        }
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
+    /// Whether `mode` can be selected with the current settings. Hiragana and
+    /// Direct are always available; the other modes are optional.
+    fn mode_enabled(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::Hiragana | Mode::Direct => true,
+            Mode::Katakana => self.settings.input_modes.katakana,
+            Mode::FullWidthRoman => self.settings.input_modes.fullwidth_roman,
+            Mode::HalfWidthKatakana => self.settings.input_modes.halfwidth_katakana,
+        }
+    }
+
+    /// Renders a composing preedit in the current mode's display script.
+    fn format_composing(&self, s: &str) -> String {
+        match self.mode {
+            Mode::Katakana => ime_core::kana::hiragana_to_katakana(s),
+            Mode::HalfWidthKatakana => ime_core::kana::to_halfwidth_katakana(s),
+            _ => s.to_string(),
+        }
+    }
+
+    /// Switches the input mode from the IMK input menu. Re-selecting the
+    /// current mode does nothing (no commit, no HUD).
+    pub fn set_mode(&mut self, mode: Mode) -> Response {
+        if self.mode == mode {
+            return self.respond(false, None);
+        }
+        let commit = self.commit_all();
+        self.mode = mode;
+        let mut resp = self.respond(true, commit);
+        resp.mode_changed = Some(mode);
+        resp
+    }
+
     pub fn handle(&mut self, key: Key) -> Response {
-        match key {
-            Key::Eisu => {
-                let commit = self.commit_all();
-                self.mode = Mode::Direct;
-                let mut resp = self.respond(true, commit);
-                resp.mode_changed = Some(Mode::Direct);
-                return resp;
+        let target = match key {
+            Key::Eisu => Some(Mode::Direct),
+            Key::Kana | Key::ModeHiragana => Some(Mode::Hiragana),
+            Key::ModeKatakana => Some(Mode::Katakana),
+            Key::ModeFullWidthRoman => Some(Mode::FullWidthRoman),
+            Key::ModeHalfWidthKatakana => Some(Mode::HalfWidthKatakana),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if !self.mode_enabled(target) {
+                return self.respond(false, None);
             }
-            Key::Kana => {
-                self.mode = Mode::Hiragana;
-                let mut resp = self.respond(true, None);
-                resp.mode_changed = Some(Mode::Hiragana);
-                return resp;
-            }
-            _ => {}
+            let commit = if self.mode != target {
+                self.commit_all()
+            } else {
+                None
+            };
+            self.mode = target;
+            let mut resp = self.respond(true, commit);
+            resp.mode_changed = Some(target);
+            return resp;
         }
 
         if self.mode == Mode::Direct {
@@ -243,6 +292,29 @@ impl<C: Converter> Session<C> {
                 return self.respond(true, Some("\\".to_string()));
             }
             return self.respond(false, None);
+        }
+
+        if self.mode == Mode::FullWidthRoman {
+            match key {
+                Key::Space => {
+                    if !self.settings.space_halfwidth {
+                        return self.respond(true, Some("\u{3000}".to_string()));
+                    }
+                    return self.respond(false, None);
+                }
+                Key::Yen => {
+                    let yen = match self.settings.yen_key {
+                        YenKey::Yen => "￥",
+                        YenKey::Backslash => "＼",
+                    };
+                    return self.respond(true, Some(yen.to_string()));
+                }
+                Key::Char(c) if c.is_ascii_graphic() => {
+                    return self
+                        .respond(true, Some(ime_core::kana::to_fullwidth_ascii(&c.to_string())));
+                }
+                _ => return self.respond(false, None),
+            }
         }
 
         let key = match key {
@@ -274,7 +346,7 @@ impl<C: Converter> Session<C> {
         self.prediction = None;
         match std::mem::replace(&mut self.state, State::Empty) {
             State::Empty => None,
-            State::Composing(mut composer) => Some(composer.finish()),
+            State::Composing(mut composer) => Some(self.format_composing(&composer.finish())),
             State::Converting(converting) => {
                 let mut committed = String::new();
                 for seg in &converting.segments {
@@ -394,7 +466,7 @@ impl<C: Converter> Session<C> {
                     else {
                         unreachable!();
                     };
-                    let committed = composer.finish();
+                    let committed = self.format_composing(&composer.finish());
                     self.prediction = None;
                     self.respond(true, Some(committed))
                 }
@@ -415,6 +487,10 @@ impl<C: Converter> Session<C> {
     }
 
     fn update_prediction(&mut self) {
+        if self.mode != Mode::Hiragana {
+            self.prediction = None;
+            return;
+        }
         if !self.settings.prediction_enabled {
             self.prediction = None;
             return;
@@ -736,7 +812,7 @@ impl<C: Converter> Session<C> {
                 } else {
                     Preedit {
                         parts: vec![PreeditPart {
-                            text: composer.preedit(),
+                            text: self.format_composing(&composer.preedit()),
                             style: SegmentStyle::Input,
                         }],
                     }
