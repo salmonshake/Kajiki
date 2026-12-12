@@ -14,7 +14,8 @@ use ime_dict::mozc_extra::{
 use ime_dict::pos::parse_id_def;
 use ime_dict::boundary::parse_boundary_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
-use ime_dict::{Dictionary, DictionaryBuilder, RawEntry};
+use ime_dict::symbols::{parse_emoji_tsv, parse_emoticon_tsv, parse_symbol_tsv};
+use ime_dict::{Dictionary, DictionaryBuilder, RawEntry, RawSymbolEntry};
 use rayon::prelude::*;
 
 #[derive(Parser)]
@@ -24,43 +25,55 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct BuildArgs {
+    /// Mozc data directory (e.g. mozc/src/data/dictionary_oss) holding
+    /// dictionary*.txt, connection_single_column.txt and id.def.
+    #[arg(long)]
+    mozc_dir: Option<PathBuf>,
+    /// Extra dictionary TSV files (Mozc format). May be repeated.
+    #[arg(long = "dict")]
+    dicts: Vec<PathBuf>,
+    /// connection_single_column.txt (overrides the one in --mozc-dir).
+    #[arg(long)]
+    connection: Option<PathBuf>,
+    /// id.def (overrides the one in --mozc-dir).
+    #[arg(long)]
+    id_def: Option<PathBuf>,
+    /// segmenter.def (bunsetsu rules). Defaults to <mozc-dir>/../rules/segmenter.def when present.
+    #[arg(long)]
+    segmenter: Option<PathBuf>,
+    /// emoji_data.tsv. Defaults to <mozc-dir>/../emoji/emoji_data.tsv when present.
+    #[arg(long)]
+    emoji: Option<PathBuf>,
+    /// symbol.tsv. Defaults to <mozc-dir>/../symbol/symbol.tsv when present.
+    #[arg(long)]
+    symbol: Option<PathBuf>,
+    /// emoticon.tsv. Defaults to <mozc-dir>/../emoticon/emoticon.tsv when present.
+    #[arg(long)]
+    emoticon: Option<PathBuf>,
+    /// Skip Mozc's extra data (aux_dictionary.tsv, dictionary_filter.tsv,
+    /// ../dictionary_manual/*.tsv, collocation.txt) found next to --mozc-dir.
+    #[arg(long)]
+    no_extras: bool,
+    /// TSV of `reading\tlid\trid\tsurface\tdelta` word cost adjustments. May be repeated.
+    #[arg(long = "cost-deltas")]
+    cost_deltas: Vec<PathBuf>,
+    /// TSV of `rid\tlid\tdelta` connection cost adjustments. May be repeated.
+    #[arg(long = "conn-deltas")]
+    conn_deltas: Vec<PathBuf>,
+    /// TSV of `tag1\tstem1\ttag2\tstem2\tcost_delta` lexical stem bigrams.
+    #[arg(long = "lex-bigrams")]
+    lex_bigrams: Option<PathBuf>,
+    /// Output file.
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Build a binary dictionary.
-    Build {
-        /// Mozc data directory (e.g. mozc/src/data/dictionary_oss) holding
-        /// dictionary*.txt, connection_single_column.txt and id.def.
-        #[arg(long)]
-        mozc_dir: Option<PathBuf>,
-        /// Extra dictionary TSV files (Mozc format). May be repeated.
-        #[arg(long = "dict")]
-        dicts: Vec<PathBuf>,
-        /// connection_single_column.txt (overrides the one in --mozc-dir).
-        #[arg(long)]
-        connection: Option<PathBuf>,
-        /// id.def (overrides the one in --mozc-dir).
-        #[arg(long)]
-        id_def: Option<PathBuf>,
-        /// segmenter.def (bunsetsu rules). Defaults to <mozc-dir>/../rules/segmenter.def when present.
-        #[arg(long)]
-        segmenter: Option<PathBuf>,
-        /// Skip Mozc's extra data (aux_dictionary.tsv, dictionary_filter.tsv,
-        /// ../dictionary_manual/*.tsv, collocation.txt) found next to --mozc-dir.
-        #[arg(long)]
-        no_extras: bool,
-        /// TSV of `reading\tlid\trid\tsurface\tdelta` word cost adjustments. May be repeated.
-        #[arg(long = "cost-deltas")]
-        cost_deltas: Vec<PathBuf>,
-        /// TSV of `rid\tlid\tdelta` connection cost adjustments. May be repeated.
-        #[arg(long = "conn-deltas")]
-        conn_deltas: Vec<PathBuf>,
-        /// TSV of `tag1\tstem1\ttag2\tstem2\tcost_delta` lexical stem bigrams.
-        #[arg(long = "lex-bigrams")]
-        lex_bigrams: Option<PathBuf>,
-        /// Output file.
-        #[arg(short, long)]
-        output: PathBuf,
-    },
+    Build(Box<BuildArgs>),
     /// Print a summary of a binary dictionary.
     Info { dictionary: PathBuf },
     /// Look up a reading (exact match and common prefixes).
@@ -69,29 +82,38 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Build {
-            mozc_dir,
-            dicts,
-            connection,
-            id_def,
-            segmenter,
-            no_extras,
-            cost_deltas,
-            conn_deltas,
-            lex_bigrams,
-            output,
-        } => build(
-            mozc_dir.as_deref(),
-            dicts,
-            connection,
-            id_def,
-            segmenter,
-            no_extras,
-            &cost_deltas,
-            &conn_deltas,
-            lex_bigrams.as_deref(),
-            &output,
-        ),
+        Command::Build(args) => {
+            let BuildArgs {
+                mozc_dir,
+                dicts,
+                connection,
+                id_def,
+                segmenter,
+                emoji,
+                symbol,
+                emoticon,
+                no_extras,
+                cost_deltas,
+                conn_deltas,
+                lex_bigrams,
+                output,
+            } = *args;
+            build(
+                mozc_dir.as_deref(),
+                dicts,
+                connection,
+                id_def,
+                segmenter,
+                emoji,
+                symbol,
+                emoticon,
+                no_extras,
+                &cost_deltas,
+                &conn_deltas,
+                lex_bigrams.as_deref(),
+                &output,
+            )
+        }
         Command::Info { dictionary } => info(&dictionary),
         Command::Lookup {
             dictionary,
@@ -102,6 +124,19 @@ fn main() -> Result<()> {
 
 fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn add_symbol_file(
+    builder: &mut DictionaryBuilder,
+    path: Option<PathBuf>,
+    parse: fn(&str) -> Vec<RawSymbolEntry>,
+) -> Result<()> {
+    if let Some(path) = path.filter(|p| p.exists()) {
+        let entries = parse(&read(&path)?);
+        eprintln!("{}: {} entries", path.display(), entries.len());
+        builder.add_symbols(entries);
+    }
+    Ok(())
 }
 
 fn mozc_dictionary_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -125,6 +160,9 @@ fn build(
     connection: Option<PathBuf>,
     id_def: Option<PathBuf>,
     segmenter: Option<PathBuf>,
+    emoji: Option<PathBuf>,
+    symbol: Option<PathBuf>,
+    emoticon: Option<PathBuf>,
     no_extras: bool,
     cost_deltas: &[PathBuf],
     conn_deltas: &[PathBuf],
@@ -254,17 +292,35 @@ fn build(
         eprintln!("{}: {} lex bigrams", path.display(), entries.len());
         builder.set_lex_bigrams(entries, 16);
     }
+    // Mozc's emoji / symbol / emoticon tables: explicit paths are always read,
+    // otherwise look next to --mozc-dir unless --no-extras was given.
+    add_symbol_file(
+        &mut builder,
+        emoji.or_else(|| extra("../emoji/emoji_data.tsv")),
+        parse_emoji_tsv,
+    )?;
+    add_symbol_file(
+        &mut builder,
+        symbol.or_else(|| extra("../symbol/symbol.tsv")),
+        parse_symbol_tsv,
+    )?;
+    add_symbol_file(
+        &mut builder,
+        emoticon.or_else(|| extra("../emoticon/emoticon.tsv")),
+        parse_emoticon_tsv,
+    )?;
     let bytes = builder.build()?;
     std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
 
     let dict = Dictionary::open(output)?;
     eprintln!(
-        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams) in {:.2?}",
+        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams, {} symbols) in {:.2?}",
         output.display(),
         bytes.len() as f64 / (1024.0 * 1024.0),
         dict.entry_count(),
         dict.key_count(),
         dict.lex_bigram_count(),
+        dict.symbol_count(),
         start.elapsed()
     );
     Ok(())
@@ -375,6 +431,7 @@ fn info(path: &Path) -> Result<()> {
     println!("segmenter:  {}", if dict.has_segmenter() { "yes" } else { "no" });
     println!("penalties:  {}", if dict.has_penalties() { "yes" } else { "no" });
     println!("lex_bigrams: {}", dict.lex_bigram_count());
+    println!("symbols:    {}", dict.symbol_count());
     Ok(())
 }
 
@@ -392,6 +449,13 @@ fn lookup(path: &Path, reading: &str) -> Result<()> {
                 t.rid,
                 dict.pos_name(t.lid)
             );
+        }
+    }
+    let symbols = dict.lookup_symbols(reading);
+    if !symbols.is_empty() {
+        println!("symbols:");
+        for entry in symbols {
+            println!("  {}\t{:?}", entry.surface, entry.kind);
         }
     }
     Ok(())
