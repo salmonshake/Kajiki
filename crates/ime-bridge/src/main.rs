@@ -9,6 +9,7 @@
 
 mod controller;
 mod keys;
+mod settings;
 mod ui;
 
 use std::path::PathBuf;
@@ -77,11 +78,26 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             if let Some(dir) = history.as_ref().and_then(|p| p.parent()) {
                 private_dir(dir);
             }
-            let config = EngineConfig { history_path: history, ..EngineConfig::default() };
+            let initial = settings::current();
+            let config = EngineConfig {
+                history_path: history,
+                fullwidth_digits: initial.fullwidth_digits,
+                ..EngineConfig::default()
+            };
             match Engine::open(&dic, config) {
                 Ok(engine) => {
                     if let Some(warning) = engine.history_warning() {
                         log_line(warning);
+                    }
+                    if initial.reset_history_seq > 0 {
+                        match engine.apply_history_reset(initial.reset_history_seq) {
+                            Ok(true) => log_line(&format!(
+                                "cleared user history (reset_history_seq={})",
+                                initial.reset_history_seq
+                            )),
+                            Ok(false) => {}
+                            Err(e) => log_line(&format!("could not save cleared history ({e})")),
+                        }
                     }
                     Some(Arc::new(engine))
                 }
@@ -117,6 +133,32 @@ pub(crate) fn save_history_soon() {
     }
 }
 
+
+/// Opens ReMozc's settings application without blocking the input method.
+pub(crate) fn open_settings_app() {
+    let path = std::env::var_os("REMOZC_SETTINGS_APP")
+        .map(PathBuf::from)
+        .or_else(|| resource_path("ReMozc 設定.app"));
+    let Some(path) = path else {
+        log_line("settings app path not found");
+        return;
+    };
+    if !path.exists() {
+        log_line(&format!("settings app not found at {}", path.display()));
+        return;
+    }
+    match std::process::Command::new("/usr/bin/open").arg(&path).spawn() {
+        Ok(mut child) => {
+            // Reap the helper so no zombie stays behind.
+            let _ = std::thread::Builder::new()
+                .name("open-settings".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(e) => log_line(&format!("could not open settings app ({e})")),
+    }
+}
 
 /// Japanese UI when the first preferred language is Japanese.
 pub(crate) fn locale() -> Locale {
@@ -202,7 +244,9 @@ fn main() {
         msg_send![IMKServer::alloc(), initWithName: &*connection, bundleIdentifier: bundle_id.as_deref()]
     };
     // Load the dictionary and build the panel now rather than on the first key.
+    settings::init();
     let _ = engine();
+    let _settings_observer = settings::install_observer();
     controller::warm_up(mtm);
 
     NSApplication::sharedApplication(mtm).run();

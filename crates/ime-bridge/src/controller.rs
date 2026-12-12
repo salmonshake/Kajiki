@@ -6,12 +6,14 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use ime_core::{CandidateSource, Engine};
+use ime_core::{CandidateSource, Engine, Settings};
 use ime_session::{Mode, Response, SegmentStyle, Session};
 use objc2::rc::{Allocated, Retained, Weak};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_app_kit::{NSMenu, NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSPoint, NSRange,
     NSRect, NSSize, NSString,
@@ -19,7 +21,7 @@ use objc2_foundation::{
 use objc2_input_method_kit::{IMKInputController, IMKServer};
 
 use crate::keys::{Modifiers, map_key};
-use crate::ui::{Annotation, Content, Item, Panel, Rect};
+use crate::ui::{Annotation, Content, Item, Locale, Panel, Rect};
 use crate::{engine, locale};
 
 // TSM highlight styles for `markForStyle:atRange:` (AERegistry.h).
@@ -55,6 +57,7 @@ pub fn candidate_clicked(index: usize) {
     // conforms to IMKTextInput.
     let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
     let Some(client) = client else { return };
+    controller.sync_settings();
     let response = {
         let mut session = controller.ivars().session.borrow_mut();
         let Some(session) = session.as_mut() else { return };
@@ -69,6 +72,10 @@ pub struct Ivars {
     session: RefCell<Option<Session<Arc<Engine>>>>,
     /// Whether this controller last told the UI to show something.
     ui_shown: Cell<bool>,
+    /// The settings this controller last applied to its session.
+    settings: Cell<Settings>,
+    /// The settings generation those settings came from.
+    settings_gen: Cell<u64>,
 }
 
 define_class!(
@@ -85,8 +92,14 @@ define_class!(
             delegate: Option<&AnyObject>,
             client: Option<&AnyObject>,
         ) -> Option<Retained<Self>> {
-            let session = engine().map(Session::new);
-            let this = this.set_ivars(Ivars { session: RefCell::new(session), ui_shown: Cell::new(false) });
+            let (settings, settings_gen) = crate::settings::current_with_gen();
+            let session = engine().map(|e| Session::with_settings(e, settings));
+            let this = this.set_ivars(Ivars {
+                session: RefCell::new(session),
+                ui_shown: Cell::new(false),
+                settings: Cell::new(settings),
+                settings_gen: Cell::new(settings_gen),
+            });
             unsafe { msg_send![super(this), initWithServer: server, delegate: delegate, client: client] }
         }
 
@@ -96,6 +109,7 @@ define_class!(
             if event.r#type() != NSEventType::KeyDown {
                 return Bool::NO;
             }
+            self.sync_settings();
             let flags = event.modifierFlags();
             let mods = Modifiers {
                 shift: flags.contains(NSEventModifierFlags::Shift),
@@ -133,10 +147,56 @@ define_class!(
             });
             unsafe { msg_send![super(self), deactivateServer: sender] }
         }
+
+        #[unsafe(method(activateServer:))]
+        fn activate_server(&self, sender: Option<&AnyObject>) {
+            crate::settings::reload_if_changed();
+            self.sync_settings();
+            unsafe { msg_send![super(self), activateServer: sender] }
+        }
+
+        #[unsafe(method_id(menu))]
+        fn menu(&self) -> Option<Retained<NSMenu>> {
+            MainThreadMarker::new().map(|mtm| {
+                let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+                let title = NSString::from_str(settings_menu_title(locale()));
+                let empty = NSString::from_str("");
+                // SAFETY: `showPreferences:` is implemented below and the
+                // strings outlive the call.
+                unsafe {
+                    let _ = menu.addItemWithTitle_action_keyEquivalent(
+                        &title,
+                        Some(sel!(showPreferences:)),
+                        &empty,
+                    );
+                }
+                menu
+            })
+        }
+
+        #[unsafe(method(showPreferences:))]
+        fn show_preferences(&self, _sender: Option<&AnyObject>) {
+            crate::open_settings_app();
+        }
     }
 );
 
 impl Controller {
+    /// Applies settings from the global store if their generation changed.
+    /// The fast path only loads an atomic and never takes the store lock.
+    fn sync_settings(&self) -> Settings {
+        let current_gen = crate::settings::generation();
+        if self.ivars().settings_gen.get() != current_gen {
+            let (settings, new_gen) = crate::settings::current_with_gen();
+            if let Some(session) = self.ivars().session.borrow_mut().as_mut() {
+                session.set_settings(settings);
+            }
+            self.ivars().settings.set(settings);
+            self.ivars().settings_gen.set(new_gen);
+        }
+        self.ivars().settings.get()
+    }
+
     /// Commits whatever is pending (focus moved, app switched) and hides the UI.
     fn commit_pending(&self, sender: Option<&AnyObject>) {
         let text = self.ivars().session.borrow_mut().as_mut().and_then(|s| s.commit_all());
@@ -144,7 +204,9 @@ impl Controller {
             && !text.is_empty()
         {
             insert_text(client, &text);
-            crate::save_history_soon();
+            if self.ivars().settings.get().learning_enabled {
+                crate::save_history_soon();
+            }
         }
         self.hide_ui();
     }
@@ -181,7 +243,10 @@ impl Controller {
             self.hide_ui();
         }
         if response.commit.is_some() {
-            crate::save_history_soon();
+            let settings = self.ivars().settings.get();
+            if settings.learning_enabled {
+                crate::save_history_soon();
+            }
         }
         if let Some(mode) = response.mode_changed {
             let symbol = match mode {
@@ -224,6 +289,14 @@ impl Controller {
     }
 }
 
+/// Title of the input menu item that opens the settings application.
+fn settings_menu_title(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ja => "ReMozc の設定…",
+        Locale::En => "ReMozc Settings…",
+    }
+}
+
 fn insert_text(client: &AnyObject, text: &str) {
     let text = NSString::from_str(text);
     let not_found = NSRange::new(NSNotFound as usize, 0);
@@ -256,3 +329,13 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_menu_title_is_localized() {
+        assert_eq!(settings_menu_title(Locale::Ja), "ReMozc の設定…");
+        assert_eq!(settings_menu_title(Locale::En), "ReMozc Settings…");
+    }
+}
