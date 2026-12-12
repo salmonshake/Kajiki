@@ -18,6 +18,7 @@ pub mod romaji;
 pub mod settings;
 #[cfg(test)]
 mod testutil;
+pub mod user_dict;
 pub mod viterbi;
 
 pub use candidate::{Candidate, CandidateSource};
@@ -28,3 +29,4 @@ pub use settings::{
     CandidateFontSize, CandidateLayout, InputModes, Punctuation, RomajiConfig, Settings, SlashKey,
     YenKey,
 };
+pub use user_dict::{UserDictEntry, UserDictionary, UserPos};
