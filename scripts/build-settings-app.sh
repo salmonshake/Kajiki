@@ -11,6 +11,13 @@ APP="$TARGET/dist/ReMozc 設定.app"
 BUNDLE_ID=dev.remozc.inputmethod.ReMozc.Settings
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
+# The macOS 27 SDK makes SwiftUI's @State a macro whose plugin ships only with
+# Xcode; with the Command Line Tools, build against the macOS 26 SDK instead.
+SDK26=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk
+if [ -z "${SDKROOT:-}" ] && [ -d "$SDK26" ] && ! xcode-select -p | grep -q Xcode.app; then
+  export SDKROOT=$SDK26
+fi
+
 swift build -c release --package-path settings-app --product ReMozcSettings
 BIN=$(swift build -c release --package-path settings-app --show-bin-path)/ReMozcSettings
 

@@ -198,3 +198,7 @@ public struct SettingsDocument: Sendable, Equatable {
         self.unknownFields = unknownFields
     }
 }
+
+/// `Settings` under a name that does not collide with SwiftUI's `Settings` scene
+/// (the module also has an `enum SettingsCore`, so `SettingsCore.Settings` does not resolve).
+public typealias RemozcSettings = Settings

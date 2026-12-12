@@ -8,7 +8,7 @@ import SwiftUI
 @MainActor
 @Observable
 public final class SettingsViewModel {
-    public private(set) var settings: Settings
+    public private(set) var settings: RemozcSettings
     private var unknownFields: [String: JSONValue]
     private let directory: URL?
 
@@ -32,7 +32,7 @@ public final class SettingsViewModel {
         LocalizedStrings.text(key, language: resolvedLanguage)
     }
 
-    public func binding<T>(_ keyPath: WritableKeyPath<Settings, T>) -> Binding<T> {
+    public func binding<T>(_ keyPath: WritableKeyPath<RemozcSettings, T>) -> Binding<T> {
         Binding(
             get: { self.settings[keyPath: keyPath] },
             set: { newValue in

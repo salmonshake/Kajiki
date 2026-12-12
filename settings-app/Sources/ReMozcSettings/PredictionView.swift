@@ -22,7 +22,7 @@ struct PredictionView: View {
                 LabeledContent {
                     Stepper(
                         value: viewModel.binding(\.predictionMinChars),
-                        in: Settings.minPredictionMinChars...Settings.maxPredictionMinChars
+                        in: RemozcSettings.minPredictionMinChars...RemozcSettings.maxPredictionMinChars
                     ) {
                         Text("\(viewModel.settings.predictionMinChars) \(viewModel.text(.predictionMinCharsUnit))")
                             .monospacedDigit()
@@ -39,7 +39,7 @@ struct PredictionView: View {
                 LabeledContent {
                     Stepper(
                         value: viewModel.binding(\.predictionCount),
-                        in: Settings.minPredictionCount...Settings.maxPredictionCount
+                        in: RemozcSettings.minPredictionCount...RemozcSettings.maxPredictionCount
                     ) {
                         Text("\(viewModel.settings.predictionCount) \(viewModel.text(.predictionCountUnit))")
                             .monospacedDigit()
