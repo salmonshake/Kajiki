@@ -6,6 +6,8 @@
 //! and NSScreen / NSWindow use, so nothing needs converting. Inside the panel
 //! the view is flipped (y down from the top edge).
 
+use ime_core::CandidateFontSize;
+
 /// Candidates per page.
 pub const PAGE_SIZE: usize = 9;
 
@@ -37,6 +39,103 @@ pub const FONT_HUD: f64 = 26.0;
 pub const ANCHOR_GAP: f64 = 4.0;
 /// Distance kept from the screen's side edges.
 pub const EDGE_MARGIN: f64 = 8.0;
+
+/// Panel metrics for one [`CandidateFontSize`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    pub font_text: f64,
+    pub font_index: f64,
+    pub font_small: f64,
+    pub row_height: f64,
+    pub index_width: f64,
+    pub footer_height: f64,
+    pub header_height: f64,
+    pub candidate_min_width: f64,
+    pub candidate_max_width: f64,
+    pub prediction_min_width: f64,
+    pub prediction_max_width: f64,
+    pub annotation_max_width: f64,
+}
+
+impl Metrics {
+    pub const fn for_size(size: CandidateFontSize) -> Self {
+        match size {
+            CandidateFontSize::Small => Metrics {
+                font_text: 14.0,
+                font_index: 12.0,
+                font_small: 11.0,
+                row_height: 28.0,
+                index_width: 18.0,
+                footer_height: 24.0,
+                header_height: 22.0,
+                candidate_min_width: 220.0,
+                candidate_max_width: 440.0,
+                prediction_min_width: 200.0,
+                prediction_max_width: 380.0,
+                annotation_max_width: 96.0,
+            },
+            CandidateFontSize::Medium => Metrics {
+                font_text: FONT_TEXT,
+                font_index: FONT_INDEX,
+                font_small: FONT_SMALL,
+                row_height: ROW_HEIGHT,
+                index_width: INDEX_WIDTH,
+                footer_height: FOOTER_HEIGHT,
+                header_height: HEADER_HEIGHT,
+                candidate_min_width: CANDIDATE_MIN_WIDTH,
+                candidate_max_width: CANDIDATE_MAX_WIDTH,
+                prediction_min_width: PREDICTION_MIN_WIDTH,
+                prediction_max_width: PREDICTION_MAX_WIDTH,
+                annotation_max_width: ANNOTATION_MAX_WIDTH,
+            },
+            CandidateFontSize::Large => Metrics {
+                font_text: 21.0,
+                font_index: 17.0,
+                font_small: 15.0,
+                row_height: 38.0,
+                index_width: 24.0,
+                footer_height: 32.0,
+                header_height: 30.0,
+                candidate_min_width: 290.0,
+                candidate_max_width: 560.0,
+                prediction_min_width: 270.0,
+                prediction_max_width: 480.0,
+                annotation_max_width: 130.0,
+            },
+        }
+    }
+
+    /// Width a row needs, from its measured text and annotation widths.
+    pub fn row_width(self, text_width: f64, annotation_width: Option<f64>) -> f64 {
+        let annotation = annotation_width.map_or(0.0, |w| ANNOTATION_GAP + w.min(self.annotation_max_width));
+        PADDING * 2.0 + ROW_PADDING_X * 2.0 + self.index_width + INDEX_GAP + text_width + annotation
+    }
+
+    /// Candidate panel size for a page of `rows` (each the `row_width` of an item).
+    pub fn candidate_size(self, row_widths: &[f64], footer: bool) -> (f64, f64) {
+        let widest = row_widths.iter().copied().fold(0.0, f64::max);
+        let width = widest.clamp(self.candidate_min_width, self.candidate_max_width).ceil();
+        let footer = if footer { self.footer_height + PADDING } else { 0.0 };
+        (width, PADDING * 2.0 + row_widths.len() as f64 * self.row_height + footer)
+    }
+
+    /// Prediction panel size. Rows have no index column.
+    pub fn prediction_size(self, row_widths: &[f64]) -> (f64, f64) {
+        let widest = row_widths.iter().copied().fold(0.0, f64::max) - self.index_width - INDEX_GAP;
+        let width = widest.clamp(self.prediction_min_width, self.prediction_max_width).ceil();
+        (width, PADDING * 2.0 + self.header_height + HEADER_GAP + row_widths.len() as f64 * self.row_height)
+    }
+
+    /// The candidate row under `y` (view y, from the top), if any.
+    pub fn candidate_row_at(self, y: f64, rows: usize) -> Option<usize> {
+        let offset = y - PADDING;
+        if offset < 0.0 {
+            return None;
+        }
+        let row = (offset / self.row_height) as usize;
+        (row < rows).then_some(row)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Locale {
@@ -133,27 +232,6 @@ pub fn position_label(total: usize, selected: usize) -> String {
     format!("{}/{}", selected.min(total.saturating_sub(1)) + 1, total)
 }
 
-/// Width a row needs, from its measured text and annotation widths.
-pub fn row_width(text_width: f64, annotation_width: Option<f64>) -> f64 {
-    let annotation = annotation_width.map_or(0.0, |w| ANNOTATION_GAP + w.min(ANNOTATION_MAX_WIDTH));
-    PADDING * 2.0 + ROW_PADDING_X * 2.0 + INDEX_WIDTH + INDEX_GAP + text_width + annotation
-}
-
-/// Candidate panel size for a page of `rows` (each the `row_width` of an item).
-pub fn candidate_size(row_widths: &[f64], footer: bool) -> (f64, f64) {
-    let widest = row_widths.iter().copied().fold(0.0, f64::max);
-    let width = widest.clamp(CANDIDATE_MIN_WIDTH, CANDIDATE_MAX_WIDTH).ceil();
-    let footer = if footer { FOOTER_HEIGHT + PADDING } else { 0.0 };
-    (width, PADDING * 2.0 + row_widths.len() as f64 * ROW_HEIGHT + footer)
-}
-
-/// Prediction panel size. Rows have no index column.
-pub fn prediction_size(row_widths: &[f64]) -> (f64, f64) {
-    let widest = row_widths.iter().copied().fold(0.0, f64::max) - INDEX_WIDTH - INDEX_GAP;
-    let width = widest.clamp(PREDICTION_MIN_WIDTH, PREDICTION_MAX_WIDTH).ceil();
-    (width, PADDING * 2.0 + HEADER_HEIGHT + HEADER_GAP + row_widths.len() as f64 * ROW_HEIGHT)
-}
-
 /// A rectangle in AppKit screen coordinates (origin = bottom-left corner).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -226,19 +304,6 @@ pub fn place(anchor: Rect, width: f64, height: f64, visible: Rect) -> (f64, f64)
     (x, y)
 }
 
-/// The candidate row under `y` (view y, from the top), if any.
-pub fn candidate_row_at(y: f64, rows: usize) -> Option<usize> {
-    row_at(y - PADDING, rows)
-}
-
-fn row_at(offset: f64, rows: usize) -> Option<usize> {
-    if offset < 0.0 {
-        return None;
-    }
-    let row = (offset / ROW_HEIGHT) as usize;
-    (row < rows).then_some(row)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,18 +332,78 @@ mod tests {
 
     #[test]
     fn sizes_clamp_and_stack() {
-        let narrow = row_width(28.0, None);
+        let m = Metrics::for_size(CandidateFontSize::Medium);
+        let narrow = m.row_width(28.0, None);
         let rows = |n: f64| PADDING * 2.0 + n * ROW_HEIGHT;
-        assert_eq!(candidate_size(&[narrow, narrow, narrow], false), (CANDIDATE_MIN_WIDTH, rows(3.0)));
-        assert_eq!(candidate_size(&[narrow; 9], true), (CANDIDATE_MIN_WIDTH, rows(9.0) + FOOTER_HEIGHT + PADDING));
-        let wide = row_width(600.0, Some(200.0));
-        assert_eq!(candidate_size(&[wide], false).0, CANDIDATE_MAX_WIDTH);
+        assert_eq!(m.candidate_size(&[narrow, narrow, narrow], false), (CANDIDATE_MIN_WIDTH, rows(3.0)));
+        assert_eq!(m.candidate_size(&[narrow; 9], true), (CANDIDATE_MIN_WIDTH, rows(9.0) + FOOTER_HEIGHT + PADDING));
+        let wide = m.row_width(600.0, Some(200.0));
+        assert_eq!(m.candidate_size(&[wide], false).0, CANDIDATE_MAX_WIDTH);
         // Annotations count at most ANNOTATION_MAX_WIDTH.
-        assert_eq!(row_width(100.0, Some(500.0)) - row_width(100.0, None), ANNOTATION_GAP + ANNOTATION_MAX_WIDTH);
         assert_eq!(
-            prediction_size(&[narrow; 5]),
+            m.row_width(100.0, Some(500.0)) - m.row_width(100.0, None),
+            ANNOTATION_GAP + ANNOTATION_MAX_WIDTH
+        );
+        assert_eq!(
+            m.prediction_size(&[narrow; 5]),
             (PREDICTION_MIN_WIDTH, rows(5.0) + HEADER_HEIGHT + HEADER_GAP)
         );
+    }
+
+    #[test]
+    fn metrics_match_current_values_at_medium() {
+        let m = Metrics::for_size(CandidateFontSize::Medium);
+        assert_eq!(m.font_text, 17.0);
+        assert_eq!(m.font_index, 14.0);
+        assert_eq!(m.font_small, 13.0);
+        assert_eq!(m.row_height, 32.0);
+        assert_eq!(m.index_width, 20.0);
+        assert_eq!(m.footer_height, 28.0);
+        assert_eq!(m.header_height, 26.0);
+        assert_eq!(m.candidate_min_width, 250.0);
+        assert_eq!(m.candidate_max_width, 480.0);
+        assert_eq!(m.prediction_min_width, 230.0);
+        assert_eq!(m.prediction_max_width, 420.0);
+        assert_eq!(m.annotation_max_width, 110.0);
+        assert_eq!(m, Metrics {
+            font_text: FONT_TEXT,
+            font_index: FONT_INDEX,
+            font_small: FONT_SMALL,
+            row_height: ROW_HEIGHT,
+            index_width: INDEX_WIDTH,
+            footer_height: FOOTER_HEIGHT,
+            header_height: HEADER_HEIGHT,
+            candidate_min_width: CANDIDATE_MIN_WIDTH,
+            candidate_max_width: CANDIDATE_MAX_WIDTH,
+            prediction_min_width: PREDICTION_MIN_WIDTH,
+            prediction_max_width: PREDICTION_MAX_WIDTH,
+            annotation_max_width: ANNOTATION_MAX_WIDTH,
+        });
+    }
+
+    #[test]
+    fn metrics_grow_with_font_size() {
+        let small = Metrics::for_size(CandidateFontSize::Small);
+        let medium = Metrics::for_size(CandidateFontSize::Medium);
+        let large = Metrics::for_size(CandidateFontSize::Large);
+        assert_eq!(small.row_height, 28.0);
+        assert_eq!(large.row_height, 38.0);
+        assert!(small.font_text < medium.font_text && medium.font_text < large.font_text);
+        assert!(small.row_height < medium.row_height && medium.row_height < large.row_height);
+        // Wide enough that the panel width is clamped at each size's maximum.
+        let widths = [600.0; 3];
+        let mut prev = small.candidate_size(&widths, true);
+        for m in [medium, large] {
+            let size = m.candidate_size(&widths, true);
+            assert!(size.0 > prev.0 && size.1 > prev.1, "{size:?} is not larger than {prev:?}");
+            prev = size;
+        }
+        let mut prev = small.prediction_size(&widths);
+        for m in [medium, large] {
+            let size = m.prediction_size(&widths);
+            assert!(size.0 > prev.0 && size.1 > prev.1, "{size:?} is not larger than {prev:?}");
+            prev = size;
+        }
     }
 
     fn screens() -> [Screen; 2] {
@@ -322,9 +447,29 @@ mod tests {
 
     #[test]
     fn hit_tests_rows() {
-        assert_eq!(candidate_row_at(PADDING - 1.0, 3), None);
-        assert_eq!(candidate_row_at(PADDING + 1.0, 3), Some(0));
-        assert_eq!(candidate_row_at(PADDING + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
-        assert_eq!(candidate_row_at(PADDING + ROW_HEIGHT * 3.0 + 1.0, 3), None);
+        let m = Metrics::for_size(CandidateFontSize::Medium);
+        assert_eq!(m.candidate_row_at(PADDING - 1.0, 3), None);
+        assert_eq!(m.candidate_row_at(PADDING + 1.0, 3), Some(0));
+        assert_eq!(m.candidate_row_at(PADDING + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(m.candidate_row_at(PADDING + ROW_HEIGHT * 3.0 + 1.0, 3), None);
+    }
+
+    #[test]
+    fn hit_tests_rows_at_small_and_large() {
+        let small = Metrics::for_size(CandidateFontSize::Small);
+        assert_eq!(small.candidate_row_at(PADDING - 1.0, 3), None);
+        assert_eq!(small.candidate_row_at(PADDING, 3), Some(0));
+        assert_eq!(small.candidate_row_at(PADDING + 28.0 - 0.1, 3), Some(0));
+        assert_eq!(small.candidate_row_at(PADDING + 28.0, 3), Some(1));
+        assert_eq!(small.candidate_row_at(PADDING + 28.0 * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(small.candidate_row_at(PADDING + 28.0 * 3.0, 3), None);
+
+        let large = Metrics::for_size(CandidateFontSize::Large);
+        assert_eq!(large.candidate_row_at(PADDING - 1.0, 3), None);
+        assert_eq!(large.candidate_row_at(PADDING, 3), Some(0));
+        assert_eq!(large.candidate_row_at(PADDING + 38.0 - 0.1, 3), Some(0));
+        assert_eq!(large.candidate_row_at(PADDING + 38.0, 3), Some(1));
+        assert_eq!(large.candidate_row_at(PADDING + 38.0 * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(large.candidate_row_at(PADDING + 38.0 * 3.0, 3), None);
     }
 }

@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 
+use ime_core::CandidateFontSize;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -69,7 +70,8 @@ define_class!(
             let index = match self.ivars().content.borrow().as_ref() {
                 Some(Content::Candidates { items, selected, .. }) => {
                     let page = layout::page(items.len(), *selected);
-                    layout::candidate_row_at(point.y, page.len).map(|row| page.first + row)
+                    let metrics = layout::Metrics::for_size(CandidateFontSize::Medium);
+                    metrics.candidate_row_at(point.y, page.len).map(|row| page.first + row)
                 }
                 _ => None,
             };
@@ -101,9 +103,14 @@ impl PanelView {
         let bounds = self.bounds();
         let content = self.ivars().content.borrow();
         let Some(content) = content.as_ref() else { return };
+        let metrics = layout::Metrics::for_size(CandidateFontSize::Medium);
         match content {
-            Content::Candidates { items, selected, locale } => draw_candidates(bounds, items, *selected, *locale),
-            Content::Prediction { items, selected, locale } => draw_prediction(bounds, items, *selected, *locale),
+            Content::Candidates { items, selected, locale } => {
+                draw_candidates(bounds, items, *selected, *locale, metrics);
+            }
+            Content::Prediction { items, selected, locale } => {
+                draw_prediction(bounds, items, *selected, *locale, metrics);
+            }
             Content::Hud { symbol } => draw_hud(bounds, symbol),
         }
         // Hairline border inside the rounded panel edge.
@@ -124,16 +131,16 @@ fn inset(r: NSRect, d: f64) -> NSRect {
     rect(r.origin.x + d, r.origin.y + d, r.size.width - 2.0 * d, r.size.height - 2.0 * d)
 }
 
-fn text_font() -> Retained<NSFont> {
-    NSFont::systemFontOfSize(layout::FONT_TEXT)
+fn text_font(m: layout::Metrics) -> Retained<NSFont> {
+    NSFont::systemFontOfSize(m.font_text)
 }
 
-fn index_font() -> Retained<NSFont> {
-    NSFont::monospacedDigitSystemFontOfSize_weight(layout::FONT_INDEX, 0.0)
+fn index_font(m: layout::Metrics) -> Retained<NSFont> {
+    NSFont::monospacedDigitSystemFontOfSize_weight(m.font_index, 0.0)
 }
 
-fn small_font() -> Retained<NSFont> {
-    NSFont::systemFontOfSize(layout::FONT_SMALL)
+fn small_font(m: layout::Metrics) -> Retained<NSFont> {
+    NSFont::systemFontOfSize(m.font_small)
 }
 
 /// `text` in `font` and `color`; cut with "…" when drawn into a narrower rect.
@@ -175,56 +182,87 @@ fn divider(y: f64, width: f64) {
     NSBezierPath::fillRect(rect(x, y, width - 2.0 * x, 1.0));
 }
 
-fn draw_candidates(bounds: NSRect, items: &[Item], selected: usize, locale: Locale) {
-    use layout::{ANNOTATION_GAP, ANNOTATION_MAX_WIDTH, INDEX_GAP, INDEX_WIDTH, PADDING, ROW_HEIGHT, ROW_PADDING_X};
+fn draw_candidates(
+    bounds: NSRect,
+    items: &[Item],
+    selected: usize,
+    locale: Locale,
+    metrics: layout::Metrics,
+) {
+    use layout::{ANNOTATION_GAP, INDEX_GAP, PADDING, ROW_PADDING_X};
     let width = bounds.size.width;
     let page = layout::page(items.len(), selected);
-    let (text_font, index_font, small_font) = (text_font(), index_font(), small_font());
+    let (text_font, index_font, small_font) = (text_font(metrics), index_font(metrics), small_font(metrics));
     for row in 0..page.len {
         let item = &items[page.first + row];
-        let top = PADDING + row as f64 * ROW_HEIGHT;
+        let top = PADDING + row as f64 * metrics.row_height;
         let is_selected = row == page.selected_row;
         let (fg, dim) = if is_selected {
-            fill_row(rect(PADDING, top, width - 2.0 * PADDING, ROW_HEIGHT));
+            fill_row(rect(PADDING, top, width - 2.0 * PADDING, metrics.row_height));
             (NSColor::alternateSelectedControlTextColor(), NSColor::alternateSelectedControlTextColor())
         } else {
             (NSColor::labelColor(), NSColor::secondaryLabelColor())
         };
-        let index_right = PADDING + ROW_PADDING_X + INDEX_WIDTH;
-        draw_right(&styled(&(row + 1).to_string(), &index_font, &dim), index_right, top, ROW_HEIGHT, INDEX_WIDTH);
+        let index_right = PADDING + ROW_PADDING_X + metrics.index_width;
+        draw_right(
+            &styled(&(row + 1).to_string(), &index_font, &dim),
+            index_right,
+            top,
+            metrics.row_height,
+            metrics.index_width,
+        );
         let mut text_right = width - PADDING - ROW_PADDING_X;
         if let Some(annotation) = item.annotation {
             let label = styled(annotation.label(locale), &small_font, &dim);
-            text_right -= draw_right(&label, text_right, top, ROW_HEIGHT, ANNOTATION_MAX_WIDTH) + ANNOTATION_GAP;
+            text_right -=
+                draw_right(&label, text_right, top, metrics.row_height, metrics.annotation_max_width) + ANNOTATION_GAP;
         }
         let x = index_right + INDEX_GAP;
-        draw_in_row(&styled(&item.text, &text_font, &fg), x, top, ROW_HEIGHT, text_right - x);
+        draw_in_row(&styled(&item.text, &text_font, &fg), x, top, metrics.row_height, text_right - x);
     }
     if layout::show_footer(items.len()) {
-        let top = PADDING + page.len as f64 * ROW_HEIGHT + PADDING / 2.0;
+        let top = PADDING + page.len as f64 * metrics.row_height + PADDING / 2.0;
         divider(top, width);
         let tertiary = NSColor::secondaryLabelColor();
         let x = PADDING + ROW_PADDING_X;
-        draw_in_row(&styled(layout::footer_hint(locale), &small_font, &tertiary), x, top, layout::FOOTER_HEIGHT, width / 2.0);
+        draw_in_row(
+            &styled(layout::footer_hint(locale), &small_font, &tertiary),
+            x,
+            top,
+            metrics.footer_height,
+            width / 2.0,
+        );
         let position = styled(&layout::position_label(items.len(), selected), &small_font, &tertiary);
-        draw_right(&position, width - x, top, layout::FOOTER_HEIGHT, width / 2.0);
+        draw_right(&position, width - x, top, metrics.footer_height, width / 2.0);
     }
 }
 
-fn draw_prediction(bounds: NSRect, items: &[Item], selected: Option<usize>, locale: Locale) {
-    use layout::{ANNOTATION_GAP, ANNOTATION_MAX_WIDTH, HEADER_GAP, HEADER_HEIGHT, PADDING, ROW_HEIGHT, ROW_PADDING_X};
+fn draw_prediction(
+    bounds: NSRect,
+    items: &[Item],
+    selected: Option<usize>,
+    locale: Locale,
+    metrics: layout::Metrics,
+) {
+    use layout::{ANNOTATION_GAP, HEADER_GAP, PADDING, ROW_PADDING_X};
     let width = bounds.size.width;
-    let (text_font, small_font) = (text_font(), small_font());
+    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
     let x = PADDING + ROW_PADDING_X;
     let secondary = NSColor::secondaryLabelColor();
-    draw_in_row(&styled(layout::prediction_title(locale), &small_font, &secondary), x, PADDING, HEADER_HEIGHT, width / 2.0);
+    draw_in_row(
+        &styled(layout::prediction_title(locale), &small_font, &secondary),
+        x,
+        PADDING,
+        metrics.header_height,
+        width / 2.0,
+    );
     let hint = styled(layout::prediction_hint(locale, selected.is_some()), &small_font, &NSColor::secondaryLabelColor());
-    draw_right(&hint, width - x, PADDING, HEADER_HEIGHT, width / 2.0);
-    divider(PADDING + HEADER_HEIGHT + 1.0, width);
+    draw_right(&hint, width - x, PADDING, metrics.header_height, width / 2.0);
+    divider(PADDING + metrics.header_height + 1.0, width);
     for (row, item) in items.iter().enumerate() {
-        let top = PADDING + HEADER_HEIGHT + HEADER_GAP + row as f64 * ROW_HEIGHT;
+        let top = PADDING + metrics.header_height + HEADER_GAP + row as f64 * metrics.row_height;
         let (fg, dim) = if selected == Some(row) {
-            fill_row(rect(PADDING, top, width - 2.0 * PADDING, ROW_HEIGHT));
+            fill_row(rect(PADDING, top, width - 2.0 * PADDING, metrics.row_height));
             (NSColor::alternateSelectedControlTextColor(), NSColor::alternateSelectedControlTextColor())
         } else {
             (NSColor::labelColor(), NSColor::secondaryLabelColor())
@@ -232,9 +270,10 @@ fn draw_prediction(bounds: NSRect, items: &[Item], selected: Option<usize>, loca
         let mut text_right = width - x;
         if let Some(annotation) = item.annotation {
             let label = styled(annotation.label(locale), &small_font, &dim);
-            text_right -= draw_right(&label, text_right, top, ROW_HEIGHT, ANNOTATION_MAX_WIDTH) + ANNOTATION_GAP;
+            text_right -=
+                draw_right(&label, text_right, top, metrics.row_height, metrics.annotation_max_width) + ANNOTATION_GAP;
         }
-        draw_in_row(&styled(&item.text, &text_font, &fg), x, top, ROW_HEIGHT, text_right - x);
+        draw_in_row(&styled(&item.text, &text_font, &fg), x, top, metrics.row_height, text_right - x);
     }
 }
 
@@ -250,27 +289,28 @@ fn draw_hud(bounds: NSRect, symbol: &str) {
 }
 
 /// Width each row of `items` needs (for sizing the panel).
-fn row_widths(items: &[Item], locale: Locale) -> Vec<f64> {
-    let (text_font, small_font) = (text_font(), small_font());
+fn row_widths(items: &[Item], locale: Locale, metrics: layout::Metrics) -> Vec<f64> {
+    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
     let color = NSColor::labelColor();
     items
         .iter()
         .map(|item| {
             let text = styled(&item.text, &text_font, &color).size().width;
             let annotation = item.annotation.map(|a| styled(a.label(locale), &small_font, &color).size().width);
-            layout::row_width(text, annotation)
+            metrics.row_width(text, annotation)
         })
         .collect()
 }
 
 fn content_size(content: &Content) -> (f64, f64) {
+    let metrics = layout::Metrics::for_size(CandidateFontSize::Medium);
     match content {
         Content::Candidates { items, selected, locale } => {
             let page = layout::page(items.len(), *selected);
-            let widths = row_widths(&items[page.first..page.first + page.len], *locale);
-            layout::candidate_size(&widths, layout::show_footer(items.len()))
+            let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics);
+            metrics.candidate_size(&widths, layout::show_footer(items.len()))
         }
-        Content::Prediction { items, locale, .. } => layout::prediction_size(&row_widths(items, *locale)),
+        Content::Prediction { items, locale, .. } => metrics.prediction_size(&row_widths(items, *locale, metrics)),
         Content::Hud { .. } => (layout::HUD_SIZE, layout::HUD_SIZE),
     }
 }
