@@ -4,6 +4,8 @@ import Foundation
 public enum SettingsCore {
     public static let settingsFileName = "settings.json"
     public static let settingsTempFileName = "settings.json.tmp"
+    public static let userDictionaryFileName = "user_dictionary.json"
+    public static let userDictionaryTempFileName = "user_dictionary.json.tmp"
     public static let historyFileName = "history.json"
     public static let settingsChangedNotification = Notification.Name("dev.remozc.inputmethod.ReMozc.SettingsChanged")
 
@@ -107,5 +109,81 @@ public enum SettingsCore {
     ) -> UInt64 {
         let historySeq = readHistoryResetSeq(from: directory, fileManager: fileManager)
         return max(current, historySeq) + 1
+    }
+
+    public static func loadUserDictionary(
+        from directory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> UserDictionaryLoadResult {
+        let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
+        let fileURL = dir.appendingPathComponent(userDictionaryFileName)
+        if !fileManager.fileExists(atPath: fileURL.path) {
+            return UserDictionaryLoadResult(document: UserDictionaryDocument(), error: nil)
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            return UserDictionaryLoadResult(document: UserDictionaryDocument(), error: .readFailed)
+        }
+        guard let document = decodeUserDictionaryDocument(from: data) else {
+            return UserDictionaryLoadResult(document: UserDictionaryDocument(), error: .invalidFormat)
+        }
+        return UserDictionaryLoadResult(document: document, error: nil)
+    }
+
+    public static func decodeUserDictionaryDocument(from data: Data) -> UserDictionaryDocument? {
+        let decoder = JSONDecoder()
+        guard let rawDictionary = try? decoder.decode(UserDictionary.self, from: data),
+              let rawObject = try? decoder.decode([String: JSONValue].self, from: data) else {
+            return nil
+        }
+        let knownKeys = Set(UserDictionary.CodingKeys.allCases.map(\.rawValue))
+        let unknown = rawObject.filter { !knownKeys.contains($0.key) }
+        return UserDictionaryDocument(dictionary: rawDictionary.sanitized(), unknownFields: unknown)
+    }
+
+    public static func encodeUserDictionaryDocument(_ document: UserDictionaryDocument) throws -> Data {
+        let encoder = JSONEncoder()
+        let dictData = try encoder.encode(document.dictionary.sanitized())
+        var merged = try JSONDecoder().decode([String: JSONValue].self, from: dictData)
+        for (key, value) in document.unknownFields where merged[key] == nil {
+            merged[key] = value
+        }
+        let prettyEncoder = JSONEncoder()
+        prettyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var data = try prettyEncoder.encode(merged)
+        data.append(0x0A)
+        return data
+    }
+
+    public static func saveUserDictionary(
+        _ document: UserDictionaryDocument,
+        to directory: URL? = nil,
+        fileManager: FileManager = .default,
+        notify: (() -> Void)? = nil
+    ) throws {
+        let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try fileManager.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let data = try encodeUserDictionaryDocument(document)
+        let tmpURL = dir.appendingPathComponent(userDictionaryTempFileName)
+        let targetURL = dir.appendingPathComponent(userDictionaryFileName)
+        try data.write(to: tmpURL, options: [])
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
+        if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
+            let err = POSIXErrorCode(rawValue: errno) ?? .EIO
+            throw POSIXError(err)
+        }
+        if let notify {
+            notify()
+        } else {
+            postSettingsChangedNotification()
+        }
     }
 }
