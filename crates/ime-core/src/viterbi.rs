@@ -284,6 +284,26 @@ pub(crate) trait ConnCost {
             }
         }
     }
+    /// Computes `local_best[i] = min_{(lid, min_bwd) in unique_lids} sat_add(cost(unique_rids[i], lid), min_bwd)`.
+    /// Overwrites all elements of `local_best`.
+    #[inline]
+    fn relax_lids_row(
+        &mut self,
+        unique_rids: &[u16],
+        unique_lids: &[(u16, i32)],
+        local_best: &mut [i32],
+    ) {
+        for (&rid, best) in unique_rids.iter().zip(local_best.iter_mut()) {
+            let mut b = INF;
+            for &(lid, min_bwd) in unique_lids {
+                let c = sat_add(self.cost(rid, lid), min_bwd);
+                if c < b {
+                    b = c;
+                }
+            }
+            *best = b;
+        }
+    }
     /// Populates `out` with `RankedGroup`s for `groups[..]` connecting into `lid`,
     /// returning `(min0_idx, min1_idx)` (indices into `out` of the two smallest-key entries).
     #[inline]
@@ -571,6 +591,100 @@ impl ConnCost for FastConn<'_> {
     }
 
     #[inline]
+    fn relax_lids_row(
+        &mut self,
+        unique_rids: &[u16],
+        unique_lids: &[(u16, i32)],
+        local_best: &mut [i32],
+    ) {
+        local_best.fill(INF);
+        let bonus = self.connector.bonus();
+        let bytes = self.bytes;
+        let cv = self.conn_view;
+        let n_lids = unique_lids.len();
+        let mut perm_buf = [u16::MAX; 256];
+        let use_perm = n_lids <= 256
+            && unique_lids.iter().enumerate().all(|(i, &(lid, _))| {
+                let p = cv.permute_col(bytes, lid);
+                if p < u16::MAX as usize {
+                    perm_buf[i] = p as u16;
+                    true
+                } else {
+                    false
+                }
+            });
+        let fast = cv.is_fast();
+        for (&rid, best) in unique_rids.iter().zip(local_best.iter_mut()) {
+            let mut b = INF;
+            let apply_bonus = bonus > 0 && self.connector.is_noun(rid);
+            if !use_perm {
+                // Fallback for >256 lids or lids outside the matrix.
+                for &(lid, min_bwd) in unique_lids {
+                    let c = sat_add(self.cost(rid, lid), min_bwd);
+                    if c < b {
+                        b = c;
+                    }
+                }
+            } else if fast {
+                if let Some(row) = cv.row_fast(bytes, rid) {
+                    for (i, &(lid, min_bwd)) in unique_lids.iter().enumerate() {
+                        let raw = row.cost_permuted(perm_buf[i] as usize);
+                        let conn = if apply_bonus && self.connector.is_conjugating(lid) {
+                            (raw - bonus).max(0)
+                        } else {
+                            raw
+                        };
+                        let c = sat_add(conn, min_bwd);
+                        if c < b {
+                            b = c;
+                        }
+                    }
+                } else {
+                    for &(lid, min_bwd) in unique_lids {
+                        let raw = i16::MAX as i32;
+                        let conn = if apply_bonus && self.connector.is_conjugating(lid) {
+                            (raw - bonus).max(0)
+                        } else {
+                            raw
+                        };
+                        let c = sat_add(conn, min_bwd);
+                        if c < b {
+                            b = c;
+                        }
+                    }
+                }
+            } else if let Some(row) = cv.row(bytes, rid) {
+                for (i, &(lid, min_bwd)) in unique_lids.iter().enumerate() {
+                    let raw = row.cost_permuted(perm_buf[i] as usize);
+                    let conn = if apply_bonus && self.connector.is_conjugating(lid) {
+                        (raw - bonus).max(0)
+                    } else {
+                        raw
+                    };
+                    let c = sat_add(conn, min_bwd);
+                    if c < b {
+                        b = c;
+                    }
+                }
+            } else {
+                for &(lid, min_bwd) in unique_lids {
+                    let raw = i16::MAX as i32;
+                    let conn = if apply_bonus && self.connector.is_conjugating(lid) {
+                        (raw - bonus).max(0)
+                    } else {
+                        raw
+                    };
+                    let c = sat_add(conn, min_bwd);
+                    if c < b {
+                        b = c;
+                    }
+                }
+            }
+            *best = b;
+        }
+    }
+
+    #[inline]
     fn fill_ranked_groups(
         &mut self,
         groups: &[RidGroup],
@@ -732,6 +846,15 @@ pub(crate) struct ViterbiScratch {
     /// Per-node `(stamp, fwd_cost)`. Valid iff `stamp == cur_fwd_stamp`.
     fwd: Vec<(u32, i32)>,
     cur_fwd_stamp: u32,
+    /// Per-node `(stamp, bwd_after_cost)` excluding the node's own `wcost`.
+    bwd_after: Vec<(u32, i32)>,
+    cur_bwd_stamp: u32,
+    /// Distinct `(lid, min_bwd)` starting at the current position during the backward pass.
+    bwd_unique_lids: Vec<(u16, i32)>,
+    /// Distinct `rid`s ending at the current position with a valid forward cost.
+    bwd_unique_rids: Vec<u16>,
+    /// Best row-relaxed backward cost parallel to `bwd_unique_rids`.
+    local_rid_best: Vec<i32>,
     /// Generation-stamped table indexed by `rid`.
     rid_stamp: Vec<u32>,
     rid_val: Vec<i32>,
@@ -781,6 +904,19 @@ impl ViterbiScratch {
             self.cur_fwd_stamp = 1;
         }
         self.cur_fwd_stamp
+    }
+
+    #[inline]
+    fn next_bwd_stamp(&mut self, node_count: usize) -> u32 {
+        if self.bwd_after.len() < node_count {
+            self.bwd_after.resize(node_count, (0, INF));
+        }
+        self.cur_bwd_stamp = self.cur_bwd_stamp.wrapping_add(1);
+        if self.cur_bwd_stamp == 0 {
+            self.bwd_after.fill((0, INF));
+            self.cur_bwd_stamp = 1;
+        }
+        self.cur_bwd_stamp
     }
 
     #[inline]
@@ -981,6 +1117,170 @@ impl ViterbiScratch {
                 }
             });
         }
+    }
+
+    #[inline]
+    pub(crate) fn fwd_cost(&self, node_idx: u32) -> i32 {
+        match self.fwd.get(node_idx as usize) {
+            Some(&(st, c)) if st == self.cur_fwd_stamp && c < INF => c,
+            _ => INF,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bwd_after_cost(&self, node_idx: u32) -> i32 {
+        match self.bwd_after.get(node_idx as usize) {
+            Some(&(st, c)) if st == self.cur_bwd_stamp && c < INF => c,
+            _ => INF,
+        }
+    }
+
+    /// `compute_forward(lattice, span, conn)` の直後に呼ぶ。
+    /// `fwd[u] + bwd_after[u] <= best_total + margin` を満たす全ノードについて
+    /// 厳密な `bwd_after[u]` を計算し、`Some(best_total)` を返す（到達不能なら `None`）。
+    pub(crate) fn compute_backward_pruned<L: LatticeView, C: ConnCost>(
+        &mut self,
+        lattice: &L,
+        span: Span,
+        conn: &mut C,
+        margin: i32,
+    ) -> Option<i32> {
+        if span.begin >= span.end {
+            return None;
+        }
+        let bwd_stamp = self.next_bwd_stamp(lattice.node_count());
+        let fwd_stamp = self.cur_fwd_stamp;
+        let max_pos = lattice
+            .max_pos()
+            .max(span.left_rid as usize + 1)
+            .max(span.right_lid as usize + 1);
+        self.ensure_rid_cap(max_pos);
+        self.ensure_lid_cap(max_pos);
+
+        // Terminal position: `bwd_after[u] = cost(u.rid, span.right_lid)`.
+        let mut best_total = INF;
+        {
+            let r_stamp = self.next_rid_stamp();
+            let fwd = &self.fwd[..];
+            let bwd_after = &mut self.bwd_after[..];
+            let rid_stamp = &mut self.rid_stamp[..];
+            let rid_val = &mut self.rid_val[..];
+            lattice.visit_end_nodes(span.end, |u_idx, u_rid| {
+                let (st, fwd_c) = fwd[u_idx as usize];
+                let r = u_rid as usize;
+                let c = if rid_stamp[r] == r_stamp {
+                    rid_val[r]
+                } else {
+                    let c = conn.cost(u_rid, span.right_lid).min(INF);
+                    rid_stamp[r] = r_stamp;
+                    rid_val[r] = c;
+                    c
+                };
+                if st == fwd_stamp && fwd_c < INF && c < INF {
+                    bwd_after[u_idx as usize] = (bwd_stamp, c);
+                    best_total = best_total.min(sat_add(fwd_c, c));
+                }
+            });
+        }
+        if best_total >= INF {
+            return None;
+        }
+        let threshold = sat_add(best_total, margin.max(0));
+
+        for pos in ((span.begin + 1)..span.end).rev() {
+            let l_stamp = self.next_lid_stamp();
+            self.bwd_unique_lids.clear();
+            {
+                let fwd = &self.fwd[..];
+                let bwd_after = &self.bwd_after[..];
+                let lid_stamp = &mut self.lid_stamp[..];
+                let lid_best = &mut self.lid_best[..];
+                let bwd_unique_lids = &mut self.bwd_unique_lids;
+                lattice.visit_begin_nodes(pos, |v_idx, v| {
+                    if v.end > span.end {
+                        return;
+                    }
+                    let (f_st, fwd_c) = fwd[v_idx as usize];
+                    let (b_st, bwd_c) = bwd_after[v_idx as usize];
+                    if f_st != fwd_stamp || fwd_c >= INF || b_st != bwd_stamp || bwd_c >= INF {
+                        return;
+                    }
+                    if sat_add(fwd_c, bwd_c) > threshold {
+                        return;
+                    }
+                    let v_bwd = sat_add(v.wcost, bwd_c);
+                    let lid = v.lid as usize;
+                    if lid_stamp[lid] == l_stamp {
+                        let slot = lid_best[lid] as usize;
+                        if v_bwd < bwd_unique_lids[slot].1 {
+                            bwd_unique_lids[slot].1 = v_bwd;
+                        }
+                    } else {
+                        lid_stamp[lid] = l_stamp;
+                        lid_best[lid] = bwd_unique_lids.len() as i32;
+                        bwd_unique_lids.push((v.lid, v_bwd));
+                    }
+                });
+            }
+            if self.bwd_unique_lids.is_empty() {
+                continue;
+            }
+
+            let r_stamp = self.next_rid_stamp();
+            self.bwd_unique_rids.clear();
+            {
+                let fwd = &self.fwd[..];
+                let rid_stamp = &mut self.rid_stamp[..];
+                let rid_val = &mut self.rid_val[..];
+                let bwd_unique_rids = &mut self.bwd_unique_rids;
+                lattice.visit_end_nodes(pos, |u_idx, u_rid| {
+                    let (st, fwd_c) = fwd[u_idx as usize];
+                    if st != fwd_stamp || fwd_c >= INF {
+                        return;
+                    }
+                    let r = u_rid as usize;
+                    if rid_stamp[r] != r_stamp {
+                        rid_stamp[r] = r_stamp;
+                        rid_val[r] = bwd_unique_rids.len() as i32;
+                        bwd_unique_rids.push(u_rid);
+                    }
+                });
+            }
+            if self.bwd_unique_rids.is_empty() {
+                continue;
+            }
+
+            let num_rids = self.bwd_unique_rids.len();
+            if self.local_rid_best.len() < num_rids {
+                self.local_rid_best.resize(num_rids, INF);
+            }
+            conn.relax_lids_row(
+                &self.bwd_unique_rids,
+                &self.bwd_unique_lids,
+                &mut self.local_rid_best[..num_rids],
+            );
+            {
+                let rid_val = &mut self.rid_val[..];
+                for (&rid, &best) in self.bwd_unique_rids.iter().zip(&self.local_rid_best[..num_rids])
+                {
+                    rid_val[rid as usize] = best.min(INF);
+                }
+                let fwd = &self.fwd[..];
+                let bwd_after = &mut self.bwd_after[..];
+                lattice.visit_end_nodes(pos, |u_idx, u_rid| {
+                    let (st, fwd_c) = fwd[u_idx as usize];
+                    if st != fwd_stamp || fwd_c >= INF {
+                        return;
+                    }
+                    let best = rid_val[u_rid as usize];
+                    if best < INF {
+                        bwd_after[u_idx as usize] = (bwd_stamp, best);
+                    }
+                });
+            }
+        }
+
+        Some(best_total)
     }
 
     #[inline]
@@ -1541,6 +1841,26 @@ pub fn best_path<F: Fn(u16, u16) -> i32>(
     nbest(lattice, span, 1, conn).into_iter().next()
 }
 
+/// Pass-1 pruning support: runs the forward pass and the pruned backward pass over
+/// `span`, returning `(best_total, through)` where `through[i]` is
+/// `fwd_cost(i) + bwd_after_cost(i)` (`INF` when node `i` is pruned or unreachable).
+pub fn pruned_through_costs<F: Fn(u16, u16) -> i32>(
+    lattice: &Lattice,
+    span: Span,
+    conn: &F,
+    margin: i32,
+) -> Option<(i32, Vec<i32>)> {
+    let mut scratch = ViterbiScratch::default();
+    let mut conn_wrapper = FnConn(conn);
+    scratch.compute_forward(lattice, span, &mut conn_wrapper);
+    let best_total =
+        scratch.compute_backward_pruned(lattice, span, &mut conn_wrapper, margin)?;
+    let through = (0..lattice.node_count() as u32)
+        .map(|idx| sat_add(scratch.fwd_cost(idx), scratch.bwd_after_cost(idx)))
+        .collect();
+    Some((best_total, through))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1700,11 +2020,180 @@ mod tests {
             assert!(w[0].cost <= w[1].cost);
         }
     }
+
+    /// Enumerates every complete path over `span` and records, for each node, the
+    /// minimum total cost of a complete path that contains it (`INF` if none).
+    struct PathEnumerator<'a, F> {
+        lattice: &'a Lattice,
+        span: Span,
+        conn: &'a F,
+        through: Vec<i32>,
+        best: i32,
+    }
+
+    impl<'a, F: Fn(u16, u16) -> i32> PathEnumerator<'a, F> {
+        fn new(lattice: &'a Lattice, span: Span, conn: &'a F) -> Self {
+            PathEnumerator {
+                lattice,
+                span,
+                conn,
+                through: vec![INF; lattice.node_count()],
+                best: INF,
+            }
+        }
+
+        fn dfs(&mut self, pos: usize, cur_rid: u16, cost: i32, path: &mut Vec<u32>) {
+            for &idx in self.lattice.begin_nodes(pos) {
+                let n = self.lattice.node(idx);
+                let (end, lid, rid, wcost) = (n.end, n.lid, n.rid, n.wcost);
+                if end > self.span.end {
+                    continue;
+                }
+                let prefix = sat_add(sat_add(cost, (self.conn)(cur_rid, lid)), wcost);
+                path.push(idx);
+                if end == self.span.end {
+                    let total = sat_add(prefix, (self.conn)(rid, self.span.right_lid));
+                    if total < self.best {
+                        self.best = total;
+                    }
+                    for &path_idx in path.iter() {
+                        let slot = &mut self.through[path_idx as usize];
+                        if total < *slot {
+                            *slot = total;
+                        }
+                    }
+                } else {
+                    self.dfs(end, rid, prefix, path);
+                }
+                path.pop();
+            }
+        }
+
+        fn run(mut self) -> (i32, Vec<i32>) {
+            let mut path = Vec::new();
+            self.dfs(self.span.begin, self.span.left_rid, 0, &mut path);
+            (self.best, self.through)
+        }
+    }
+
+    fn check_pruned_backward<F: Fn(u16, u16) -> i32>(
+        lattice: &Lattice,
+        span: Span,
+        conn: &F,
+        margins: &[i32],
+    ) {
+        let (best_true, through) = PathEnumerator::new(lattice, span, conn).run();
+        let expected_best = (best_true < INF).then_some(best_true);
+        for &margin in margins {
+            let mut scratch = ViterbiScratch::default();
+            let mut conn_wrapper = FnConn(conn);
+            scratch.compute_forward(lattice, span, &mut conn_wrapper);
+            let best = scratch.compute_backward_pruned(lattice, span, &mut conn_wrapper, margin);
+            assert_eq!(best, expected_best, "margin={margin}");
+            let Some(best) = best else {
+                continue;
+            };
+            let threshold = sat_add(best, margin.max(0));
+            for idx in 0..lattice.node_count() as u32 {
+                let expected = through[idx as usize];
+                if expected < INF && expected <= threshold {
+                    let actual = sat_add(scratch.fwd_cost(idx), scratch.bwd_after_cost(idx));
+                    assert_eq!(
+                        actual, expected,
+                        "node {idx} margin {margin} fwd+bwd should equal true through cost"
+                    );
+                }
+            }
+        }
+    }
+
+    fn branching_lattice() -> Lattice {
+        let nodes = vec![
+            node(0, 2, 1, 1, 20, "あい"),
+            node(0, 3, 2, 2, 18, "あいう"),
+            node(0, 5, 1, 1, 90, "あいうえお"),
+            node(1, 2, 2, 3, 5, "い"),
+            node(1, 4, 1, 1, 3, "いうえ"),
+            node(2, 3, 2, 1, 6, "う"),
+            node(2, 4, 1, 2, 7, "うえ"),
+            node(2, 5, 2, 3, 11, "うえお"),
+            node(3, 4, 1, 1, 4, "え"),
+            node(3, 5, 2, 2, 8, "えお"),
+            node(4, 5, 1, 3, 9, "お"),
+            node(0, 2, 2, 2, 25, "あい"),
+            node(3, 4, 2, 3, 2, "え"),
+            node(2, 3, 1, 2, 3, "う"),
+            node(4, 5, 1, 1, 1, "お"),
+        ];
+        Lattice::from_nodes("あいうえお", nodes)
+    }
+
+    #[test]
+    fn backward_pruned_matches_enumerated_paths() {
+        let l = branching_lattice();
+        let conn = |rid: u16, lid: u16| -> i32 {
+            (i32::from(rid) * 13 + i32::from(lid) * 7) % 17 + if rid == lid { 3 } else { 0 }
+        };
+        let (best, through) = PathEnumerator::new(&l, Span::whole(&l), &conn).run();
+        assert!(best < INF);
+        // Nodes starting at position 1 have no predecessor, so they are unreachable.
+        assert_eq!(through[3], INF);
+        assert_eq!(through[4], INF);
+        check_pruned_backward(&l, Span::whole(&l), &conn, &[0, 10, 1000]);
+    }
+
+    #[test]
+    fn backward_pruned_negative_and_partial_span() {
+        let conn = |rid: u16, lid: u16| -> i32 {
+            match (rid, lid) {
+                (0, 0) => -5,
+                (1, 2) => -15,
+                (2, 1) => -8,
+                (3, 3) => -20,
+                _ => (i32::from(rid) * 5 + i32::from(lid) * 3) % 7 - 3,
+            }
+        };
+
+        let l = branching_lattice();
+        check_pruned_backward(&l, Span::whole(&l), &conn, &[0, 10, 1000]);
+
+        let nodes = vec![
+            node(0, 1, 1, 1, 10, "あ"),
+            node(1, 2, 2, 1, 6, "い"),
+            node(1, 3, 1, 2, 7, "いう"),
+            node(2, 3, 2, 3, 5, "う"),
+            node(3, 4, 1, 2, 8, "え"),
+            node(2, 4, 2, 1, 9, "うえ"),
+            node(3, 5, 1, 1, 4, "えお"),
+            node(4, 5, 2, 2, 3, "お"),
+        ];
+        let partial = Lattice::from_nodes("あいうえお", nodes);
+        let span = Span {
+            begin: 1,
+            end: 4,
+            left_rid: 7,
+            right_lid: 9,
+        };
+        check_pruned_backward(&partial, span, &conn, &[0, 10, 1000]);
+    }
 }
 
 #[cfg(test)]
 mod fast_conn_tests {
     use super::*;
+    use crate::lattice::{Node, NodeSource};
+
+    fn node(begin: usize, end: usize, lid: u16, rid: u16, wcost: i32, surface: &str) -> Node {
+        Node {
+            begin,
+            end,
+            lid,
+            rid,
+            wcost,
+            surface: surface.to_string(),
+            source: NodeSource::Unknown,
+        }
+    }
 
     #[test]
     fn fast_conn_matches_connector() {
@@ -1726,6 +2215,68 @@ mod fast_conn_tests {
             for (&lid, &b) in lids.iter().zip(&best) {
                 assert_eq!(b, sat_add(5, connector.cost(&dict, rid, lid)), "rid={rid} lid={lid}");
             }
+        }
+    }
+
+    #[test]
+    fn fast_conn_relax_lids_row_matches_fn_conn() {
+        let dict = crate::testutil::subset_dictionary();
+        let connector = Connector::new(&dict, 1000);
+        let mut fast = FastConn::new(&dict, &connector);
+        let fn_cost = |rid: u16, lid: u16| connector.cost(&dict, rid, lid);
+        let mut fn_conn = FnConn(&fn_cost);
+        let n = dict.connection_size() as u16;
+
+        let mut lids: Vec<(u16, i32)> = (0..n)
+            .map(|lid| (lid, (i32::from(lid) * 7) % 23 - 11))
+            .collect();
+        lids.push((1, -1000));
+        lids.push((0, INF));
+        let rids: Vec<u16> = (0..n).collect();
+        let mut fast_best = vec![12345; rids.len()];
+        let mut fn_best = vec![12345; rids.len()];
+        fast.relax_lids_row(&rids, &lids, &mut fast_best);
+        fn_conn.relax_lids_row(&rids, &lids, &mut fn_best);
+        assert_eq!(fast_best, fn_best);
+    }
+
+    #[test]
+    fn fast_conn_backward_pruned_matches_fn_conn() {
+        let dict = crate::testutil::subset_dictionary();
+        let connector = Connector::new(&dict, 1000);
+        let nodes = vec![
+            node(0, 1, 1, 1, 10, "あ"),
+            node(0, 2, 9, 1, 20, "あい"),
+            node(1, 2, 9, 2, 7, "い"),
+            node(1, 3, 1, 11, 6, "いう"),
+            node(2, 3, 2, 1, 5, "う"),
+            node(2, 3, 9, 12, 4, "う"),
+            node(1, 3, 2, 2, 30, "いう"),
+            node(0, 3, 1, 1, 50, "あいう"),
+        ];
+        let l = Lattice::from_nodes("あいう", nodes);
+        let span = Span::whole(&l);
+
+        let mut fast = FastConn::new(&dict, &connector);
+        let fn_cost = |rid: u16, lid: u16| connector.cost(&dict, rid, lid);
+        let mut fn_conn = FnConn(&fn_cost);
+
+        let mut fast_scratch = ViterbiScratch::default();
+        fast_scratch.compute_forward(&l, span, &mut fast);
+        let fast_best = fast_scratch.compute_backward_pruned(&l, span, &mut fast, 10);
+
+        let mut fn_scratch = ViterbiScratch::default();
+        fn_scratch.compute_forward(&l, span, &mut fn_conn);
+        let fn_best = fn_scratch.compute_backward_pruned(&l, span, &mut fn_conn, 10);
+
+        assert_eq!(fast_best, fn_best);
+        for idx in 0..l.node_count() as u32 {
+            assert_eq!(fast_scratch.fwd_cost(idx), fn_scratch.fwd_cost(idx), "fwd {idx}");
+            assert_eq!(
+                fast_scratch.bwd_after_cost(idx),
+                fn_scratch.bwd_after_cost(idx),
+                "bwd {idx}"
+            );
         }
     }
 }
