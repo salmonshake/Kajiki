@@ -83,6 +83,7 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             let config = EngineConfig {
                 history_path: history,
                 fullwidth_digits: initial.fullwidth_digits,
+                emoji_candidates_enabled: initial.emoji_candidates_enabled,
                 ..EngineConfig::default()
             };
             match Engine::open(&dic, config) {

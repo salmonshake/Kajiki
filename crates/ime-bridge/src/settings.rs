@@ -200,6 +200,7 @@ pub(crate) fn reload_now() {
 fn apply_to_engine(settings: Settings) {
     let Some(engine) = crate::engine() else { return };
     engine.set_fullwidth_digits(settings.fullwidth_digits);
+    engine.set_emoji_candidates_enabled(settings.emoji_candidates_enabled);
     if settings.reset_history_seq > 0 {
         match engine.apply_history_reset(settings.reset_history_seq) {
             Ok(true) => crate::log_line(&format!(
@@ -306,6 +307,26 @@ mod tests {
         }
         assert_eq!(store.generation(), 2);
         assert!(matches!(store.reload_if_changed(), ReloadOutcome::Unchanged));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn emoji_candidates_setting_is_reloaded() {
+        let path = temp_path("emoji");
+        std::fs::write(&path, r#"{"emoji_candidates_enabled":true}"#).expect("write settings");
+        let (mut store, warning) = SettingsStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert!(store.settings().emoji_candidates_enabled);
+
+        std::fs::write(&path, r#"{"emoji_candidates_enabled":false}"#).expect("write settings");
+        match store.reload_if_changed() {
+            ReloadOutcome::Reloaded { settings, warning } => {
+                assert!(!settings.emoji_candidates_enabled);
+                assert_eq!(warning, None);
+            }
+            ReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        assert_eq!(store.generation(), 2);
         let _ = std::fs::remove_file(path);
     }
 
