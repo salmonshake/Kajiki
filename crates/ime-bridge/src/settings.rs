@@ -6,10 +6,11 @@
 //! with a single relaxed atomic load instead of taking the store lock.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ime_core::Settings;
+use ime_core::settings::UiLanguage;
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{AllocAnyThread, define_class, msg_send, sel};
@@ -102,6 +103,28 @@ impl SettingsStore {
 
 static STORE: OnceLock<Mutex<SettingsStore>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+static UI_LANGUAGE: AtomicU8 = AtomicU8::new(0);
+
+fn lang_to_u8(language: UiLanguage) -> u8 {
+    match language {
+        UiLanguage::System => 0,
+        UiLanguage::Ja => 1,
+        UiLanguage::En => 2,
+    }
+}
+
+fn lang_from_u8(value: u8) -> UiLanguage {
+    match value {
+        1 => UiLanguage::Ja,
+        2 => UiLanguage::En,
+        _ => UiLanguage::System,
+    }
+}
+
+/// The current UI language; no lock and no syscall (hot path).
+pub(crate) fn ui_language() -> UiLanguage {
+    lang_from_u8(UI_LANGUAGE.load(Ordering::Relaxed))
+}
 
 fn default_settings_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| {
@@ -112,6 +135,7 @@ fn default_settings_path() -> Option<PathBuf> {
 fn store() -> &'static Mutex<SettingsStore> {
     STORE.get_or_init(|| {
         let (s, warning) = SettingsStore::new(default_settings_path());
+        UI_LANGUAGE.store(lang_to_u8(s.settings().ui_language), Ordering::Relaxed);
         GENERATION.store(s.generation(), Ordering::Release);
         if let Some(w) = warning {
             crate::log_line(&w);
@@ -155,6 +179,7 @@ pub(crate) fn reload_if_changed() {
         let mut store = store().lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = store.reload_if_changed();
         GENERATION.store(store.generation(), Ordering::Release);
+        UI_LANGUAGE.store(lang_to_u8(store.settings().ui_language), Ordering::Relaxed);
         outcome
     };
     // The lock is released before touching the engine.
@@ -166,6 +191,7 @@ pub(crate) fn reload_now() {
         let mut store = store().lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = store.reload_now();
         GENERATION.store(store.generation(), Ordering::Release);
+        UI_LANGUAGE.store(lang_to_u8(store.settings().ui_language), Ordering::Relaxed);
         outcome
     };
     handle_reload(outcome);
@@ -244,6 +270,13 @@ mod tests {
                 .expect("system time")
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn ui_language_u8_round_trip() {
+        for language in [UiLanguage::System, UiLanguage::Ja, UiLanguage::En] {
+            assert_eq!(lang_from_u8(lang_to_u8(language)), language);
+        }
     }
 
     #[test]

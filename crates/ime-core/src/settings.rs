@@ -109,6 +109,20 @@ pub enum CandidateFontSize {
     Large,
 }
 
+/// Language of ReMozc's own UI (candidate annotations, headers, menu items).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLanguage {
+    /// Follow the system's first preferred language (Japanese except for
+    /// non-Japanese systems).
+    #[default]
+    System,
+    /// Japanese.
+    Ja,
+    /// English.
+    En,
+}
+
 /// Romaji conversion behavior derived from [`Settings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RomajiConfig {
@@ -142,6 +156,8 @@ pub struct Settings {
     pub prediction_count: usize,
     /// Candidate font size.
     pub candidate_font_size: CandidateFontSize,
+    /// Language of ReMozc's own UI.
+    pub ui_language: UiLanguage,
     /// Whether conversion learning is enabled.
     pub learning_enabled: bool,
     /// Sequence number used to request a history reset.
@@ -161,6 +177,7 @@ impl Default for Settings {
             prediction_min_chars: DEFAULT_PREDICTION_MIN_CHARS,
             prediction_count: DEFAULT_PREDICTION_COUNT,
             candidate_font_size: CandidateFontSize::default(),
+            ui_language: UiLanguage::default(),
             learning_enabled: true,
             reset_history_seq: 0,
         }
@@ -248,6 +265,7 @@ mod tests {
         assert_eq!(settings.prediction_min_chars, DEFAULT_PREDICTION_MIN_CHARS);
         assert_eq!(settings.prediction_count, DEFAULT_PREDICTION_COUNT);
         assert_eq!(settings.candidate_font_size, CandidateFontSize::Medium);
+        assert_eq!(settings.ui_language, UiLanguage::System);
         assert!(settings.learning_enabled);
         assert_eq!(settings.reset_history_seq, 0);
         assert_eq!(
@@ -272,6 +290,7 @@ mod tests {
             prediction_min_chars: 3,
             prediction_count: 9,
             candidate_font_size: CandidateFontSize::Large,
+            ui_language: UiLanguage::En,
             learning_enabled: false,
             reset_history_seq: 42,
         };
@@ -300,8 +319,28 @@ mod tests {
         assert!(parsed.prediction_enabled);
         assert_eq!(parsed.prediction_min_chars, DEFAULT_PREDICTION_MIN_CHARS);
         assert_eq!(parsed.candidate_font_size, CandidateFontSize::Medium);
+        assert_eq!(parsed.ui_language, UiLanguage::System);
         assert!(parsed.learning_enabled);
         assert_eq!(parsed.reset_history_seq, 0);
+    }
+
+    #[test]
+    fn ui_language_parses_known_values() {
+        for (json, expected) in [
+            (br#"{"ui_language":"system"}"#.as_slice(), UiLanguage::System),
+            (br#"{"ui_language":"ja"}"#.as_slice(), UiLanguage::Ja),
+            (br#"{"ui_language":"en"}"#.as_slice(), UiLanguage::En),
+        ] {
+            let parsed = Settings::from_json_slice(json).expect("parse ui_language");
+            assert_eq!(parsed.ui_language, expected);
+        }
+    }
+
+    #[test]
+    fn missing_ui_language_uses_system() {
+        let parsed = Settings::from_json_slice(br#"{"punctuation":"comma_period"}"#)
+            .expect("parse settings without ui_language");
+        assert_eq!(parsed.ui_language, UiLanguage::System);
     }
 
     #[test]

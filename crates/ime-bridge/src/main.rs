@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use ime_core::settings::UiLanguage;
 use ime_core::{Engine, EngineConfig};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
@@ -161,7 +162,7 @@ pub(crate) fn open_settings_app() {
 }
 
 /// Japanese UI when the first preferred language is Japanese.
-pub(crate) fn locale() -> Locale {
+fn system_locale() -> Locale {
     *LOCALE.get_or_init(|| {
         let first = AnyClass::get(c"NSLocale").and_then(|class| {
             // SAFETY: `+[NSLocale preferredLanguages]` returns an NSArray of NSString.
@@ -176,6 +177,15 @@ pub(crate) fn locale() -> Locale {
         });
         Locale::from_first_language(first.as_deref())
     })
+}
+
+/// The configured UI language, or the system language when set to "system".
+pub(crate) fn locale() -> Locale {
+    match settings::ui_language() {
+        UiLanguage::Ja => Locale::Ja,
+        UiLanguage::En => Locale::En,
+        UiLanguage::System => system_locale(),
+    }
 }
 
 
