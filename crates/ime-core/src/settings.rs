@@ -1,0 +1,387 @@
+//! User-facing settings and JSON persistence.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Current settings file schema version.
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// Default number of chars required before prediction starts.
+pub const DEFAULT_PREDICTION_MIN_CHARS: usize = 1;
+/// Minimum number of chars required before prediction starts.
+pub const MIN_PREDICTION_MIN_CHARS: usize = 1;
+/// Maximum number of chars required before prediction starts.
+pub const MAX_PREDICTION_MIN_CHARS: usize = 3;
+
+/// Default number of prediction candidates.
+pub const DEFAULT_PREDICTION_COUNT: usize = 5;
+/// Minimum number of prediction candidates.
+pub const MIN_PREDICTION_COUNT: usize = 3;
+/// Maximum number of prediction candidates.
+pub const MAX_PREDICTION_COUNT: usize = 9;
+
+/// Punctuation style used when converting `,` and `.`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Punctuation {
+    /// `、` and `。`
+    #[default]
+    ToutenKuten,
+    /// `，` and `．`
+    CommaPeriod,
+    /// `、` and `．`
+    ToutenPeriod,
+    /// `，` and `。`
+    CommaKuten,
+}
+
+impl Punctuation {
+    /// Comma character for this style.
+    pub fn comma(self) -> &'static str {
+        match self {
+            Self::ToutenKuten | Self::ToutenPeriod => "、",
+            Self::CommaPeriod | Self::CommaKuten => "，",
+        }
+    }
+
+    /// Period character for this style.
+    pub fn period(self) -> &'static str {
+        match self {
+            Self::ToutenKuten | Self::CommaKuten => "。",
+            Self::CommaPeriod | Self::ToutenPeriod => "．",
+        }
+    }
+}
+
+/// Character produced by the `/` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashKey {
+    /// `・`
+    #[default]
+    Nakaguro,
+    /// `／`
+    Slash,
+}
+
+impl SlashKey {
+    /// Character for this slash-key style.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nakaguro => "・",
+            Self::Slash => "／",
+        }
+    }
+}
+
+/// Character produced by the `¥` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum YenKey {
+    /// `¥`
+    #[default]
+    Yen,
+    /// `\`
+    Backslash,
+}
+
+impl YenKey {
+    /// Character for this yen-key style.
+    pub fn as_char(self) -> char {
+        match self {
+            Self::Yen => '¥',
+            Self::Backslash => '\\',
+        }
+    }
+}
+
+/// Font size used in the candidate window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateFontSize {
+    /// Small.
+    Small,
+    /// Medium (default).
+    #[default]
+    Medium,
+    /// Large.
+    Large,
+}
+
+/// Romaji conversion behavior derived from [`Settings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RomajiConfig {
+    /// Punctuation style.
+    pub punctuation: Punctuation,
+    /// Slash-key style.
+    pub slash_key: SlashKey,
+}
+
+/// Persisted user settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Settings schema version.
+    pub version: u32,
+    /// Punctuation style.
+    pub punctuation: Punctuation,
+    /// Slash-key style.
+    pub slash_key: SlashKey,
+    /// Yen-key style.
+    pub yen_key: YenKey,
+    /// Whether to input full-width digits.
+    pub fullwidth_digits: bool,
+    /// Whether to always input a half-width space.
+    pub space_halfwidth: bool,
+    /// Whether to show predictions.
+    pub prediction_enabled: bool,
+    /// Number of chars required before prediction starts.
+    pub prediction_min_chars: usize,
+    /// Number of prediction candidates.
+    pub prediction_count: usize,
+    /// Candidate font size.
+    pub candidate_font_size: CandidateFontSize,
+    /// Whether conversion learning is enabled.
+    pub learning_enabled: bool,
+    /// Sequence number used to request a history reset.
+    pub reset_history_seq: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            punctuation: Punctuation::default(),
+            slash_key: SlashKey::default(),
+            yen_key: YenKey::default(),
+            fullwidth_digits: true,
+            space_halfwidth: true,
+            prediction_enabled: true,
+            prediction_min_chars: DEFAULT_PREDICTION_MIN_CHARS,
+            prediction_count: DEFAULT_PREDICTION_COUNT,
+            candidate_font_size: CandidateFontSize::default(),
+            learning_enabled: true,
+            reset_history_seq: 0,
+        }
+    }
+}
+
+impl Settings {
+    /// Clamp numeric fields to their supported ranges.
+    pub fn normalized(mut self) -> Self {
+        self.prediction_min_chars = self
+            .prediction_min_chars
+            .clamp(MIN_PREDICTION_MIN_CHARS, MAX_PREDICTION_MIN_CHARS);
+        self.prediction_count = self
+            .prediction_count
+            .clamp(MIN_PREDICTION_COUNT, MAX_PREDICTION_COUNT);
+        self
+    }
+
+    /// Romaji conversion behavior derived from these settings.
+    pub fn romaji(self) -> RomajiConfig {
+        RomajiConfig {
+            punctuation: self.punctuation,
+            slash_key: self.slash_key,
+        }
+    }
+
+    /// Parse settings from a JSON byte slice and normalize them.
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice::<Self>(bytes).map(Self::normalized)
+    }
+
+    /// Load settings from `path`, falling back to defaults with a warning string.
+    pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+        match std::fs::read(path) {
+            Ok(bytes) => match Self::from_json_slice(&bytes) {
+                Ok(settings) => (settings, None),
+                Err(e) => (
+                    Self::default(),
+                    Some(format!(
+                        "settings file is invalid (line {}, column {}, {:?}); using defaults",
+                        e.line(),
+                        e.column(),
+                        e.classify()
+                    )),
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "settings could not be read ({:?}); using defaults",
+                    e.kind()
+                )),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ime-core-settings-{}-{}-{}.json",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn defaults_are_current_behavior() {
+        let settings = Settings::default();
+        assert_eq!(settings.version, SETTINGS_VERSION);
+        assert_eq!(settings.punctuation, Punctuation::ToutenKuten);
+        assert_eq!(settings.slash_key, SlashKey::Nakaguro);
+        assert_eq!(settings.yen_key, YenKey::Yen);
+        assert!(settings.fullwidth_digits);
+        assert!(settings.space_halfwidth);
+        assert!(settings.prediction_enabled);
+        assert_eq!(settings.prediction_min_chars, DEFAULT_PREDICTION_MIN_CHARS);
+        assert_eq!(settings.prediction_count, DEFAULT_PREDICTION_COUNT);
+        assert_eq!(settings.candidate_font_size, CandidateFontSize::Medium);
+        assert!(settings.learning_enabled);
+        assert_eq!(settings.reset_history_seq, 0);
+        assert_eq!(
+            settings.romaji(),
+            RomajiConfig {
+                punctuation: Punctuation::ToutenKuten,
+                slash_key: SlashKey::Nakaguro,
+            }
+        );
+    }
+
+    #[test]
+    fn json_round_trip_preserves_values() {
+        let settings = Settings {
+            version: SETTINGS_VERSION,
+            punctuation: Punctuation::CommaKuten,
+            slash_key: SlashKey::Slash,
+            yen_key: YenKey::Backslash,
+            fullwidth_digits: false,
+            space_halfwidth: false,
+            prediction_enabled: false,
+            prediction_min_chars: 3,
+            prediction_count: 9,
+            candidate_font_size: CandidateFontSize::Large,
+            learning_enabled: false,
+            reset_history_seq: 42,
+        };
+        let json = serde_json::to_vec(&settings).expect("serialize settings");
+        let parsed = Settings::from_json_slice(&json).expect("deserialize settings");
+        assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn empty_object_uses_defaults() {
+        let parsed = Settings::from_json_slice(b"{}").expect("parse empty object");
+        assert_eq!(parsed, Settings::default());
+    }
+
+    #[test]
+    fn missing_keys_are_filled_with_defaults() {
+        let parsed =
+            Settings::from_json_slice(br#"{"punctuation":"comma_period","prediction_count":7}"#)
+                .expect("parse partial settings");
+        assert_eq!(parsed.punctuation, Punctuation::CommaPeriod);
+        assert_eq!(parsed.prediction_count, 7);
+        assert_eq!(parsed.slash_key, SlashKey::Nakaguro);
+        assert_eq!(parsed.yen_key, YenKey::Yen);
+        assert!(parsed.fullwidth_digits);
+        assert!(parsed.space_halfwidth);
+        assert!(parsed.prediction_enabled);
+        assert_eq!(parsed.prediction_min_chars, DEFAULT_PREDICTION_MIN_CHARS);
+        assert_eq!(parsed.candidate_font_size, CandidateFontSize::Medium);
+        assert!(parsed.learning_enabled);
+        assert_eq!(parsed.reset_history_seq, 0);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let parsed = Settings::from_json_slice(
+            br#"{
+                "punctuation": "touten_period",
+                "input_style": "kana",
+                "candidate_layout": "grid",
+                "typo_correction": true,
+                "display_language": "ja"
+            }"#,
+        )
+        .expect("unknown keys are ignored");
+        assert_eq!(parsed.punctuation, Punctuation::ToutenPeriod);
+        assert_eq!(parsed.slash_key, SlashKey::Nakaguro);
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_clamped() {
+        let low = Settings::from_json_slice(br#"{"prediction_min_chars":0,"prediction_count":0}"#)
+            .expect("parse low values");
+        assert_eq!(low.prediction_min_chars, MIN_PREDICTION_MIN_CHARS);
+        assert_eq!(low.prediction_count, MIN_PREDICTION_COUNT);
+
+        let high =
+            Settings::from_json_slice(br#"{"prediction_min_chars":99,"prediction_count":99}"#)
+                .expect("parse high values");
+        assert_eq!(high.prediction_min_chars, MAX_PREDICTION_MIN_CHARS);
+        assert_eq!(high.prediction_count, MAX_PREDICTION_COUNT);
+    }
+
+    #[test]
+    fn missing_file_uses_defaults_without_warning() {
+        let path = temp_path("missing");
+        let (settings, warning) = Settings::load_or_default(&path);
+        assert_eq!(settings, Settings::default());
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn broken_json_uses_defaults_with_warning() {
+        let path = temp_path("broken");
+        std::fs::write(&path, b"{ this is not json").expect("write broken settings");
+        let (settings, warning) = Settings::load_or_default(&path);
+        std::fs::remove_file(&path).expect("remove broken settings");
+
+        assert_eq!(settings, Settings::default());
+        let warning = warning.expect("warning for broken json");
+        assert!(warning.contains("settings file is invalid"));
+        assert!(!warning.contains("this is not json"));
+    }
+
+    #[test]
+    fn invalid_enum_uses_defaults_with_warning() {
+        let path = temp_path("invalid-enum");
+        std::fs::write(&path, br#"{"punctuation":"fullwidth","slash_key":"slash"}"#)
+            .expect("write invalid enum settings");
+        let (settings, warning) = Settings::load_or_default(&path);
+        std::fs::remove_file(&path).expect("remove invalid enum settings");
+
+        assert_eq!(settings, Settings::default());
+        let warning = warning.expect("warning for invalid enum");
+        assert!(warning.contains("settings file is invalid"));
+        assert!(!warning.contains("fullwidth"));
+    }
+
+    #[test]
+    fn valid_file_loads_normalized_values() {
+        let path = temp_path("valid");
+        std::fs::write(
+            &path,
+            br#"{"punctuation":"comma_kuten","prediction_count":99}"#,
+        )
+        .expect("write valid settings");
+        let (settings, warning) = Settings::load_or_default(&path);
+        std::fs::remove_file(&path).expect("remove valid settings");
+
+        assert!(warning.is_none());
+        assert_eq!(settings.punctuation, Punctuation::CommaKuten);
+        assert_eq!(settings.prediction_count, MAX_PREDICTION_COUNT);
+    }
+}

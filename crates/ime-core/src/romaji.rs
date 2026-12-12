@@ -1,5 +1,7 @@
 //! Romaji-to-hiragana incremental composer.
 
+use crate::settings::RomajiConfig;
+
 const TABLE: &[(&str, &str)] = &[
     ("a", "あ"), ("i", "い"), ("u", "う"), ("e", "え"), ("o", "お"),
     ("ka", "か"), ("ki", "き"), ("ku", "く"), ("ke", "け"), ("ko", "こ"),
@@ -75,10 +77,19 @@ fn is_consonant(c: char) -> bool {
     )
 }
 
-fn flush_str(pending: &str) -> &str {
+fn lookup_table(pending: &str, config: RomajiConfig) -> Option<&'static str> {
+    match pending {
+        "," => Some(config.punctuation.comma()),
+        "." => Some(config.punctuation.period()),
+        "/" => Some(config.slash_key.as_str()),
+        _ => TABLE.iter().find(|&&(k, _)| k == pending).map(|&(_, v)| v),
+    }
+}
+
+fn flush_str(pending: &str, config: RomajiConfig) -> &str {
     if pending == "n" {
         "ん"
-    } else if let Some(&(_, kana)) = TABLE.iter().find(|&&(k, _)| k == pending) {
+    } else if let Some(kana) = lookup_table(pending, config) {
         kana
     } else {
         pending
@@ -89,6 +100,7 @@ fn flush_str(pending: &str) -> &str {
 pub struct Composer {
     committed: String, // 変換済みのかな
     pending: String,   // まだかなにならないローマ字（小文字 ASCII）
+    config: RomajiConfig,
 }
 
 impl Composer {
@@ -96,10 +108,29 @@ impl Composer {
         Self::default()
     }
 
+    /// 指定した設定で Composer を作る。
+    pub fn with_config(config: RomajiConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    /// 以降の入力に使う設定を差し替える。
+    pub fn set_config(&mut self, config: RomajiConfig) {
+        self.config = config;
+    }
+
+    /// 現在の設定を返す。
+    pub fn config(&self) -> RomajiConfig {
+        self.config
+    }
+
     /// 1 文字入力する。
     pub fn push(&mut self, c: char) {
         if !c.is_ascii() || c.is_ascii_digit() {
-            self.committed.push_str(flush_str(&self.pending));
+            self.committed
+                .push_str(flush_str(&self.pending, self.config));
             self.pending.clear();
             self.committed.push(c);
             return;
@@ -111,10 +142,7 @@ impl Composer {
             if self.pending.is_empty() {
                 break;
             }
-            let exact = TABLE
-                .iter()
-                .find(|&&(k, _)| k == self.pending)
-                .map(|&(_, v)| v);
+            let exact = lookup_table(&self.pending, self.config);
             let longer = TABLE
                 .iter()
                 .any(|&(k, _)| k.len() > self.pending.len() && k.starts_with(&self.pending));
@@ -186,7 +214,8 @@ impl Composer {
 
     /// pending を確定させて（下の flush 規則）committed 全体を返し、内部を空にする。
     pub fn finish(&mut self) -> String {
-        self.committed.push_str(flush_str(&self.pending));
+        self.committed
+            .push_str(flush_str(&self.pending, self.config));
         self.pending.clear();
         std::mem::take(&mut self.committed)
     }
@@ -194,7 +223,7 @@ impl Composer {
     /// pending を確定させた場合の結果を返す（内部は変えない）。
     pub fn peek_finished(&self) -> String {
         let mut out = self.committed.clone();
-        out.push_str(flush_str(&self.pending));
+        out.push_str(flush_str(&self.pending, self.config));
         out
     }
 
@@ -211,6 +240,13 @@ impl Composer {
 /// Composer で文字列全体を変換して finish した結果。
 pub fn romaji_to_hiragana(input: &str) -> String {
     let mut composer = Composer::new();
+    composer.push_str(input);
+    composer.finish()
+}
+
+/// 指定した設定で文字列全体を変換して finish した結果。
+pub fn romaji_to_hiragana_with_config(input: &str, config: RomajiConfig) -> String {
+    let mut composer = Composer::with_config(config);
     composer.push_str(input);
     composer.finish()
 }
@@ -263,5 +299,89 @@ mod tests {
         assert_eq!(c.preedit(), "しn");
         assert_eq!(c.finish(), "しん");
         assert!(c.is_empty());
+    }
+
+    use crate::settings::{Punctuation, SlashKey};
+
+    fn config(punctuation: Punctuation, slash_key: SlashKey) -> RomajiConfig {
+        RomajiConfig {
+            punctuation,
+            slash_key,
+        }
+    }
+
+    #[test]
+    fn punctuation_configuration_applies_to_comma_and_period() {
+        let cases = [
+            (Punctuation::ToutenKuten, "、。"),
+            (Punctuation::CommaPeriod, "，．"),
+            (Punctuation::ToutenPeriod, "、．"),
+            (Punctuation::CommaKuten, "，。"),
+        ];
+        for (punctuation, expected) in cases {
+            assert_eq!(
+                romaji_to_hiragana_with_config(",.", config(punctuation, SlashKey::Nakaguro)),
+                expected,
+                "punctuation: {punctuation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_key_configuration_applies_to_slash() {
+        let cases = [(SlashKey::Nakaguro, "・"), (SlashKey::Slash, "／")];
+        for (slash_key, expected) in cases {
+            assert_eq!(
+                romaji_to_hiragana_with_config("/", config(Punctuation::ToutenKuten, slash_key)),
+                expected,
+                "slash key: {slash_key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_char_symbol_sequences_ignore_romaji_config() {
+        let configs = [
+            config(Punctuation::ToutenKuten, SlashKey::Nakaguro),
+            config(Punctuation::CommaPeriod, SlashKey::Slash),
+            config(Punctuation::ToutenPeriod, SlashKey::Slash),
+            config(Punctuation::CommaKuten, SlashKey::Nakaguro),
+        ];
+        for config in configs {
+            assert_eq!(romaji_to_hiragana_with_config("z,", config), "‥");
+            assert_eq!(romaji_to_hiragana_with_config("z.", config), "…");
+            assert_eq!(romaji_to_hiragana_with_config("z/", config), "・");
+        }
+    }
+
+    #[test]
+    fn n_before_symbol_is_confirmed_before_symbol_is_emitted() {
+        let config = config(Punctuation::CommaPeriod, SlashKey::Slash);
+        assert_eq!(romaji_to_hiragana_with_config("kan,", config), "かん，");
+        assert_eq!(romaji_to_hiragana_with_config("kan.", config), "かん．");
+        assert_eq!(romaji_to_hiragana_with_config("kan/", config), "かん／");
+    }
+
+    #[test]
+    fn set_config_mid_input_applies_to_later_symbols() {
+        let mut composer = Composer::new();
+        composer.push_str("kan");
+        let config = config(Punctuation::ToutenPeriod, SlashKey::Slash);
+        composer.set_config(config);
+        assert_eq!(composer.config(), config);
+        composer.push(',');
+        assert_eq!(composer.preedit(), "かん、");
+        composer.push('.');
+        assert_eq!(composer.preedit(), "かん、．");
+        composer.push('/');
+        assert_eq!(composer.preedit(), "かん、．／");
+    }
+
+    #[test]
+    fn with_config_sets_initial_config() {
+        let config = config(Punctuation::CommaPeriod, SlashKey::Slash);
+        let composer = Composer::with_config(config);
+        assert_eq!(composer.config(), config);
+        assert!(composer.preedit().is_empty());
     }
 }

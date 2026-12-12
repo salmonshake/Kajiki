@@ -15,6 +15,7 @@ pub mod lex_search;
 pub mod reading;
 pub mod rewriter;
 pub mod romaji;
+pub mod settings;
 #[cfg(test)]
 mod testutil;
 pub mod viterbi;
@@ -23,3 +24,4 @@ pub use candidate::{Candidate, CandidateSource};
 pub use engine::{Conversion, Engine, EngineConfig, EngineError, Segment};
 pub use ime_dict::Dictionary;
 pub use romaji::{Composer, romaji_to_hiragana};
+pub use settings::{CandidateFontSize, Punctuation, RomajiConfig, Settings, SlashKey, YenKey};
