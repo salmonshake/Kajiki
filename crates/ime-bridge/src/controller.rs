@@ -29,9 +29,6 @@ const HILITE_RAW_TEXT: isize = 2;
 const HILITE_CONVERTED_TEXT: isize = 4;
 const HILITE_SELECTED_CONVERTED_TEXT: isize = 5;
 
-/// TextServices.h `kTextServiceInputModePropertyTag` (= `kTSMDocumentInputModePropertyTag`, `'imim'`):
-/// the tag of the input-mode value IMK sends when an input mode is chosen.
-const K_TEXT_SERVICE_INPUT_MODE_PROPERTY_TAG: isize = 0x696d_696d;
 
 thread_local! {
     /// The controller whose candidate window is showing (main thread only), so
@@ -159,37 +156,6 @@ define_class!(
             unsafe { msg_send![super(self), activateServer: sender] }
         }
 
-        /// Called by the IMK input menu when the user selects an input mode.
-        #[unsafe(method(setValue:forTag:client:))]
-        fn set_value_for_tag_client(
-            &self,
-            value: Option<&AnyObject>,
-            tag: isize,
-            sender: Option<&AnyObject>,
-        ) {
-            if tag == K_TEXT_SERVICE_INPUT_MODE_PROPERTY_TAG {
-                let mode = value
-                    .and_then(|value| value.downcast_ref::<NSString>())
-                    .and_then(|value| mode_from_imk_id(&value.to_string()));
-                if let Some(mode) = mode {
-                    self.sync_settings();
-                    let response = self
-                        .ivars()
-                        .session
-                        .borrow_mut()
-                        .as_mut()
-                        .map(|session| session.set_mode(mode));
-                    if let Some(response) = response
-                        && response.handled
-                        && let Some(client) = sender
-                    {
-                        // The mode came from IMK, so do not call back into it.
-                        self.apply_with_imk_sync(&response, client, false);
-                    }
-                }
-            }
-            unsafe { msg_send![super(self), setValue: value, forTag: tag, client: sender] }
-        }
 
         #[unsafe(method_id(menu))]
         fn menu(&self) -> Option<Retained<NSMenu>> {
@@ -258,14 +224,8 @@ impl Controller {
         self.ivars().ui_shown.set(true);
     }
 
+    /// Writes a response to the client and panel.
     fn apply(&self, response: &Response, client: &AnyObject) {
-        self.apply_with_imk_sync(response, client, true);
-    }
-
-    /// Writes a response to the client and panel. `sync_imk_mode` also tells
-    /// the client's input menu about a mode change; it is off while handling
-    /// the input menu's own `setValue:forTag:client:` to avoid recursing.
-    fn apply_with_imk_sync(&self, response: &Response, client: &AnyObject, sync_imk_mode: bool) {
         let settings = self.ivars().settings.get();
         if let Some(text) = &response.commit {
             insert_text(client, text);
@@ -308,16 +268,6 @@ impl Controller {
         }
         if let Some(mode) = response.mode_changed {
             self.show_ui(Content::Hud { symbol: hud_symbol(mode) }, caret_rect(client, 0));
-            if sync_imk_mode {
-                // Not every text client implements the input-menu selector.
-                let responds: Bool =
-                    unsafe { msg_send![client, respondsToSelector: sel!(selectInputMode:)] };
-                if responds.as_bool() {
-                    let imk_id = NSString::from_str(imk_id_for_mode(mode));
-                    // SAFETY: the client conforms to IMKTextInput.
-                    unsafe { let _: () = msg_send![client, selectInputMode: &*imk_id]; }
-                }
-            }
         }
     }
 
@@ -361,29 +311,6 @@ fn hud_symbol(mode: Mode) -> &'static str {
         Mode::FullWidthRoman => "Ａ",
         Mode::HalfWidthKatakana => "ｱ",
         Mode::Direct => "A",
-    }
-}
-
-/// The session mode for an IMK input mode identifier.
-fn mode_from_imk_id(id: &str) -> Option<Mode> {
-    match id {
-        "dev.remozc.inputmethod.ReMozc.Japanese" => Some(Mode::Hiragana),
-        "dev.remozc.inputmethod.ReMozc.Japanese.Katakana" => Some(Mode::Katakana),
-        "dev.remozc.inputmethod.ReMozc.Japanese.FullWidthRoman" => Some(Mode::FullWidthRoman),
-        "dev.remozc.inputmethod.ReMozc.Japanese.HalfWidthKana" => Some(Mode::HalfWidthKatakana),
-        "dev.remozc.inputmethod.ReMozc.Roman" => Some(Mode::Direct),
-        _ => None,
-    }
-}
-
-/// The IMK input mode identifier for a session mode.
-fn imk_id_for_mode(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Hiragana => "dev.remozc.inputmethod.ReMozc.Japanese",
-        Mode::Katakana => "dev.remozc.inputmethod.ReMozc.Japanese.Katakana",
-        Mode::FullWidthRoman => "dev.remozc.inputmethod.ReMozc.Japanese.FullWidthRoman",
-        Mode::HalfWidthKatakana => "dev.remozc.inputmethod.ReMozc.Japanese.HalfWidthKana",
-        Mode::Direct => "dev.remozc.inputmethod.ReMozc.Roman",
     }
 }
 
@@ -434,10 +361,6 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn input_mode_tag_is_imim() {
-        assert_eq!(K_TEXT_SERVICE_INPUT_MODE_PROPERTY_TAG, u32::from_be_bytes(*b"imim") as isize);
-    }
 
     #[test]
     fn settings_menu_title_is_localized() {
@@ -461,41 +384,5 @@ mod tests {
         assert_eq!(hud_symbol(Mode::Direct), "A");
     }
 
-    #[test]
-    fn mode_from_imk_id_maps_known_ids() {
-        assert_eq!(
-            mode_from_imk_id("dev.remozc.inputmethod.ReMozc.Japanese"),
-            Some(Mode::Hiragana)
-        );
-        assert_eq!(
-            mode_from_imk_id("dev.remozc.inputmethod.ReMozc.Japanese.Katakana"),
-            Some(Mode::Katakana)
-        );
-        assert_eq!(
-            mode_from_imk_id("dev.remozc.inputmethod.ReMozc.Japanese.FullWidthRoman"),
-            Some(Mode::FullWidthRoman)
-        );
-        assert_eq!(
-            mode_from_imk_id("dev.remozc.inputmethod.ReMozc.Japanese.HalfWidthKana"),
-            Some(Mode::HalfWidthKatakana)
-        );
-        assert_eq!(
-            mode_from_imk_id("dev.remozc.inputmethod.ReMozc.Roman"),
-            Some(Mode::Direct)
-        );
-        assert_eq!(mode_from_imk_id("dev.remozc.inputmethod.ReMozc.Unknown"), None);
-    }
 
-    #[test]
-    fn imk_id_for_mode_round_trips() {
-        for mode in [
-            Mode::Hiragana,
-            Mode::Katakana,
-            Mode::FullWidthRoman,
-            Mode::HalfWidthKatakana,
-            Mode::Direct,
-        ] {
-            assert_eq!(mode_from_imk_id(imk_id_for_mode(mode)), Some(mode));
-        }
-    }
 }
