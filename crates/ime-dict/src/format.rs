@@ -1527,6 +1527,27 @@ impl Dictionary {
             });
     }
 
+    /// Visits every reading in the dictionary in UTF-8 byte order along with its `key_id`.
+    pub fn for_each_key(&self, f: impl FnMut(&str, u32)) {
+        self.keys.for_each_key(self.bytes(), f);
+    }
+
+    /// Returns prefix-sum entry offsets of length `key_count() + 1` so that
+    /// entry `off` (0-based) inside group `key_id` has unique global index
+    /// `offsets[key_id as usize] + off` in `0..entry_count()`.
+    pub fn key_entry_offsets(&self) -> Vec<u32> {
+        let table = self.entry_table();
+        let key_count = self.key_count();
+        let mut offsets = Vec::with_capacity(key_count + 1);
+        offsets.push(0);
+        let mut cnt = 0u32;
+        for kid in 0..key_count {
+            table.for_each_in_group(kid, |_, _, _| cnt += 1);
+            offsets.push(cnt);
+        }
+        offsets
+    }
+
     /// Appends the decoded surface of an entry (given its `reading` and `tail`) to `out`.
     #[inline]
     pub fn push_entry_surface(&self, reading: &str, tail: u32, out: &mut String) {
@@ -3038,5 +3059,36 @@ mod tests {
         assert_eq!(dict.lookup("あ")[0].rid, 2);
         assert_eq!(dict.lookup("い")[0].lid, 1);
         assert_eq!(dict.lookup("い")[0].rid, 2);
+    }
+
+    #[test]
+    fn for_each_key_and_entry_offsets_cover_all_entries() {
+        let dict = subset();
+
+        let mut keys = Vec::new();
+        dict.for_each_key(|key, key_id| keys.push((key.to_string(), key_id)));
+        assert_eq!(keys.len(), dict.key_count());
+        assert!(keys.windows(2).all(|w| w[0].0.as_bytes() < w[1].0.as_bytes()));
+        assert!(keys.iter().all(|&(_, key_id)| (key_id as usize) < dict.key_count()));
+
+        let offsets = dict.key_entry_offsets();
+        assert_eq!(offsets.len(), dict.key_count() + 1);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[dict.key_count()], dict.entry_count() as u32);
+
+        let table = dict.entry_table();
+        let mut seen = vec![false; dict.entry_count()];
+        for (key_id, &start) in offsets.iter().take(dict.key_count()).enumerate() {
+            let mut off = 0u32;
+            table.for_each_in_group(key_id, |_, _, _| {
+                let index = (start + off) as usize;
+                assert!(index < seen.len());
+                assert!(!seen[index], "duplicate global entry index {index}");
+                seen[index] = true;
+                off += 1;
+            });
+        }
+        assert_eq!(seen.iter().filter(|&&b| b).count(), dict.entry_count());
+        assert!(seen.iter().all(|&b| b));
     }
 }

@@ -131,8 +131,8 @@ impl AlphabetCodec {
         }
     }
 
-    fn decode_syms(&self, syms: &[u8]) -> String {
-        let mut s = String::with_capacity(syms.len() * 3);
+    fn decode_syms_into(&self, syms: &[u8], out: &mut String) {
+        out.reserve(syms.len() * 3);
         let mut i = 0usize;
         if self.label_bits == 7 {
             while i < syms.len() {
@@ -156,7 +156,7 @@ impl AlphabetCodec {
                     self.n_low + self.n_mid + lo
                 };
                 if let Some(&c) = self.chars.get(code) {
-                    s.push(c);
+                    out.push(c);
                 }
             }
         } else {
@@ -173,10 +173,15 @@ impl AlphabetCodec {
                     break;
                 };
                 if let Some(&c) = self.chars.get(code) {
-                    s.push(c);
+                    out.push(c);
                 }
             }
         }
+    }
+
+    fn decode_syms(&self, syms: &[u8]) -> String {
+        let mut s = String::with_capacity(syms.len() * 3);
+        self.decode_syms_into(syms, &mut s);
         s
     }
 }
@@ -1121,6 +1126,41 @@ impl KeysTrie {
         results
     }
 
+    /// Visits every reading in UTF-8 byte order along with its `key_id`.
+    pub fn for_each_key(&self, bytes: &[u8], mut f: impl FnMut(&str, u32)) {
+        let mut enc_buf: Vec<u8> = Vec::new();
+        let mut key_buf = String::new();
+        self.for_each_key_dfs(bytes, 0, &mut enc_buf, &mut key_buf, &mut f);
+    }
+
+    fn for_each_key_dfs(
+        &self,
+        bytes: &[u8],
+        u: usize,
+        enc_buf: &mut Vec<u8>,
+        key_buf: &mut String,
+        f: &mut impl FnMut(&str, u32),
+    ) {
+        if self.term.get(bytes, u) {
+            let key_id = self.term.rank1(bytes, u) as u32;
+            key_buf.clear();
+            self.codec.decode_syms_into(enc_buf, key_buf);
+            f(key_buf, key_id);
+        }
+        let (first_edge, deg) = self.children_range(bytes, u);
+        for i in 0..deg {
+            let edge = first_edge + i;
+            let saved_len = enc_buf.len();
+            enc_buf.push(self.label_at(bytes, self.labels1_off, edge));
+            let tn = self.edge_tail_node(bytes, edge);
+            if tn != 0 {
+                self.append_tail_bytes(bytes, tn, enc_buf);
+            }
+            self.for_each_key_dfs(bytes, edge + 1, enc_buf, key_buf, f);
+            enc_buf.truncate(saved_len);
+        }
+    }
+
     fn dfs(
         &self,
         bytes: &[u8],
@@ -1250,5 +1290,44 @@ mod tests {
         let pred = trie.predictive_search(&sec, "あ", 10);
         let got: Vec<&str> = pred.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(got, &refs[..10]);
+    }
+
+    #[test]
+    fn for_each_key_matches_predictive_search() {
+        let mut words = vec![
+            "あ",
+            "あい",
+            "あいすくりーむ",
+            "あいすこーひー",
+            "あいう",
+            "い",
+            "いい",
+            "いいてんき",
+            "きょう",
+            "きょうと",
+            "です",
+            "でしょう",
+            "にほん",
+            "にほんご",
+            "ぬるまゆ",
+            "ヴぁ",
+            "CJKとうごう",
+            "0123",
+            "漢じ",
+        ];
+        words.sort();
+        words.dedup();
+        let (sec, _) = build(&words).unwrap();
+        let trie = KeysTrie::parse(&sec, 0, sec.len()).unwrap();
+
+        let expected = trie.predictive_search(&sec, "", usize::MAX);
+        let mut got = Vec::new();
+        trie.for_each_key(&sec, |key, key_id| got.push((key.to_string(), key_id)));
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), words.len());
+        assert!(
+            got.windows(2)
+                .all(|w| w[0].0.as_bytes() < w[1].0.as_bytes())
+        );
     }
 }

@@ -1,6 +1,5 @@
 //! Compact open-addressed lexical stem-bigram table (`LEXB` section).
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::error::{DictError, Result};
@@ -152,18 +151,35 @@ impl LexBigramTable {
 /// Encodes `(pair_hash, cost_delta)` entries into a `LEXB` section payload.
 pub fn encode_lex_bigrams(entries: &[(u64, i32)], scale: i16) -> Vec<u8> {
     let scale = scale.max(1);
-    // Ordered, so the table (and the dictionary file) is the same on every build.
-    let mut deduped: BTreeMap<u64, i8> = BTreeMap::new();
+    // Keep only non-zero quantized costs. A later non-zero entry for the same hash
+    // overwrites an earlier one, matching `BTreeMap::insert`.
+    let mut pairs: Vec<(u64, i8)> = Vec::with_capacity(entries.len());
     for &(hash, score) in entries {
         let q = (score as f64 / f64::from(scale))
             .round()
             .clamp(-127.0, 127.0) as i8;
         if q != 0 {
-            deduped.insert(hash, q);
+            pairs.push((hash, q));
         }
     }
+    // Ordered, so the table (and the dictionary file) is the same on every build.
+    // Stable sort keeps original relative order within each equal-hash run.
+    pairs.sort_by_key(|&(hash, _)| hash);
+    // Drop duplicate hashes in place, keeping the last (non-zero) `q` in each run.
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < pairs.len() {
+        let mut end = read + 1;
+        while end < pairs.len() && pairs[end].0 == pairs[read].0 {
+            end += 1;
+        }
+        pairs[write] = pairs[end - 1];
+        write += 1;
+        read = end;
+    }
+    pairs.truncate(write);
 
-    let count = deduped.len();
+    let count = pairs.len();
     let mut capacity = 16usize;
     while count * 10 > capacity * 6 {
         capacity *= 2;
@@ -177,7 +193,7 @@ pub fn encode_lex_bigrams(entries: &[(u64, i32)], scale: i16) -> Vec<u8> {
     out.resize(12 + capacity * 6, 0);
 
     let mask = capacity - 1;
-    for (hash, q) in deduped {
+    for &(hash, q) in &pairs {
         let fp = (hash >> 24) & 0xFF_FFFF_FFFF;
         let fp = if fp == 0 { 1 } else { fp };
         let slot = (fp << 8) | u64::from(q as u8);
@@ -213,18 +229,24 @@ pub fn parse_lex_bigrams_tsv(text: &str) -> Result<Vec<(u64, i32)>> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 5 {
+        let mut cols = line.split('\t');
+        let (Some(c0), Some(c1), Some(c2), Some(c3), Some(c4)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
             return Err(DictError::Format(format!(
                 "lex bigram line {}: expected 5 columns",
                 idx + 1
             )));
-        }
-        let tag1 = parse_tag(cols[0])?;
-        let stem1 = cols[1].trim();
-        let tag2 = parse_tag(cols[2])?;
-        let stem2 = cols[3].trim();
-        let delta: i32 = cols[4].trim().parse().map_err(|_| {
+        };
+        let tag1 = parse_tag(c0)?;
+        let stem1 = c1.trim();
+        let tag2 = parse_tag(c2)?;
+        let stem2 = c3.trim();
+        let delta: i32 = c4.trim().parse().map_err(|_| {
             DictError::Format(format!("lex bigram line {}: invalid cost_delta", idx + 1))
         })?;
         out.push((lex_pair_hash(tag1, stem1, tag2, stem2), delta));
@@ -297,5 +319,40 @@ mod tests {
         assert_eq!(entries[0].1, -480);
         assert_eq!(entries[1].0, lex_pair_hash(LEX_TAG_ADJ, "熱", LEX_TAG_NOUN, "スープ"));
         assert_eq!(entries[1].1, -320);
+    }
+
+    #[test]
+    fn duplicate_hashes_keep_last_non_zero_q() {
+        let h = lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
+
+        // The last non-zero quantized value wins; a later `q == 0` is skipped.
+        let bytes = encode_lex_bigrams(&[(h, 160), (h, -320), (h, 0)], 16);
+        let table = LexBigramTable::parse(&bytes, 0..bytes.len()).unwrap();
+        assert_eq!(table.count(), 1);
+        assert_eq!(table.get(&bytes, h), -320);
+
+        // A skipped `q == 0` must not overwrite an earlier non-zero value.
+        let bytes = encode_lex_bigrams(&[(h, 160), (h, 0)], 16);
+        let table = LexBigramTable::parse(&bytes, 0..bytes.len()).unwrap();
+        assert_eq!(table.count(), 1);
+        assert_eq!(table.get(&bytes, h), 160);
+    }
+
+    #[test]
+    fn large_table_roundtrip() {
+        let mut entries = Vec::new();
+        for i in 0u64..20_000 {
+            // Distinct 40-bit fingerprints, with the low bits spread across the table.
+            let hash = ((i + 1) << 24) | (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0xFF_FFFF);
+            let score = (i % 255) as i32 - 127;
+            entries.push((hash, score));
+        }
+        let bytes = encode_lex_bigrams(&entries, 1);
+        let table = LexBigramTable::parse(&bytes, 0..bytes.len()).unwrap();
+        let expected_count = entries.iter().filter(|&&(_, score)| score != 0).count();
+        assert_eq!(table.count(), expected_count);
+        for &(hash, score) in &entries {
+            assert_eq!(table.get(&bytes, hash), score, "hash {hash:#x}");
+        }
     }
 }
