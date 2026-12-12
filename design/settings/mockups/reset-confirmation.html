@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ReMozc 設定 — 変換学習リセット確認ダイアログ</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: var(--space-2xl);
+      background: var(--color-surface-secondary);
+      color: var(--color-text);
+      font-family: var(--font-family);
+      font-size: var(--font-size-base);
+      line-height: var(--font-line-height-base);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+    }
+    .alert-dialog {
+      width: 100%;
+      max-width: 340px;
+      background: var(--color-surface);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-xl);
+      padding: var(--space-xl);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: var(--space-md);
+    }
+    .alert-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: var(--radius-lg);
+      background: var(--color-warning-bg);
+      color: var(--color-warning-text);
+      border: 1px solid var(--color-warning-border);
+      display: grid;
+      place-items: center;
+    }
+    .alert-title {
+      margin: 0;
+      font-size: var(--font-size-lg);
+      font-weight: var(--font-weight-semibold);
+    }
+    .alert-message {
+      margin: 0;
+      color: var(--color-text-muted);
+      font-size: var(--font-size-base);
+    }
+    .alert-actions {
+      width: 100%;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: var(--space-sm);
+      margin-top: var(--space-sm);
+    }
+    button:focus-visible {
+      outline: 2px solid var(--color-focus);
+      outline-offset: 2px;
+    }
+    .btn-secondary {
+      min-height: var(--size-control-min-height);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-border);
+      background: var(--color-surface);
+      color: var(--color-text);
+      font-family: inherit;
+      font-size: var(--font-size-base);
+      font-weight: var(--font-weight-medium);
+      cursor: pointer;
+    }
+    .btn-danger {
+      min-height: var(--size-control-min-height);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-danger);
+      background: var(--color-danger);
+      color: var(--color-on-danger);
+      font-family: inherit;
+      font-size: var(--font-size-base);
+      font-weight: var(--font-weight-semibold);
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="alert-dialog" role="alertdialog" aria-modal="true" aria-labelledby="alert-title" aria-describedby="alert-desc">
+    <div class="alert-icon" aria-hidden="true">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 4L3 20h18L12 4z"/>
+        <path d="M12 10v4M12 17.5v.5"/>
+      </svg>
+    </div>
+    <h1 class="alert-title" id="alert-title">変換学習をリセットしますか？</h1>
+    <p class="alert-message" id="alert-desc">これまで学習した変換候補の優先順位がすべて消去されます。この操作は取り消せません。</p>
+    <div class="alert-actions">
+      <button type="button" class="btn-secondary">キャンセル</button>
+      <button type="button" class="btn-danger">リセット</button>
+    </div>
+  </div>
+</body>
+</html>

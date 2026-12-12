@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ReMozc 設定 — ユーザー辞書 単語の編集シート</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: var(--space-2xl);
+      background: var(--color-surface-secondary);
+      color: var(--color-text);
+      font-family: var(--font-family);
+      font-size: var(--font-size-base);
+      line-height: var(--font-line-height-base);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+    }
+    .sheet {
+      width: 100%;
+      max-width: 440px;
+      background: var(--color-bg);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-xl);
+      overflow: hidden;
+    }
+    .sheet-header {
+      padding: var(--space-lg) var(--space-xl);
+      border-bottom: 1px solid var(--color-divider);
+      background: var(--color-surface);
+    }
+    .sheet-title {
+      margin: 0;
+      font-size: var(--font-size-lg);
+      font-weight: var(--font-weight-semibold);
+    }
+    .sheet-body {
+      padding: var(--space-xl);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-lg);
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-xs);
+    }
+    .field-label {
+      font-weight: var(--font-weight-medium);
+      font-size: var(--font-size-base);
+    }
+    .field-input, .field-select {
+      min-height: var(--size-control-min-height);
+      padding: 0 var(--space-md);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-border);
+      background: var(--color-surface);
+      color: var(--color-text);
+      font-family: inherit;
+      font-size: var(--font-size-base);
+      width: 100%;
+    }
+    .field-help {
+      font-size: var(--font-size-sm);
+      color: var(--color-text-muted);
+    }
+    .field-input:focus-visible,
+    .field-select:focus-visible,
+    button:focus-visible {
+      outline: 2px solid var(--color-focus);
+      outline-offset: 2px;
+    }
+    .sheet-footer {
+      padding: var(--space-md) var(--space-xl) var(--space-lg);
+      border-top: 1px solid var(--color-divider);
+      background: var(--color-surface);
+      display: flex;
+      justify-content: flex-end;
+      gap: var(--space-sm);
+    }
+    .btn-secondary {
+      min-height: var(--size-control-min-height);
+      padding: 0 var(--space-lg);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-border);
+      background: var(--color-surface);
+      color: var(--color-text);
+      font-family: inherit;
+      font-size: var(--font-size-base);
+      cursor: pointer;
+    }
+    .btn-primary {
+      min-height: var(--size-control-min-height);
+      padding: 0 var(--space-xl);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-primary);
+      background: var(--color-primary);
+      color: var(--color-on-primary);
+      font-family: inherit;
+      font-size: var(--font-size-base);
+      font-weight: var(--font-weight-medium);
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <header class="sheet-header">
+      <h1 class="sheet-title" id="sheet-title">単語を追加</h1>
+    </header>
+    <form class="sheet-body">
+      <div class="field">
+        <label class="field-label" for="yomi">よみ（ひらがな）</label>
+        <input class="field-input" id="yomi" type="text" value="めあど" placeholder="例: めあど">
+        <span class="field-help">全角ひらがなで入力します</span>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="word">単語</label>
+        <input class="field-input" id="word" type="text" value="mail@example.com" placeholder="例: mail@example.com">
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="pos">品詞</label>
+        <select class="field-select" id="pos">
+          <option value="名詞">名詞</option>
+          <option value="人名">人名</option>
+          <option value="地名">地名</option>
+          <option value="固有名詞">固有名詞</option>
+          <option value="短縮よみ" selected>短縮よみ</option>
+        </select>
+        <span class="field-help">メールアドレスや定型文は「短縮よみ」にすると変換しやすくなります</span>
+      </div>
+    </form>
+    <footer class="sheet-footer">
+      <button type="button" class="btn-secondary">キャンセル</button>
+      <button type="submit" class="btn-primary">保存</button>
+    </footer>
+  </div>
+</body>
+</html>
