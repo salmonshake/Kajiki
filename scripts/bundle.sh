@@ -104,7 +104,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
       <key>$BUNDLE_ID.Roman</key>
       <dict>
         <key>TISInputSourceID</key><string>$BUNDLE_ID.Roman</string>
-        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>TISIntendedLanguage</key><string>en</string>
         <key>tsInputModeScriptKey</key><string>smRoman</string>
         <key>tsInputModePrimaryInScriptKey</key><true/>
         <key>tsInputModeIsVisibleKey</key><true/>
