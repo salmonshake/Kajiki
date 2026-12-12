@@ -18,10 +18,8 @@ pub const GRID_ROWS: usize = 9;
 /// Candidates per page in the grid layout.
 pub const GRID_PAGE_SIZE: usize = GRID_COLS * GRID_ROWS;
 /// Gap between grid columns.
-#[allow(dead_code)]
 pub const GRID_COL_GAP: f64 = 4.0;
 /// Horizontal padding inside a grid cell.
-#[allow(dead_code)]
 pub const GRID_CELL_PADDING_X: f64 = 8.0;
 
 // Metrics (points). design/candidate-window had 14 pt text and 28 pt rows;
@@ -145,7 +143,6 @@ impl Metrics {
     }
 
     /// Width a grid cell needs, from its measured text and annotation widths.
-    #[allow(dead_code)]
     pub fn grid_cell_width(self, text_width: f64, annotation_width: Option<f64>) -> f64 {
         let annotation = annotation_width.map_or(0.0, |w| {
             (ANNOTATION_GAP / 2.0) + w.min(self.grid_annotation_max_width)
@@ -155,7 +152,6 @@ impl Metrics {
 
     /// Grid panel size for a page of `cell_widths` (each the `grid_cell_width`
     /// of an item).
-    #[allow(dead_code)]
     pub fn grid_layout(self, cell_widths: &[f64], footer: bool) -> GridGeometry {
         if cell_widths.is_empty() {
             return GridGeometry { cols: 0, rows: 0, cell_width: 0.0, width: 0.0, height: 0.0 };
@@ -185,7 +181,6 @@ impl Metrics {
     }
 
     /// The grid cell under (`x`, `y`) (view coordinates, from the top), if any.
-    #[allow(dead_code)]
     pub fn grid_cell_at(self, x: f64, y: f64, geom: GridGeometry, page_len: usize) -> Option<usize> {
         if geom.cols == 0 || x < PADDING || y < PADDING {
             return None;
@@ -223,7 +218,6 @@ impl Metrics {
 }
 
 /// Size and shape of a grid page.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridGeometry {
     pub cols: usize,

@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use ime_core::CandidateFontSize;
+use ime_core::{CandidateFontSize, CandidateLayout};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -31,13 +31,20 @@ const HUD_SECONDS: f64 = 1.0;
 /// What the panel shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
-    Candidates { items: Vec<Item>, selected: usize, locale: Locale, font_size: CandidateFontSize },
+    Candidates {
+        items: Vec<Item>,
+        selected: usize,
+        locale: Locale,
+        font_size: CandidateFontSize,
+        layout: CandidateLayout,
+    },
     Prediction { items: Vec<Item>, selected: Option<usize>, locale: Locale, font_size: CandidateFontSize },
     Hud { symbol: &'static str },
 }
 
 pub struct ViewIvars {
     content: RefCell<Option<Content>>,
+    grid_geom: std::cell::Cell<Option<layout::GridGeometry>>,
 }
 
 define_class!(
@@ -68,9 +75,28 @@ define_class!(
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             // Work out the index first: the click handler redraws this view.
             let index = match self.ivars().content.borrow().as_ref() {
-                Some(Content::Candidates { items, selected, font_size, .. }) => {
-                    let page = layout::page(items.len(), *selected);
-                    layout::Metrics::for_size(*font_size).candidate_row_at(point.y, page.len).map(|row| page.first + row)
+                Some(Content::Candidates {
+                    items,
+                    selected,
+                    font_size,
+                    layout: candidate_layout,
+                    ..
+                }) => {
+                    let metrics = layout::Metrics::for_size(*font_size);
+                    match candidate_layout {
+                        CandidateLayout::List => {
+                            let page = layout::page(items.len(), *selected);
+                            metrics.candidate_row_at(point.y, page.len).map(|row| page.first + row)
+                        }
+                        CandidateLayout::Grid => {
+                            let page = layout::page_for(CandidateLayout::Grid, items.len(), *selected);
+                            self.ivars().grid_geom.get().and_then(|geom| {
+                                metrics
+                                    .grid_cell_at(point.x, point.y, geom, page.len)
+                                    .map(|idx| page.first + idx)
+                            })
+                        }
+                    }
                 }
                 _ => None,
             };
@@ -93,7 +119,10 @@ define_class!(
 
 impl PanelView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(ViewIvars { content: RefCell::new(None) });
+        let this = Self::alloc(mtm).set_ivars(ViewIvars {
+            content: RefCell::new(None),
+            grid_geom: std::cell::Cell::new(None),
+        });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -103,9 +132,16 @@ impl PanelView {
         let content = self.ivars().content.borrow();
         let Some(content) = content.as_ref() else { return };
         match content {
-            Content::Candidates { items, selected, locale, font_size } => {
+            Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
                 let metrics = layout::Metrics::for_size(*font_size);
-                draw_candidates(bounds, items, *selected, *locale, metrics);
+                match candidate_layout {
+                    CandidateLayout::List => draw_candidates(bounds, items, *selected, *locale, metrics),
+                    CandidateLayout::Grid => {
+                        if let Some(geom) = self.ivars().grid_geom.get() {
+                            draw_candidates_grid(bounds, items, *selected, *locale, metrics, geom);
+                        }
+                    }
+                }
             }
             Content::Prediction { items, selected, locale, font_size } => {
                 let metrics = layout::Metrics::for_size(*font_size);
@@ -237,6 +273,61 @@ fn draw_candidates(
     }
 }
 
+fn draw_candidates_grid(
+    bounds: NSRect,
+    items: &[Item],
+    selected: usize,
+    locale: Locale,
+    metrics: layout::Metrics,
+    geom: layout::GridGeometry,
+) {
+    use layout::{ANNOTATION_GAP, GRID_CELL_PADDING_X, GRID_COLS, GRID_COL_GAP, PADDING, ROW_PADDING_X};
+    let width = bounds.size.width;
+    let page = layout::page_for(CandidateLayout::Grid, items.len(), selected);
+    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
+    for idx in 0..page.len {
+        let item = &items[page.first + idx];
+        let row = idx / GRID_COLS;
+        let col = idx % GRID_COLS;
+        let cell_x = PADDING + col as f64 * (geom.cell_width + GRID_COL_GAP);
+        let cell_y = PADDING + row as f64 * metrics.row_height;
+        let (fg, dim) = if idx == page.selected_row {
+            fill_row(rect(cell_x, cell_y, geom.cell_width, metrics.row_height));
+            (NSColor::alternateSelectedControlTextColor(), NSColor::alternateSelectedControlTextColor())
+        } else {
+            (NSColor::labelColor(), NSColor::secondaryLabelColor())
+        };
+        let text_x = cell_x + GRID_CELL_PADDING_X;
+        let mut text_right = cell_x + geom.cell_width - GRID_CELL_PADDING_X;
+        if let Some(annotation) = item.annotation {
+            let label = styled(annotation.label(locale), &small_font, &dim);
+            text_right -= draw_right(
+                &label,
+                text_right,
+                cell_y,
+                metrics.row_height,
+                metrics.grid_annotation_max_width,
+            ) + ANNOTATION_GAP / 2.0;
+        }
+        draw_in_row(&styled(&item.text, &text_font, &fg), text_x, cell_y, metrics.row_height, text_right - text_x);
+    }
+    if layout::show_footer_for(CandidateLayout::Grid, items.len()) {
+        let top = PADDING + geom.rows as f64 * metrics.row_height + PADDING / 2.0;
+        divider(top, width);
+        let tertiary = NSColor::secondaryLabelColor();
+        let x = PADDING + ROW_PADDING_X;
+        draw_in_row(
+            &styled(layout::footer_hint_for(CandidateLayout::Grid, locale), &small_font, &tertiary),
+            x,
+            top,
+            metrics.footer_height,
+            width / 2.0,
+        );
+        let position = styled(&layout::position_label(items.len(), selected), &small_font, &tertiary);
+        draw_right(&position, width - x, top, metrics.footer_height, width / 2.0);
+    }
+}
+
 fn draw_prediction(
     bounds: NSRect,
     items: &[Item],
@@ -302,19 +393,44 @@ fn row_widths(items: &[Item], locale: Locale, metrics: layout::Metrics) -> Vec<f
         .collect()
 }
 
-fn content_size(content: &Content) -> (f64, f64) {
+/// Width each grid page's cells need (for sizing the panel).
+fn grid_widths(items: &[Item], locale: Locale, metrics: layout::Metrics) -> Vec<f64> {
+    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
+    let color = NSColor::labelColor();
+    items
+        .iter()
+        .map(|item| {
+            let text = styled(&item.text, &text_font, &color).size().width;
+            let annotation = item.annotation.map(|a| styled(a.label(locale), &small_font, &color).size().width);
+            metrics.grid_cell_width(text, annotation)
+        })
+        .collect()
+}
+
+fn content_layout(content: &Content) -> ((f64, f64), Option<layout::GridGeometry>) {
     match content {
-        Content::Candidates { items, selected, locale, font_size } => {
+        Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
             let metrics = layout::Metrics::for_size(*font_size);
-            let page = layout::page(items.len(), *selected);
-            let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics);
-            metrics.candidate_size(&widths, layout::show_footer(items.len()))
+            match candidate_layout {
+                CandidateLayout::List => {
+                    let page = layout::page(items.len(), *selected);
+                    let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics);
+                    (metrics.candidate_size(&widths, layout::show_footer(items.len())), None)
+                }
+                CandidateLayout::Grid => {
+                    let page = layout::page_for(CandidateLayout::Grid, items.len(), *selected);
+                    let widths = grid_widths(&items[page.first..page.first + page.len], *locale, metrics);
+                    let geom =
+                        metrics.grid_layout(&widths, layout::show_footer_for(CandidateLayout::Grid, items.len()));
+                    ((geom.width, geom.height), Some(geom))
+                }
+            }
         }
         Content::Prediction { items, locale, font_size, .. } => {
             let metrics = layout::Metrics::for_size(*font_size);
-            metrics.prediction_size(&row_widths(items, *locale, metrics))
+            (metrics.prediction_size(&row_widths(items, *locale, metrics)), None)
         }
-        Content::Hud { .. } => (layout::HUD_SIZE, layout::HUD_SIZE),
+        Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
     }
 }
 
@@ -386,10 +502,11 @@ impl Panel {
 
     /// Shows `content` next to `anchor` (AppKit screen coordinates).
     pub fn show(&self, content: Content, anchor: Rect) {
-        let (width, height) = content_size(&content);
+        let ((width, height), grid_geom) = content_layout(&content);
         let visible = layout::screen_for(&screens(self.mtm), anchor).unwrap_or(anchor);
         let (x, y) = layout::place(anchor, width, height, visible);
         let is_hud = matches!(content, Content::Hud { .. });
+        self.view.ivars().grid_geom.set(grid_geom);
         *self.view.ivars().content.borrow_mut() = Some(content);
         self.window.setFrame_display(rect(x, y, width, height), false);
         self.view.setNeedsDisplay(true);
@@ -408,6 +525,7 @@ impl Panel {
         // SAFETY: as in `show`.
         unsafe { NSObject_cancel_hide(&self.view) };
         self.window.orderOut(None);
+        self.view.ivars().grid_geom.set(None);
         *self.view.ivars().content.borrow_mut() = None;
     }
 }

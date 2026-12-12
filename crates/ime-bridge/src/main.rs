@@ -223,7 +223,13 @@ fn demo_panel(mtm: MainThreadMarker) {
         .collect();
     let font_size = settings::current().candidate_font_size;
     let steps = [
-        Content::Candidates { items: candidates, selected: 1, locale: locale(), font_size },
+        Content::Candidates {
+            items: candidates,
+            selected: 1,
+            locale: locale(),
+            font_size,
+            layout: settings::current().candidate_layout,
+        },
         Content::Prediction { items: predictions, selected: Some(1), locale: Locale::En, font_size },
         Content::Hud { symbol: "あ" },
     ];

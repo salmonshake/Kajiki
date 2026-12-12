@@ -239,6 +239,7 @@ impl Controller {
                     selected: view.selected,
                     locale: locale(),
                     font_size: settings.candidate_font_size,
+                    layout: settings.candidate_layout,
                 },
                 anchor,
             );
