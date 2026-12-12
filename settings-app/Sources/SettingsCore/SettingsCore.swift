@@ -1,2 +1,111 @@
-// Placeholder; replaced by the settings model.
-public enum SettingsCore {}
+import Darwin
+import Foundation
+
+public enum SettingsCore {
+    public static let settingsFileName = "settings.json"
+    public static let settingsTempFileName = "settings.json.tmp"
+    public static let historyFileName = "history.json"
+    public static let settingsChangedNotification = Notification.Name("dev.remozc.inputmethod.ReMozc.SettingsChanged")
+
+    public static func defaultDirectoryURL(fileManager: FileManager = .default) -> URL {
+        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("ReMozc", isDirectory: true)
+    }
+
+    public static func load(from directory: URL? = nil, fileManager: FileManager = .default) -> SettingsDocument {
+        let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
+        let fileURL = dir.appendingPathComponent(settingsFileName)
+        guard let data = try? Data(contentsOf: fileURL) else {
+            return SettingsDocument()
+        }
+        return decodeDocument(from: data)
+    }
+
+    public static func decodeDocument(from data: Data) -> SettingsDocument {
+        let decoder = JSONDecoder()
+        guard let settings = try? decoder.decode(Settings.self, from: data).normalized(),
+              let rawObject = try? decoder.decode([String: JSONValue].self, from: data) else {
+            return SettingsDocument()
+        }
+        let knownKeys = Set(Settings.CodingKeys.allCases.map(\.rawValue))
+        let unknown = rawObject.filter { !knownKeys.contains($0.key) }
+        return SettingsDocument(settings: settings, unknownFields: unknown)
+    }
+
+    public static func encodeDocument(_ document: SettingsDocument) throws -> Data {
+        let encoder = JSONEncoder()
+        let settingsData = try encoder.encode(document.settings.normalized())
+        var merged = try JSONDecoder().decode([String: JSONValue].self, from: settingsData)
+        for (key, value) in document.unknownFields where merged[key] == nil {
+            merged[key] = value
+        }
+        let prettyEncoder = JSONEncoder()
+        prettyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var data = try prettyEncoder.encode(merged)
+        data.append(0x0A)
+        return data
+    }
+
+    public static func save(
+        _ document: SettingsDocument,
+        to directory: URL? = nil,
+        fileManager: FileManager = .default,
+        notify: (() -> Void)? = nil
+    ) throws {
+        let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try fileManager.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let data = try encodeDocument(document)
+        let tmpURL = dir.appendingPathComponent(settingsTempFileName)
+        let targetURL = dir.appendingPathComponent(settingsFileName)
+        try data.write(to: tmpURL, options: [])
+        if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
+            let err = POSIXErrorCode(rawValue: errno) ?? .EIO
+            throw POSIXError(err)
+        }
+        if let notify {
+            notify()
+        } else {
+            postSettingsChangedNotification()
+        }
+    }
+
+    public static func postSettingsChangedNotification() {
+        DistributedNotificationCenter.default().postNotificationName(
+            settingsChangedNotification,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    private struct HistoryHeader: Decodable {
+        let reset_seq: UInt64?
+    }
+
+    public static func readHistoryResetSeq(from directory: URL? = nil, fileManager: FileManager = .default) -> UInt64 {
+        let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
+        let historyURL = dir.appendingPathComponent(historyFileName)
+        guard let data = try? Data(contentsOf: historyURL),
+              let header = try? JSONDecoder().decode(HistoryHeader.self, from: data),
+              let seq = header.reset_seq else {
+            return 0
+        }
+        return seq
+    }
+
+    public static func nextResetHistorySeq(
+        current: UInt64,
+        directory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> UInt64 {
+        let historySeq = readHistoryResetSeq(from: directory, fileManager: fileManager)
+        return max(current, historySeq) + 1
+    }
+}
