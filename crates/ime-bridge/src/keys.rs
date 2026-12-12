@@ -9,6 +9,8 @@ pub const KEY_DELETE: u16 = 51;
 pub const KEY_ESCAPE: u16 = 53;
 pub const KEY_ENTER: u16 = 76;
 pub const KEY_JIS_YEN: u16 = 93;
+/// The ANSI (US) backslash key. On JIS keyboards this key code types "]".
+pub const KEY_ANSI_BACKSLASH: u16 = 42;
 pub const KEY_EISU: u16 = 102;
 pub const KEY_KANA: u16 = 104;
 pub const KEY_LEFT: u16 = 123;
@@ -47,6 +49,9 @@ pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> 
         KEY_UP => Key::Up,
         KEY_TAB => Key::Tab,
         KEY_JIS_YEN if !mods.shift && !mods.option => Key::Yen,
+        // The US "\" key follows the yen-key setting too (only when it types "\",
+        // so the same key code on JIS keyboards keeps typing "]").
+        KEY_ANSI_BACKSLASH if !mods.shift && !mods.option && characters == "\\" => Key::Yen,
         _ => {
             let mut chars = characters.chars();
             let c = chars.next()?;
@@ -106,6 +111,18 @@ mod tests {
             Some(Key::Char('\\'))
         );
         assert_eq!(map_key(KEY_JIS_YEN, "¥", Modifiers { command: true, ..NONE }), None);
+    }
+
+    #[test]
+    fn us_backslash_key_follows_the_yen_setting() {
+        assert_eq!(map_key(KEY_ANSI_BACKSLASH, "\\", NONE), Some(Key::Yen));
+        assert_eq!(map_key(KEY_ANSI_BACKSLASH, "|", SHIFT), Some(Key::Char('|')));
+        assert_eq!(
+            map_key(KEY_ANSI_BACKSLASH, "«", Modifiers { option: true, ..NONE }),
+            Some(Key::Char('«'))
+        );
+        // JIS keyboards: the same key code types "]".
+        assert_eq!(map_key(KEY_ANSI_BACKSLASH, "]", NONE), Some(Key::Char(']')));
     }
 
     #[test]
