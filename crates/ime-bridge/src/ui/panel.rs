@@ -31,8 +31,8 @@ const HUD_SECONDS: f64 = 1.0;
 /// What the panel shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
-    Candidates { items: Vec<Item>, selected: usize, locale: Locale },
-    Prediction { items: Vec<Item>, selected: Option<usize>, locale: Locale },
+    Candidates { items: Vec<Item>, selected: usize, locale: Locale, font_size: CandidateFontSize },
+    Prediction { items: Vec<Item>, selected: Option<usize>, locale: Locale, font_size: CandidateFontSize },
     Hud { symbol: &'static str },
 }
 
@@ -68,10 +68,9 @@ define_class!(
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             // Work out the index first: the click handler redraws this view.
             let index = match self.ivars().content.borrow().as_ref() {
-                Some(Content::Candidates { items, selected, .. }) => {
+                Some(Content::Candidates { items, selected, font_size, .. }) => {
                     let page = layout::page(items.len(), *selected);
-                    let metrics = layout::Metrics::for_size(CandidateFontSize::Medium);
-                    metrics.candidate_row_at(point.y, page.len).map(|row| page.first + row)
+                    layout::Metrics::for_size(*font_size).candidate_row_at(point.y, page.len).map(|row| page.first + row)
                 }
                 _ => None,
             };
@@ -103,12 +102,13 @@ impl PanelView {
         let bounds = self.bounds();
         let content = self.ivars().content.borrow();
         let Some(content) = content.as_ref() else { return };
-        let metrics = layout::Metrics::for_size(CandidateFontSize::Medium);
         match content {
-            Content::Candidates { items, selected, locale } => {
+            Content::Candidates { items, selected, locale, font_size } => {
+                let metrics = layout::Metrics::for_size(*font_size);
                 draw_candidates(bounds, items, *selected, *locale, metrics);
             }
-            Content::Prediction { items, selected, locale } => {
+            Content::Prediction { items, selected, locale, font_size } => {
+                let metrics = layout::Metrics::for_size(*font_size);
                 draw_prediction(bounds, items, *selected, *locale, metrics);
             }
             Content::Hud { symbol } => draw_hud(bounds, symbol),
@@ -303,14 +303,17 @@ fn row_widths(items: &[Item], locale: Locale, metrics: layout::Metrics) -> Vec<f
 }
 
 fn content_size(content: &Content) -> (f64, f64) {
-    let metrics = layout::Metrics::for_size(CandidateFontSize::Medium);
     match content {
-        Content::Candidates { items, selected, locale } => {
+        Content::Candidates { items, selected, locale, font_size } => {
+            let metrics = layout::Metrics::for_size(*font_size);
             let page = layout::page(items.len(), *selected);
             let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics);
             metrics.candidate_size(&widths, layout::show_footer(items.len()))
         }
-        Content::Prediction { items, locale, .. } => metrics.prediction_size(&row_widths(items, *locale, metrics)),
+        Content::Prediction { items, locale, font_size, .. } => {
+            let metrics = layout::Metrics::for_size(*font_size);
+            metrics.prediction_size(&row_widths(items, *locale, metrics))
+        }
         Content::Hud { .. } => (layout::HUD_SIZE, layout::HUD_SIZE),
     }
 }

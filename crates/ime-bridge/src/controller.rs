@@ -223,6 +223,7 @@ impl Controller {
     }
 
     fn apply(&self, response: &Response, client: &AnyObject) {
+        let settings = self.ivars().settings.get();
         if let Some(text) = &response.commit {
             insert_text(client, text);
         }
@@ -232,21 +233,34 @@ impl Controller {
         if let Some(view) = &response.candidates {
             let anchor = caret_rect(client, response.preedit.focus_utf16());
             let items = view.items.iter().map(item).collect();
-            self.show_ui(Content::Candidates { items, selected: view.selected, locale: locale() }, anchor);
+            self.show_ui(
+                Content::Candidates {
+                    items,
+                    selected: view.selected,
+                    locale: locale(),
+                    font_size: settings.candidate_font_size,
+                },
+                anchor,
+            );
             ACTIVE.with(|a| *a.borrow_mut() = Some(Weak::new(self)));
         } else if let Some(view) = &response.predictions {
             // Predictions hang under the start of the composition.
             let anchor = caret_rect(client, 0);
             let items = view.items.iter().map(item).collect();
-            self.show_ui(Content::Prediction { items, selected: view.selected, locale: locale() }, anchor);
+            self.show_ui(
+                Content::Prediction {
+                    items,
+                    selected: view.selected,
+                    locale: locale(),
+                    font_size: settings.candidate_font_size,
+                },
+                anchor,
+            );
         } else {
             self.hide_ui();
         }
-        if response.commit.is_some() {
-            let settings = self.ivars().settings.get();
-            if settings.learning_enabled {
-                crate::save_history_soon();
-            }
+        if response.commit.is_some() && settings.learning_enabled {
+            crate::save_history_soon();
         }
         if let Some(mode) = response.mode_changed {
             let symbol = match mode {
