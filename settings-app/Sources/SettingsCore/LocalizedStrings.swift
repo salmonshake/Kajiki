@@ -89,6 +89,40 @@ public enum StringKey: String, CaseIterable, Sendable {
     case dictEmptyBody
     case dictEmptyAddButton
     case dictEmptyImportButton
+    case dictSearchEmpty
+    case dictDeleteSelectedButton
+    case dictEditButton
+    case dictDeleteButton
+    case dictEditorAddTitle
+    case dictEditorEditTitle
+    case dictEditorReadingLabel
+    case dictEditorReadingHelp
+    case dictEditorWordLabel
+    case dictEditorPosLabel
+    case dictEditorPosHelp
+    case dictEditorCancel
+    case dictEditorSave
+    case posNoun
+    case posPersonalName
+    case posPlaceName
+    case posProperNoun
+    case posAbbreviation
+    case dictErrorReadingEmpty
+    case dictErrorReadingTooLong
+    case dictErrorReadingInvalidChars
+    case dictErrorWordEmpty
+    case dictErrorWordTooLong
+    case dictErrorWordControlChars
+    case dictErrorDuplicate
+    case dictErrorLimitReached
+    case dictDeleteConfirmTitle
+    case dictDeleteConfirmMessage
+    case dictDeleteConfirmButton
+    case dictLoadErrorBanner
+    case dictOverwriteAlertTitle
+    case dictOverwriteAlertMessage
+    case dictOverwriteAlertConfirm
+    case dictSaveErrorTitle
 }
 
 public enum LocalizedStrings {
@@ -191,7 +225,41 @@ public enum LocalizedStrings {
         .dictEmptyTitle: "登録されている単語はありません",
         .dictEmptyBody: "よく使う固有名詞やメールアドレスなどを登録すると、よみから変換できるようになります。",
         .dictEmptyAddButton: "単語を追加…",
-        .dictEmptyImportButton: "macOS のユーザ辞書から読み込む…"
+        .dictEmptyImportButton: "macOS のユーザ辞書から読み込む…",
+        .dictSearchEmpty: "一致する単語が見つかりませんでした",
+        .dictDeleteSelectedButton: "選択を削除…",
+        .dictEditButton: "編集",
+        .dictDeleteButton: "削除",
+        .dictEditorAddTitle: "単語を追加",
+        .dictEditorEditTitle: "単語を編集",
+        .dictEditorReadingLabel: "よみ（ひらがな）",
+        .dictEditorReadingHelp: "全角ひらがなで入力します",
+        .dictEditorWordLabel: "単語",
+        .dictEditorPosLabel: "品詞",
+        .dictEditorPosHelp: "メールアドレスや定型文は「短縮よみ」にすると変換しやすくなります",
+        .dictEditorCancel: "キャンセル",
+        .dictEditorSave: "保存",
+        .posNoun: "名詞",
+        .posPersonalName: "人名",
+        .posPlaceName: "地名",
+        .posProperNoun: "固有名詞",
+        .posAbbreviation: "短縮よみ",
+        .dictErrorReadingEmpty: "よみを入力してください",
+        .dictErrorReadingTooLong: "よみは 64 文字以内で入力してください",
+        .dictErrorReadingInvalidChars: "よみに空白や制御文字は使えません",
+        .dictErrorWordEmpty: "単語を入力してください",
+        .dictErrorWordTooLong: "単語は 256 文字以内で入力してください",
+        .dictErrorWordControlChars: "単語に制御文字は使えません",
+        .dictErrorDuplicate: "同じよみと単語の組み合わせがすでに登録されています",
+        .dictErrorLimitReached: "登録できる単語の上限（10,000 件）に達しています",
+        .dictDeleteConfirmTitle: "選択した単語を削除しますか？",
+        .dictDeleteConfirmMessage: "この操作は取り消せません。",
+        .dictDeleteConfirmButton: "削除",
+        .dictLoadErrorBanner: "ユーザー辞書ファイルを読み込めませんでした。変更を保存すると、現在の内容で上書きされます。",
+        .dictOverwriteAlertTitle: "ユーザー辞書を上書きしますか？",
+        .dictOverwriteAlertMessage: "既存のユーザー辞書ファイルを読み込めなかったため、このまま保存すると元のファイルは上書きされます。",
+        .dictOverwriteAlertConfirm: "上書きして保存",
+        .dictSaveErrorTitle: "ユーザー辞書を保存できませんでした"
     ]
 
     public static let en: [StringKey: String] = [
@@ -284,6 +352,97 @@ public enum LocalizedStrings {
         .dictEmptyTitle: "No words registered",
         .dictEmptyBody: "Register frequently used proper nouns or email addresses to convert them from their readings.",
         .dictEmptyAddButton: "Add Word…",
-        .dictEmptyImportButton: "Import from macOS User Dictionary…"
+        .dictEmptyImportButton: "Import from macOS User Dictionary…",
+        .dictSearchEmpty: "No matching words found",
+        .dictDeleteSelectedButton: "Delete Selected…",
+        .dictEditButton: "Edit",
+        .dictDeleteButton: "Delete",
+        .dictEditorAddTitle: "Add Word",
+        .dictEditorEditTitle: "Edit Word",
+        .dictEditorReadingLabel: "Reading (Hiragana)",
+        .dictEditorReadingHelp: "Enter in full-width Hiragana.",
+        .dictEditorWordLabel: "Word",
+        .dictEditorPosLabel: "Part of Speech",
+        .dictEditorPosHelp: "Choose \"Abbreviation\" for email addresses or fixed phrases for easier conversion.",
+        .dictEditorCancel: "Cancel",
+        .dictEditorSave: "Save",
+        .posNoun: "Noun",
+        .posPersonalName: "Personal Name",
+        .posPlaceName: "Place Name",
+        .posProperNoun: "Proper Noun",
+        .posAbbreviation: "Abbreviation",
+        .dictErrorReadingEmpty: "Enter a reading.",
+        .dictErrorReadingTooLong: "Reading must be 64 characters or fewer.",
+        .dictErrorReadingInvalidChars: "Reading cannot contain spaces or control characters.",
+        .dictErrorWordEmpty: "Enter a word.",
+        .dictErrorWordTooLong: "Word must be 256 characters or fewer.",
+        .dictErrorWordControlChars: "Word cannot contain control characters.",
+        .dictErrorDuplicate: "An entry with the same reading and word already exists.",
+        .dictErrorLimitReached: "The maximum limit of 10,000 entries has been reached.",
+        .dictDeleteConfirmTitle: "Delete selected words?",
+        .dictDeleteConfirmMessage: "This action cannot be undone.",
+        .dictDeleteConfirmButton: "Delete",
+        .dictLoadErrorBanner: "Could not load the user dictionary file. Saving changes will overwrite it with the current contents.",
+        .dictOverwriteAlertTitle: "Overwrite user dictionary?",
+        .dictOverwriteAlertMessage: "The existing user dictionary file could not be loaded. Saving will overwrite the original file.",
+        .dictOverwriteAlertConfirm: "Overwrite & Save",
+        .dictSaveErrorTitle: "Could not save user dictionary"
     ]
+
+    public static func userPosText(_ pos: UserPos, language: ResolvedLanguage) -> String {
+        switch pos {
+        case .noun: return text(.posNoun, language: language)
+        case .personalName: return text(.posPersonalName, language: language)
+        case .placeName: return text(.posPlaceName, language: language)
+        case .properNoun: return text(.posProperNoun, language: language)
+        case .abbreviation: return text(.posAbbreviation, language: language)
+        }
+    }
+
+    public static func userDictValidationErrorText(
+        _ error: UserDictValidationError,
+        language: ResolvedLanguage
+    ) -> String {
+        switch error {
+        case .readingEmpty: return text(.dictErrorReadingEmpty, language: language)
+        case .readingTooLong: return text(.dictErrorReadingTooLong, language: language)
+        case .readingContainsInvalidCharacters: return text(.dictErrorReadingInvalidChars, language: language)
+        case .wordEmpty: return text(.dictErrorWordEmpty, language: language)
+        case .wordTooLong: return text(.dictErrorWordTooLong, language: language)
+        case .wordContainsControlCharacters: return text(.dictErrorWordControlChars, language: language)
+        case .duplicateEntry: return text(.dictErrorDuplicate, language: language)
+        case .entryLimitReached: return text(.dictErrorLimitReached, language: language)
+        }
+    }
+
+    public static func userDictCountText(
+        total: Int,
+        filtered: Int?,
+        language: ResolvedLanguage
+    ) -> String {
+        switch language {
+        case .ja:
+            if let filtered, filtered != total {
+                return "\(filtered) / \(total) 件"
+            }
+            return "全 \(total) 件"
+        case .en:
+            if let filtered, filtered != total {
+                return "\(filtered) of \(total) items"
+            }
+            return "\(total) items"
+        }
+    }
+
+    public static func userDictImportResultText(
+        _ result: UserDictionaryImportResult,
+        language: ResolvedLanguage
+    ) -> String {
+        switch language {
+        case .ja:
+            return "\(result.addedCount) 件を追加、\(result.skippedNonHiraganaCount) 件はひらがな以外のため対象外、\(result.skippedDuplicateCount) 件は登録済み"
+        case .en:
+            return "Added \(result.addedCount), skipped \(result.skippedNonHiraganaCount) non-Hiragana, \(result.skippedDuplicateCount) already registered"
+        }
+    }
 }
