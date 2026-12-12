@@ -29,8 +29,11 @@ do {
     expect(s.predictionMinChars == 1, "default predictionMinChars")
     expect(s.predictionCount == 5, "default predictionCount")
     expect(s.candidateFontSize == .medium, "default candidateFontSize")
+    expect(s.candidateLayout == .list, "default candidateLayout")
     expect(s.uiLanguage == .system, "default uiLanguage")
+    expect(s.inputModes == InputModes(), "default inputModes")
     expect(s.learningEnabled == true, "default learningEnabled")
+    expect(s.emojiCandidatesEnabled == true, "default emojiCandidatesEnabled")
     expect(s.resetHistorySeq == 0, "default resetHistorySeq")
 }
 
@@ -51,8 +54,11 @@ do {
         predictionMinChars: 3,
         predictionCount: 9,
         candidateFontSize: .large,
+        candidateLayout: .grid,
         uiLanguage: .en,
+        inputModes: InputModes(katakana: false, fullwidthRoman: true, halfwidthKatakana: false),
         learningEnabled: false,
+        emojiCandidatesEnabled: false,
         resetHistorySeq: 42
     )
     var notifiedCount = 0
@@ -154,4 +160,112 @@ do {
     }
 }
 
-print("SettingsCoreCheck: all 8 check groups passed")
+// 9. input_modes の部分指定と emoji_candidates_enabled / candidate_layout
+do {
+    let dir = makeTempDir("partial-new-keys")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let json = #"{"input_modes":{"halfwidth_katakana":false},"emoji_candidates_enabled":false,"candidate_layout":"grid"}"#.data(using: .utf8)!
+    try! json.write(to: dir.appendingPathComponent("settings.json"))
+    let doc = SettingsCore.load(from: dir)
+    expect(doc.settings.inputModes.katakana == true, "partial input_modes katakana")
+    expect(doc.settings.inputModes.fullwidthRoman == true, "partial input_modes fullwidthRoman")
+    expect(doc.settings.inputModes.halfwidthKatakana == false, "partial input_modes halfwidthKatakana")
+    expect(doc.settings.emojiCandidatesEnabled == false, "emoji_candidates_enabled false")
+    expect(doc.settings.candidateLayout == .grid, "candidate_layout grid")
+}
+
+// 10. ユーザー辞書の往復・未知キー保持・0600 パーミッション・通知
+do {
+    let dir = makeTempDir("user-dict-roundtrip")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let initial = SettingsCore.loadUserDictionary(from: dir)
+    expect(initial.error == nil, "missing user_dictionary.json has no error")
+    expect(initial.document.dictionary == UserDictionary(), "missing user_dictionary.json is empty")
+
+    let entries = [
+        UserDictEntry(reading: "めあど", word: "mail@example.com", pos: .abbreviation),
+        UserDictEntry(reading: "とうきょう", word: "東京", pos: .placeName),
+    ]
+    let doc = UserDictionaryDocument(
+        dictionary: UserDictionary(version: 1, entries: entries),
+        unknownFields: ["future_flag": .bool(true)]
+    )
+    var notifiedCount = 0
+    try! SettingsCore.saveUserDictionary(doc, to: dir) {
+        notifiedCount += 1
+    }
+    expect(notifiedCount == 1, "user dict notify called once")
+
+    let fileURL = dir.appendingPathComponent(SettingsCore.userDictionaryFileName)
+    let attrs = try! FileManager.default.attributesOfItem(atPath: fileURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+    expect(perms == 0o600, "user_dictionary.json permissions 0600")
+
+    let loaded = SettingsCore.loadUserDictionary(from: dir)
+    expect(loaded.error == nil, "valid user_dictionary.json has no error")
+    expect(loaded.document.dictionary.entries == entries, "user dict entries roundtrip")
+    expect(loaded.document.unknownFields["future_flag"] == .bool(true), "user dict unknown key preserved")
+}
+
+// 11. 壊れたユーザー辞書の読み込み失敗区別
+do {
+    let dir = makeTempDir("user-dict-broken")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try! "{ broken".data(using: .utf8)!.write(to: dir.appendingPathComponent(SettingsCore.userDictionaryFileName))
+    let loaded = SettingsCore.loadUserDictionary(from: dir)
+    expect(loaded.error == .invalidFormat, "broken user dict reports invalidFormat")
+    expect(loaded.document.dictionary.entries.isEmpty, "broken user dict falls back to empty")
+}
+
+// 12. ユーザー辞書の検証規則（境界値・重複・上限）
+do {
+    let existing = [UserDictEntry(reading: "よみ", word: "語", pos: .noun)]
+    expect(SettingsCore.validateUserDictEntry(reading: "", word: "語", existingEntries: existing) == .readingEmpty, "empty reading")
+    expect(SettingsCore.validateUserDictEntry(reading: String(repeating: "あ", count: 64), word: "語", existingEntries: existing) == nil, "64-char reading allowed")
+    expect(SettingsCore.validateUserDictEntry(reading: String(repeating: "あ", count: 65), word: "語", existingEntries: existing) == .readingTooLong, "65-char reading rejected")
+    expect(SettingsCore.validateUserDictEntry(reading: "あ い", word: "語", existingEntries: existing) == .readingContainsInvalidCharacters, "space in reading rejected")
+    expect(SettingsCore.validateUserDictEntry(reading: "あ\nい", word: "語", existingEntries: existing) == .readingContainsInvalidCharacters, "newline in reading rejected")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ", word: "", existingEntries: existing) == .wordEmpty, "empty word")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ2", word: String(repeating: "あ", count: 256), existingEntries: existing) == nil, "256-char word allowed")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ2", word: String(repeating: "あ", count: 257), existingEntries: existing) == .wordTooLong, "257-char word rejected")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ2", word: "スペース 入り", existingEntries: existing) == nil, "space in word allowed")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ2", word: "改\n行", existingEntries: existing) == .wordContainsControlCharacters, "control char in word rejected")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ", word: "語", existingEntries: existing) == .duplicateEntry, "duplicate rejected")
+    expect(SettingsCore.validateUserDictEntry(reading: "よみ", word: "語", existingEntries: existing, editingOriginal: existing[0]) == nil, "editing same entry allowed")
+
+    let fullEntries = (0..<UserDictionary.maxEntries).map {
+        UserDictEntry(reading: "よみ\($0)", word: "語\($0)", pos: .noun)
+    }
+    expect(SettingsCore.validateUserDictEntry(reading: "しんき", word: "新規", existingEntries: fullEntries) == .entryLimitReached, "limit reached rejected")
+}
+
+// 13. ひらがな判定と macOS ユーザ辞書取り込みの純粋関数
+do {
+    expect(SettingsCore.isHiraganaOnly("めあど"), "hiragana only")
+    expect(SettingsCore.isHiraganaOnly("らーめん"), "hiragana with prolonged mark")
+    expect(!SettingsCore.isHiraganaOnly(""), "empty not hiragana")
+    expect(!SettingsCore.isHiraganaOnly("カタカナ"), "katakana not hiragana")
+    expect(!SettingsCore.isHiraganaOnly("mail"), "ascii not hiragana")
+    expect(!SettingsCore.isHiraganaOnly("あ い"), "space not hiragana")
+
+    let existing = UserDictionary(entries: [
+        UserDictEntry(reading: "めあど", word: "old@example.com", pos: .noun),
+        UserDictEntry(reading: "じゅうしょ", word: "東京都", pos: .placeName),
+    ])
+    let replacements: [String: String] = [
+        "めあど": "old@example.com",
+        "てすと": "テスト",
+        "じゅうしょ": "大阪府",
+        "btw": "by the way",
+        "カタカナ": "片仮名",
+    ]
+    let imported = SettingsCore.importMacOSReplacements(replacements, into: existing)
+    expect(imported.addedCount == 2, "imported 2 entries")
+    expect(imported.skippedNonHiraganaCount == 2, "skipped 2 non-hiragana entries")
+    expect(imported.skippedDuplicateCount == 1, "skipped 1 duplicate entry")
+    expect(imported.dictionary.entries.contains(UserDictEntry(reading: "てすと", word: "テスト", pos: .abbreviation)), "imported entry uses abbreviation")
+    expect(imported.dictionary.entries.contains(UserDictEntry(reading: "じゅうしょ", word: "大阪府", pos: .abbreviation)), "same reading different word imported")
+}
+
+print("SettingsCoreCheck: all 13 check groups passed")
