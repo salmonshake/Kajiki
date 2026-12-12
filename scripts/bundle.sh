@@ -26,6 +26,9 @@ cp "$DIC" "$APP/Contents/Resources/remozc.dic"
 # (CC BY-SA 4.0): ship the attribution.
 cp data/tuning/ATTRIBUTION.md "$APP/Contents/Resources/ATTRIBUTION.md"
 swift scripts/make-icon.swift "$APP/Contents/Resources/icon.tiff"
+# The settings application, opened from the input menu ("ReMozc の設定…").
+scripts/build-settings-app.sh
+cp -R "$TARGET/dist/ReMozc 設定.app" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
