@@ -2,3 +2,5 @@
 *.dic
 /data/mozc/
 .DS_Store
+/data/backup/
+/data/corpus/
