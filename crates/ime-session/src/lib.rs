@@ -1,7 +1,7 @@
 //! Input session: the state machine between key events and the text client.
 //! It knows nothing about macOS; ime-bridge maps NSEvent to `Key` and applies `Response`.
 
-use ime_core::{Candidate, CandidateSource, Composer, Conversion, Engine};
+use ime_core::{Candidate, CandidateSource, Composer, Conversion, Engine, Settings, YenKey};
 
 /// A key event, already decoded by the bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,10 +20,10 @@ pub enum Key {
     Eisu,
     Kana,
     Tab,
+    /// The JIS `¥` key.
+    Yen,
 }
 
-const MIN_PREDICT_CHARS: usize = 1;
-const PREDICT_LIMIT: usize = 5;
 /// From this many typed chars, the conversion of the whole input comes first.
 const REALTIME_FIRST_CHARS: usize = 4;
 
@@ -94,6 +94,7 @@ pub struct Session<C: Converter> {
     mode: Mode,
     state: State,
     prediction: Option<PredictionView>,
+    settings: Settings,
 }
 
 enum State {
@@ -175,6 +176,32 @@ impl<C: Converter> Session<C> {
             mode: Mode::Hiragana,
             state: State::Empty,
             prediction: None,
+            settings: Settings::default(),
+        }
+    }
+
+    pub fn with_settings(converter: C, settings: Settings) -> Self {
+        Self {
+            converter,
+            mode: Mode::Hiragana,
+            state: State::Empty,
+            prediction: None,
+            settings: settings.normalized(),
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        let settings = settings.normalized();
+        self.settings = settings;
+        if let State::Composing(composer) = &mut self.state {
+            composer.set_config(settings.romaji());
+        }
+        if matches!(self.state, State::Composing(_)) {
+            self.update_prediction();
         }
     }
 
@@ -201,13 +228,24 @@ impl<C: Converter> Session<C> {
         }
 
         if self.mode == Mode::Direct {
+            if key == Key::Yen && self.settings.yen_key == YenKey::Backslash {
+                return self.respond(true, Some("\\".to_string()));
+            }
             return self.respond(false, None);
         }
 
+        let key = match key {
+            Key::Yen => Key::Char(self.settings.yen_key.as_char()),
+            other => other,
+        };
+
         match &mut self.state {
             State::Empty => match key {
+                Key::Space if !self.settings.space_halfwidth => {
+                    self.respond(true, Some("\u{3000}".to_string()))
+                }
                 Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
-                    let mut composer = Composer::new();
+                    let mut composer = Composer::with_config(self.settings.romaji());
                     composer.push(c);
                     self.state = State::Composing(composer);
                     self.update_prediction();
@@ -231,7 +269,9 @@ impl<C: Converter> Session<C> {
                 for seg in &converting.segments {
                     if let Some(cand) = seg.candidates.get(seg.selected) {
                         committed.push_str(&cand.surface);
-                        self.converter.learn(cand);
+                        if self.settings.learning_enabled {
+                            self.converter.learn(cand);
+                        }
                     }
                 }
                 Some(committed)
@@ -331,7 +371,9 @@ impl<C: Converter> Session<C> {
                     .and_then(|p| p.selected.and_then(|i| p.items.get(i)))
                     .cloned();
                 if let Some(cand) = picked {
-                    self.converter.learn(&cand);
+                    if self.settings.learning_enabled {
+                        self.converter.learn(&cand);
+                    }
                     self.state = State::Empty;
                     self.prediction = None;
                     self.respond(true, Some(cand.surface))
@@ -360,6 +402,10 @@ impl<C: Converter> Session<C> {
     }
 
     fn update_prediction(&mut self) {
+        if !self.settings.prediction_enabled {
+            self.prediction = None;
+            return;
+        }
         let State::Composing(composer) = &self.state else {
             self.prediction = None;
             return;
@@ -368,7 +414,7 @@ impl<C: Converter> Session<C> {
         // "き" + "s") would find nothing and make the panel blink per key.
         let finished = composer.peek_finished();
         let reading = finished.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        if reading.chars().count() < MIN_PREDICT_CHARS {
+        if reading.chars().count() < self.settings.prediction_min_chars {
             self.prediction = None;
             return;
         }
@@ -382,12 +428,13 @@ impl<C: Converter> Session<C> {
             .into_iter()
             .next()
             .filter(|c| c.surface != reading);
-        let completions = self.converter.predict(reading, PREDICT_LIMIT);
-        let mut items: Vec<Candidate> = Vec::with_capacity(PREDICT_LIMIT);
+        let limit = self.settings.prediction_count;
+        let completions = self.converter.predict(reading, limit);
+        let mut items: Vec<Candidate> = Vec::with_capacity(limit);
         let long = reading.chars().count() >= REALTIME_FIRST_CHARS;
         let (first, rest) = if long { (conversion, None) } else { (None, conversion) };
         for c in first.into_iter().chain(completions).chain(rest) {
-            if items.len() < PREDICT_LIMIT && !items.iter().any(|i| i.surface == c.surface) {
+            if items.len() < limit && !items.iter().any(|i| i.surface == c.surface) {
                 items.push(c);
             }
         }
@@ -465,7 +512,7 @@ impl<C: Converter> Session<C> {
                         conv.window_open = false;
                     }
                 } else if let State::Converting(conv) = &self.state {
-                    let mut composer = Composer::new();
+                    let mut composer = Composer::with_config(self.settings.romaji());
                     for seg in &conv.segments {
                         for c in seg.reading.chars() {
                             composer.push(c);
@@ -477,7 +524,7 @@ impl<C: Converter> Session<C> {
             }
             Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
                 let commit = self.commit_all();
-                let mut composer = Composer::new();
+                let mut composer = Composer::with_config(self.settings.romaji());
                 composer.push(c);
                 self.state = State::Composing(composer);
                 self.respond(true, commit)

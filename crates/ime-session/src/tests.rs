@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use ime_core::{Punctuation, SlashKey};
+
 use super::*;
 
 pub(crate) struct Fake {
@@ -707,4 +709,259 @@ fn long_input_shows_its_conversion() {
     assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者に乗る"]);
     let resp = press(&mut s, &[Key::Tab, Key::Enter]);
     assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+}
+
+fn many_predictions_fake() -> Fake {
+    let mut c = fake();
+    c.pred.insert(
+        "きし".to_string(),
+        (0..12).map(|i| format!("候補{i}")).collect(),
+    );
+    c
+}
+
+#[test]
+fn punctuation_and_slash_settings_apply() {
+    let settings = Settings {
+        punctuation: Punctuation::CommaPeriod,
+        slash_key: SlashKey::Slash,
+        ..Settings::default()
+    };
+    let mut s = Session::with_settings(fake(), settings);
+    let resp = type_str(&mut s, ",./");
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "，．／");
+    assert_eq!(s.settings(), settings);
+}
+
+#[test]
+fn punctuation_and_slash_can_change_while_composing() {
+    let mut s = Session::new(fake());
+    let resp = type_str(&mut s, ",");
+    assert_eq!(resp.preedit.text(), "、");
+
+    s.set_settings(Settings {
+        punctuation: Punctuation::CommaPeriod,
+        slash_key: SlashKey::Slash,
+        ..Settings::default()
+    });
+    let resp = type_str(&mut s, "./");
+    assert_eq!(resp.preedit.text(), "、．／");
+}
+
+#[test]
+fn yen_key_in_direct_mode() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            yen_key: YenKey::Yen,
+            ..Settings::default()
+        },
+    );
+    s.mode = Mode::Direct;
+    let resp = s.handle(Key::Yen);
+    assert!(!resp.handled);
+    assert_eq!(resp.commit, None);
+
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            yen_key: YenKey::Backslash,
+            ..Settings::default()
+        },
+    );
+    s.mode = Mode::Direct;
+    let resp = s.handle(Key::Yen);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("\\".to_string()));
+}
+
+#[test]
+fn yen_key_in_hiragana_mode() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            yen_key: YenKey::Yen,
+            ..Settings::default()
+        },
+    );
+    let resp = s.handle(Key::Yen);
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "¥");
+
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            yen_key: YenKey::Backslash,
+            ..Settings::default()
+        },
+    );
+    let resp = s.handle(Key::Yen);
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "\\");
+}
+
+#[test]
+fn space_halfwidth_setting() {
+    // The default passes Space to the client when nothing is being typed.
+    let mut s = Session::new(fake());
+    let resp = s.handle(Key::Space);
+    assert!(!resp.handled);
+
+    let settings = Settings {
+        space_halfwidth: false,
+        ..Settings::default()
+    };
+    let mut s = Session::with_settings(fake(), settings);
+    let resp = s.handle(Key::Space);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("\u{3000}".to_string()));
+    assert!(resp.preedit.is_empty());
+
+    s.mode = Mode::Direct;
+    let resp = s.handle(Key::Space);
+    assert!(!resp.handled);
+
+    // While composing, Space still starts the conversion.
+    let mut s = Session::with_settings(fake(), settings);
+    type_str(&mut s, "kisha");
+    let resp = s.handle(Key::Space);
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text(), "記者");
+    assert!(resp.candidates.is_some());
+}
+
+#[test]
+fn prediction_disabled_suppresses_predictions() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            prediction_enabled: false,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "kishi");
+    assert!(resp.predictions.is_none());
+    assert_eq!(resp.preedit.text(), "きし");
+
+    // Turning it off while composing clears the visible predictions.
+    let mut s = Session::new(fake());
+    let resp = type_str(&mut s, "kishi");
+    assert!(resp.predictions.is_some());
+    s.set_settings(Settings {
+        prediction_enabled: false,
+        ..Settings::default()
+    });
+    let resp = s.handle(Key::Tab);
+    assert!(resp.handled);
+    assert!(resp.predictions.is_none());
+}
+
+#[test]
+fn prediction_min_chars_setting() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            prediction_min_chars: 2,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "ki");
+    assert!(resp.predictions.is_none());
+    let resp = type_str(&mut s, "shi");
+    assert!(resp.predictions.is_some());
+
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            prediction_min_chars: 3,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "kishi");
+    assert!(resp.predictions.is_none());
+    let resp = type_str(&mut s, "xya");
+    let pred = resp.predictions.expect("predictions should appear at 3 chars");
+    assert_eq!(resp.preedit.text(), "きしゃ");
+    let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["記者会見", "記者"]);
+}
+
+#[test]
+fn prediction_count_setting_limits_items() {
+    let mut s = Session::with_settings(
+        many_predictions_fake(),
+        Settings {
+            prediction_count: 3,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "kishi");
+    let pred = resp.predictions.expect("predictions should appear");
+    let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["候補0", "候補1", "候補2"]);
+
+    s.set_settings(Settings {
+        prediction_count: 9,
+        ..Settings::default()
+    });
+    let resp = s.handle(Key::Tab);
+    let pred = resp.predictions.expect("predictions should be recomputed");
+    assert_eq!(pred.items.len(), 9);
+    let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(
+        surfaces,
+        vec![
+            "候補0", "候補1", "候補2", "候補3", "候補4", "候補5", "候補6", "候補7", "候補8"
+        ]
+    );
+}
+
+#[test]
+fn learning_disabled_does_not_learn_conversions() {
+    let settings = Settings {
+        learning_enabled: false,
+        ..Settings::default()
+    };
+
+    // Enter in conversion.
+    let mut s = Session::with_settings(fake(), settings);
+    type_str(&mut s, "kishaninoru");
+    s.handle(Key::Space);
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+
+    // Selecting a candidate with a digit.
+    let mut s = Session::with_settings(fake(), settings);
+    type_str(&mut s, "kisha");
+    let resp = press(&mut s, &[Key::Space]);
+    let view = resp.candidates.expect("the candidate window still opens");
+    assert_eq!(view.items[0].surface, "記者");
+    let resp = press(&mut s, &[Key::Space, Key::Char('3')]);
+    assert_eq!(resp.commit, Some("帰社".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+
+    // commit_all.
+    let mut s = Session::with_settings(fake(), settings);
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+    assert_eq!(s.commit_all(), Some("記者".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+}
+
+#[test]
+fn learning_disabled_does_not_learn_predictions() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            learning_enabled: false,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "kishi");
+    assert!(resp.predictions.is_some());
+    let resp = press(&mut s, &[Key::Tab, Key::Enter]);
+    assert_eq!(resp.commit, Some("記者会見".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
 }
