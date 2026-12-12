@@ -13,6 +13,8 @@ pub const KEY_JIS_YEN: u16 = 93;
 pub const KEY_ANSI_BACKSLASH: u16 = 42;
 pub const KEY_EISU: u16 = 102;
 pub const KEY_KANA: u16 = 104;
+pub const KEY_PAGE_UP: u16 = 116;
+pub const KEY_PAGE_DOWN: u16 = 121;
 pub const KEY_LEFT: u16 = 123;
 pub const KEY_RIGHT: u16 = 124;
 pub const KEY_DOWN: u16 = 125;
@@ -47,6 +49,8 @@ pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> 
         KEY_RIGHT => Key::Right,
         KEY_DOWN => Key::Down,
         KEY_UP => Key::Up,
+        KEY_PAGE_UP => Key::PageUp,
+        KEY_PAGE_DOWN => Key::PageDown,
         KEY_TAB => Key::Tab,
         KEY_JIS_YEN if !mods.shift && !mods.option => Key::Yen,
         // The US "\" key follows the yen-key setting too (only when it types "\",
@@ -99,6 +103,8 @@ mod tests {
         assert_eq!(map_key(KEY_UP, "\u{F700}", NONE), Some(Key::Up));
         assert_eq!(map_key(KEY_TAB, "\t", NONE), Some(Key::Tab));
         assert_eq!(map_key(KEY_DOWN, "\u{F701}", NONE), Some(Key::Down));
+        assert_eq!(map_key(KEY_PAGE_UP, "\u{F72C}", NONE), Some(Key::PageUp));
+        assert_eq!(map_key(KEY_PAGE_DOWN, "\u{F72D}", NONE), Some(Key::PageDown));
     }
 
     #[test]
