@@ -11,6 +11,7 @@ pub mod engine;
 pub mod history;
 pub mod kana;
 pub mod lattice;
+pub mod lex_search;
 pub mod reading;
 pub mod rewriter;
 pub mod romaji;

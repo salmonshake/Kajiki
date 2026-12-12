@@ -940,6 +940,75 @@ impl FastLattice {
     }
 }
 
+/// Per-conversion decoded-surface cache for lattice nodes so each node's surface
+/// is decoded at most once across all N-best paths.
+#[derive(Default)]
+pub(crate) struct NodeSurfCache {
+    arena: String,
+    ranges: Vec<(u32, u32, u32)>,
+    homophone_ranges: Vec<(u32, u32, u32)>,
+    stamp: u32,
+}
+
+impl NodeSurfCache {
+    pub fn reset(&mut self, node_count: usize, homophone_count: usize) {
+        self.arena.clear();
+        if self.ranges.len() < node_count {
+            self.ranges.resize(node_count, (0, 0, 0));
+        }
+        if self.homophone_ranges.len() < homophone_count {
+            self.homophone_ranges.resize(homophone_count, (0, 0, 0));
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.ranges.fill((0, 0, 0));
+            self.homophone_ranges.fill((0, 0, 0));
+            self.stamp = 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_or_decode(
+        &mut self,
+        dict: &Dictionary,
+        lattice: &FastLattice,
+        reading: &str,
+        node_idx: u32,
+        node: FastNode,
+    ) -> &str {
+        let entry = if node_idx & HOMOPHONE_BIT == 0 {
+            self.ranges[node_idx as usize]
+        } else {
+            self.homophone_ranges[(node_idx & !HOMOPHONE_BIT) as usize]
+        };
+        if entry.0 == self.stamp {
+            return &self.arena[entry.1 as usize..entry.2 as usize];
+        }
+        self.decode_cold(dict, lattice, reading, node_idx, node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_cold(
+        &mut self,
+        dict: &Dictionary,
+        lattice: &FastLattice,
+        reading: &str,
+        node_idx: u32,
+        node: FastNode,
+    ) -> &str {
+        let start = self.arena.len() as u32;
+        lattice.push_node_surface(dict, reading, node, &mut self.arena);
+        let end = self.arena.len() as u32;
+        if node_idx & HOMOPHONE_BIT == 0 {
+            self.ranges[node_idx as usize] = (self.stamp, start, end);
+        } else {
+            self.homophone_ranges[(node_idx & !HOMOPHONE_BIT) as usize] = (self.stamp, start, end);
+        }
+        &self.arena[start as usize..end as usize]
+    }
+}
+
 #[inline]
 fn unknown_script(c: char) -> u8 {
     if crate::kana::is_katakana(c) {
