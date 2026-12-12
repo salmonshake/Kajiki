@@ -52,5 +52,8 @@ scripts/install.sh            # 取り除くときは scripts/install.sh --remov
 
 コードは BSD-3-Clause。Mozc の辞書データは Mozc のライセンス（`src/data/dictionary_oss/README.txt`）に従う。リポジトリには Mozc のデータを含めない。
 
-変換の補正表（`data/tuning/`）は [Tatoeba](https://tatoeba.org/) の日本語の例文（CC-BY 2.0 FR）から作った統計で、
-補正表を組み込んだ辞書（ReMozc.app に入るもの）を配布するときは Tatoeba の帰属表示が要る。出典と作り直し方は `data/tuning/ATTRIBUTION.md`。
+変換の補正表（`data/tuning/`）は統計だけで、本文は含まない。語と連接の補正（`word_deltas.tsv`・`conn_deltas.tsv`）は
+[Tatoeba](https://tatoeba.org/) の日本語の例文（CC-BY 2.0 FR）から、内容語の組み合わせ（`lex_bigrams.tsv`）は Tatoeba と
+[Wikipedia 日本語版](https://ja.wikipedia.org/)（CC BY-SA 4.0）から作った。`lex_bigrams.tsv` と、それを組み込んだ辞書
+（ReMozc.app に入るもの）は CC BY-SA 4.0 で、配布するときは両方の帰属表示と同じ条件での提供が要る。コードは BSD-3-Clause のまま。
+出典と作り直し方は `data/tuning/ATTRIBUTION.md`（ReMozc.app にも同梱する）。

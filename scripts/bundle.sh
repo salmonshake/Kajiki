@@ -22,8 +22,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$TARGET/release/ime-bridge" "$APP/Contents/MacOS/"
 cp "$DIC" "$APP/Contents/Resources/remozc.dic"
-# The dictionary carries statistics from Tatoeba (CC-BY 2.0 FR): ship the attribution.
-cp data/tuning/ATTRIBUTION.md "$APP/Contents/Resources/ATTRIBUTION-tatoeba.md"
+# The dictionary carries statistics from Tatoeba (CC-BY 2.0 FR) and Wikipedia
+# (CC BY-SA 4.0): ship the attribution.
+cp data/tuning/ATTRIBUTION.md "$APP/Contents/Resources/ATTRIBUTION.md"
 swift scripts/make-icon.swift "$APP/Contents/Resources/icon.tiff"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

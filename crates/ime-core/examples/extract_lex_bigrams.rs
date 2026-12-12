@@ -28,7 +28,7 @@ use rustc_hash::FxHashMap;
 const USAGE: &str = "usage: extract_lex_bigrams <dict> [<train.tsv>] --out <path> \
     [--input <path[:weight[:max_lines]]>]... [--min-count 3] [--min-pmi 1.0] [--k0 5.0] \
     [--pmi-scale 220.0] [--max-bonus 1200] [--max-entries 80000] [--min-margin 0] \
-    [--chunk-size 32768]";
+    [--chunk-size 32768] [--skip-suru]";
 
 #[derive(Debug, Clone)]
 struct InputSpec {
@@ -49,6 +49,8 @@ struct Options {
     max_entries: usize,
     min_margin: i32,
     chunk_size: usize,
+    /// Drop `noun -> する` pairs (verb stems し/す/さ/せ/しよ/する).
+    skip_suru: bool,
 }
 
 fn parse_input_weight(raw: &str) -> Result<f64, String> {
@@ -106,6 +108,7 @@ where
     let mut max_entries = 80000usize;
     let mut min_margin = 0i32;
     let mut chunk_size = 32768usize;
+    let mut skip_suru = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -143,6 +146,7 @@ where
                     .ok_or("--chunk-size requires a value")?
                     .parse()?
             }
+            "--skip-suru" => skip_suru = true,
             s if s.starts_with("--") => return Err(format!("unknown option: {s}").into()),
             _ => positional.push(arg),
         }
@@ -184,7 +188,13 @@ where
         max_entries,
         min_margin,
         chunk_size,
+        skip_suru,
     })
+}
+
+/// Verb stems of the light verb する as `lex_stem` produces them.
+fn is_suru_stem(stem: &str) -> bool {
+    matches!(stem, "し" | "す" | "さ" | "せ" | "しよ" | "する")
 }
 
 fn is_tanaka_archaic_stem(stem: &str) -> bool {
@@ -841,6 +851,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let id2 = (key & 0xFFFF_FFFF) as u32;
         let (t1, s1) = &acc.interner.stems[id1 as usize];
         let (t2, s2) = &acc.interner.stems[id2 as usize];
+        // Pairs with the light verb する favour whichever noun is common in the
+        // corpus (変身する over 返信する) without saying anything about context.
+        if opts.skip_suru && *t2 == LEX_TAG_VERB && is_suru_stem(s2) {
+            continue;
+        }
 
         let w_xy = f64::from(count.weighted);
         let w_x = acc.c_uni.get(id1 as usize).copied().unwrap_or(0.0);
