@@ -496,7 +496,6 @@ impl Engine {
             &self.dict,
             reading,
             &self.lattice_opts,
-            &history,
             &mut scratch.kana2_cache,
             self.config.nbest_paths,
         );
@@ -833,7 +832,7 @@ impl Engine {
 
     fn convert_parallel(&self, reading: &str) -> Conversion {
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
-        let lattice = FastLattice::build_parallel(&self.dict, reading, &self.lattice_opts, &history);
+        let lattice = FastLattice::build_parallel(&self.dict, reading, &self.lattice_opts);
         let whole = Span {
             begin: 0,
             end: lattice.len(),
@@ -2316,6 +2315,29 @@ mod tests {
         // The word-level entry also lowers the lattice cost in other sentences.
         let other = e.convert("きょうはいいてんきです");
         assert_eq!(other.candidates[0].surface, "京はいい天気です");
+    }
+
+    #[test]
+    fn learned_words_do_not_resegment_other_text() {
+        let e = engine();
+        let reading = "きょうはいいてんきです";
+        let before = e.convert(reading).candidates[0].surface.clone();
+
+        let mut first = Candidate::new("した", "した", 0, CandidateSource::Conversion);
+        first.words = vec![
+            ("し".to_string(), "し".to_string()),
+            ("た".to_string(), "た".to_string()),
+        ];
+        e.learn(&first);
+
+        let mut second = Candidate::new("きが", "きが", 0, CandidateSource::Conversion);
+        second.words = vec![
+            ("き".to_string(), "来".to_string()),
+            ("が".to_string(), "が".to_string()),
+        ];
+        e.learn(&second);
+
+        assert_eq!(e.convert(reading).candidates[0].surface, before);
     }
 
     #[test]

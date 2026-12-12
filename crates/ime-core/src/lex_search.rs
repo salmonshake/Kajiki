@@ -1127,7 +1127,6 @@ impl LexTrainWorkspace {
             dict,
             reading,
             lattice_opts,
-            &empty_history,
             &mut self.kana2_cache,
             usize::MAX,
         );
@@ -1440,17 +1439,16 @@ mod tests {
     fn build_lattice(
         dict: &Dictionary,
         reading: &str,
-        history: &UserHistory,
         parallel: bool,
     ) -> FastLattice {
         let o = opts(dict);
         if parallel {
-            FastLattice::build_parallel(dict, reading, &o, history)
+            FastLattice::build_parallel(dict, reading, &o)
         } else {
             let mut lattice = FastLattice::default();
             let mut kana = Kana2Cache::default();
             kana.prepare(0);
-            lattice.build(dict, reading, &o, history, &mut kana, usize::MAX);
+            lattice.build(dict, reading, &o, &mut kana, usize::MAX);
             lattice
         }
     }
@@ -1738,7 +1736,7 @@ mod tests {
         let lex_tags = lex_tags_for(&dict);
         let reading = "あめひどくふる";
         let history = UserHistory::default();
-        let lattice = build_lattice(&dict, reading, &history, false);
+        let lattice = build_lattice(&dict, reading, false);
         let whole = Span {
             begin: 0,
             end: lattice.len(),
@@ -1828,8 +1826,8 @@ mod tests {
                 .collect()
         };
 
-        let seq_lattice = build_lattice(&dict, reading, &history, false);
-        let par_lattice = build_lattice(&dict, reading, &history, true);
+        let seq_lattice = build_lattice(&dict, reading, false);
+        let par_lattice = build_lattice(&dict, reading, true);
         assert_eq!(run(&seq_lattice), run(&par_lattice));
     }
 
@@ -1839,7 +1837,7 @@ mod tests {
         let dict = make_dict(
             vec![
                 e("あめ", 1, 1, 1000, "雨"),
-                e("あめ", 1, 1, 2000, "飴"),
+                e("あめ", 1, 1, 500, "飴"),
                 e("ふる", 3, 3, 1000, "降る"),
                 e("ふる", 3, 3, 2500, "振る"),
             ],
@@ -1855,7 +1853,7 @@ mod tests {
         let mut history = UserHistory::default();
         history.record("あめ", "飴");
 
-        let lattice = build_lattice(&dict, reading, &history, false);
+        let lattice = build_lattice(&dict, reading, false);
         let whole = Span {
             begin: 0,
             end: lattice.len(),
@@ -1909,7 +1907,7 @@ mod tests {
         let lex_tags2 = lex_tags_for(&dict2);
         let mut history2 = UserHistory::default();
         history2.record("ふる", "降る");
-        let lattice2 = build_lattice(&dict2, reading, &history2, false);
+        let lattice2 = build_lattice(&dict2, reading, false);
         let whole2 = Span {
             begin: 0,
             end: lattice2.len(),

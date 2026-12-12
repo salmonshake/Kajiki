@@ -6,8 +6,6 @@
 use ime_dict::{Dictionary, Kana2Cache};
 use rayon::prelude::*;
 
-use crate::history::UserHistory;
-
 const FAST_NODE_UNKNOWN: u32 = 1 << 31;
 const FAST_NODE_NUMBER: u32 = (1 << 31) | (1 << 30);
 /// High bit marking a node index that refers to a homophone in `FastLattice::homophones`
@@ -89,7 +87,6 @@ pub(crate) struct FastLattice {
     /// `whole_segment_lookup` avoids repeating FST traversals.
     prefix_groups: Vec<(u16, u16, u32)>,
     prefix_group_offsets: Vec<u32>,
-    scratch_surface: String,
     max_pos: usize,
 }
 
@@ -321,7 +318,6 @@ impl FastLattice {
         dict: &Dictionary,
         reading: &str,
         opts: &LatticeOptions,
-        history: &UserHistory,
         kana2_cache: &mut Kana2Cache,
         max_homophones: usize,
     ) {
@@ -354,7 +350,6 @@ impl FastLattice {
             .max(opts.number_id as usize + 1);
 
         let apply_penalties = opts.boundary_penalties && dict.has_penalties();
-        let has_history = !history.is_empty();
         let hom_cap = max_homophones.max(1) as u32;
 
         for begin in 0..len {
@@ -430,7 +425,7 @@ impl FastLattice {
                 self.local_tail.clear();
                 let start_idx = first as usize;
                 if start_idx < entries.len() {
-                    if !has_history && !add_prefix && !add_suffix {
+                    if !add_prefix && !add_suffix {
                         entries.for_each_in_group(start_idx, |pair_idx, cost, tail| {
                             if check_reading && ((tail >> 29) & 0x3) == 1 {
                                 if check_single {
@@ -537,13 +532,6 @@ impl FastLattice {
                                 } else {
                                     0
                                 };
-                                let adj = if has_history {
-                                    self.scratch_surface.clear();
-                                    dict.push_entry_surface(key, tail, &mut self.scratch_surface);
-                                    history.cost_adjustment(key, &self.scratch_surface)
-                                } else {
-                                    0
-                                };
                                 let mut bpen = 0;
                                 if add_prefix {
                                     bpen += dict.prefix_penalty(rep_node.lid);
@@ -551,9 +539,9 @@ impl FastLattice {
                                 if add_suffix {
                                     bpen += dict.suffix_penalty(rep_node.rid);
                                 }
-                                let need_order = has_history || is_num;
+                                let need_order = is_num;
                                 if need_order || self.local_tail[local_rep].1 < hom_cap {
-                                    let wcost = i32::from(cost) + penalty + adj + bpen;
+                                    let wcost = i32::from(cost) + penalty + bpen;
                                     self.push_homophone_ordered(
                                         local_rep,
                                         rep_idx,
@@ -579,13 +567,6 @@ impl FastLattice {
                                 } else {
                                     0
                                 };
-                                let adj = if has_history {
-                                    self.scratch_surface.clear();
-                                    dict.push_entry_surface(key, tail, &mut self.scratch_surface);
-                                    history.cost_adjustment(key, &self.scratch_surface)
-                                } else {
-                                    0
-                                };
                                 let mut bpen = 0;
                                 if add_prefix {
                                     bpen += dict.prefix_penalty(lid);
@@ -593,7 +574,7 @@ impl FastLattice {
                                 if add_suffix {
                                     bpen += dict.suffix_penalty(rid);
                                 }
-                                let wcost = i32::from(cost) + penalty + adj + bpen;
+                                let wcost = i32::from(cost) + penalty + bpen;
                                 let local_rep = self.nodes.len() - before;
                                 self.nodes.push(FastNode {
                                     begin: begin as u16,
@@ -644,13 +625,7 @@ impl FastLattice {
             }
 
             if !has_single {
-                let single_str = &reading[self.offsets[begin]..self.offsets[single_end]];
-                let adj = if has_history {
-                    history.cost_adjustment(single_str, single_str)
-                } else {
-                    0
-                };
-                let mut wcost = opts.unknown_cost + adj;
+                let mut wcost = opts.unknown_cost;
                 if add_prefix {
                     wcost += dict.prefix_penalty(opts.unknown_id);
                 }
@@ -681,7 +656,6 @@ impl FastLattice {
         dict: &Dictionary,
         reading: &str,
         opts: &LatticeOptions,
-        history: &UserHistory,
     ) -> Self {
         let mut chars = Vec::new();
         let mut offsets = Vec::new();
@@ -692,14 +666,12 @@ impl FastLattice {
         offsets.push(reading.len());
         let len = chars.len();
         let apply_penalties = opts.boundary_penalties && dict.has_penalties();
-        let has_history = !history.is_empty();
 
         let per_pos: Vec<Vec<FastNode>> = (0..len)
             .into_par_iter()
             .with_min_len(4)
             .map(|begin| {
                 let mut out = Vec::new();
-                let mut scratch_surface = String::new();
                 let ch = chars[begin];
                 if ch.is_ascii_digit() {
                     if begin == 0 || !chars[begin - 1].is_ascii_digit() {
@@ -746,14 +718,7 @@ impl FastLattice {
                         } else {
                             0
                         };
-                        let adj = if has_history {
-                            scratch_surface.clear();
-                            dict.push_entry_surface(key, entry.tail, &mut scratch_surface);
-                            history.cost_adjustment(key, &scratch_surface)
-                        } else {
-                            0
-                        };
-                        let mut wcost = i32::from(entry.cost) + penalty + adj;
+                        let mut wcost = i32::from(entry.cost) + penalty;
                         if apply_penalties {
                             if begin == 0 {
                                 wcost += dict.prefix_penalty(entry.lid);
@@ -807,17 +772,11 @@ impl FastLattice {
                 }
 
                 let single_end = begin + 1;
-                let single_str = &reading[offsets[begin]..offsets[single_end]];
                 let exists = out
                     .iter()
                     .any(|n| n.end as usize == single_end && n.is_reading_surface());
                 if !exists {
-                    let adj = if has_history {
-                        history.cost_adjustment(single_str, single_str)
-                    } else {
-                        0
-                    };
-                    let mut wcost = opts.unknown_cost + adj;
+                    let mut wcost = opts.unknown_cost;
                     if apply_penalties {
                         if begin == 0 {
                             wcost += dict.prefix_penalty(opts.unknown_id);
@@ -875,7 +834,6 @@ impl FastLattice {
             end_runs: Vec::new(),
             prefix_groups: Vec::new(),
             prefix_group_offsets: Vec::new(),
-            scratch_surface: String::new(),
             max_pos,
         };
         fl.finalize_end_csr(len);
@@ -1039,7 +997,7 @@ pub struct Node {
     pub end: usize,
     pub lid: u16,
     pub rid: u16,
-    /// Word cost, including learning adjustments.
+    /// Word cost.
     pub wcost: i32,
     pub surface: String,
     pub source: NodeSource,

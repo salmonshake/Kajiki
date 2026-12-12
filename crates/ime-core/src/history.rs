@@ -74,14 +74,6 @@ impl UserHistory {
         self.entries.get(&make_key(reading, surface)).copied()
     }
 
-    /// ラティスの単語コストに足す値。履歴が無ければ 0。あれば -(1000 + 500 * min(count, 6))。
-    pub fn cost_adjustment(&self, reading: &str, surface: &str) -> i32 {
-        match self.get(reading, surface) {
-            None => 0,
-            Some(entry) => -(1000 + 500 * (entry.count.min(6) as i32)),
-        }
-    }
-
     /// 候補を並べ替える（安定）: 履歴のある候補（キーは各候補の reading と surface）を先頭に集め、last_used の大きい順に並べる。
     /// 履歴の無い候補は元の相対順のまま後ろに続く。
     pub fn rerank(&self, candidates: &mut Vec<Candidate>) {
@@ -239,18 +231,6 @@ mod tests {
         h.record("", "京");
         h.record("きょう", "");
         assert!(h.is_empty());
-    }
-
-    #[test]
-    fn cost_adjustment_values() {
-        let mut h = UserHistory::new();
-        assert_eq!(h.cost_adjustment("きょう", "京"), 0);
-        h.record("きょう", "京");
-        assert_eq!(h.cost_adjustment("きょう", "京"), -1500);
-        for _ in 0..9 {
-            h.record("きょう", "京");
-        }
-        assert_eq!(h.cost_adjustment("きょう", "京"), -4000);
     }
 
     #[test]
