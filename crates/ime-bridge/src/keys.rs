@@ -8,6 +8,7 @@ pub const KEY_SPACE: u16 = 49;
 pub const KEY_DELETE: u16 = 51;
 pub const KEY_ESCAPE: u16 = 53;
 pub const KEY_ENTER: u16 = 76;
+pub const KEY_JIS_YEN: u16 = 93;
 pub const KEY_EISU: u16 = 102;
 pub const KEY_KANA: u16 = 104;
 pub const KEY_LEFT: u16 = 123;
@@ -45,6 +46,7 @@ pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> 
         KEY_DOWN => Key::Down,
         KEY_UP => Key::Up,
         KEY_TAB => Key::Tab,
+        KEY_JIS_YEN if !mods.shift && !mods.option => Key::Yen,
         _ => {
             let mut chars = characters.chars();
             let c = chars.next()?;
@@ -92,6 +94,18 @@ mod tests {
         assert_eq!(map_key(KEY_UP, "\u{F700}", NONE), Some(Key::Up));
         assert_eq!(map_key(KEY_TAB, "\t", NONE), Some(Key::Tab));
         assert_eq!(map_key(KEY_DOWN, "\u{F701}", NONE), Some(Key::Down));
+    }
+
+    #[test]
+    fn jis_yen_key() {
+        assert_eq!(map_key(KEY_JIS_YEN, "¥", NONE), Some(Key::Yen));
+        assert_eq!(map_key(KEY_JIS_YEN, "\\", NONE), Some(Key::Yen));
+        assert_eq!(map_key(KEY_JIS_YEN, "|", SHIFT), Some(Key::Char('|')));
+        assert_eq!(
+            map_key(KEY_JIS_YEN, "\\", Modifiers { option: true, ..NONE }),
+            Some(Key::Char('\\'))
+        );
+        assert_eq!(map_key(KEY_JIS_YEN, "¥", Modifiers { command: true, ..NONE }), None);
     }
 
     #[test]
