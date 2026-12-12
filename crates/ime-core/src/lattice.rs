@@ -6,8 +6,13 @@
 use ime_dict::{Dictionary, Kana2Cache};
 use rayon::prelude::*;
 
+use crate::user_dict::{ResolvedUserDict, UserPos};
+
 const FAST_NODE_UNKNOWN: u32 = 1 << 31;
 const FAST_NODE_NUMBER: u32 = (1 << 31) | (1 << 30);
+const FAST_NODE_USER_TAG: u32 = (1 << 31) | (1 << 29);
+const FAST_NODE_USER_MASK: u32 = 0xE000_0000;
+const FAST_NODE_USER_IDX_MASK: u32 = 0x1FFF_FFFF;
 /// High bit marking a node index that refers to a homophone in `FastLattice::homophones`
 /// rather than a primary representative in `FastLattice::nodes`.
 pub(crate) const HOMOPHONE_BIT: u32 = 1 << 31;
@@ -32,6 +37,8 @@ pub(crate) struct FastNode {
     /// Bit 31 == 0: dictionary entry tail (bits 0..31).
     /// `FAST_NODE_UNKNOWN`: fallback unknown node (surface = reading slice).
     /// `FAST_NODE_NUMBER`: digit-run node (surface = reading slice).
+    /// `FAST_NODE_USER_TAG | idx`: user dictionary node (surface in
+    /// `FastLattice::user_surfaces[idx]`).
     pub source_tail: u32,
 }
 
@@ -44,6 +51,16 @@ impl FastNode {
     #[inline]
     pub fn is_number(self) -> bool {
         self.source_tail == FAST_NODE_NUMBER
+    }
+
+    #[inline]
+    pub fn is_user_dict(self) -> bool {
+        (self.source_tail & FAST_NODE_USER_MASK) == FAST_NODE_USER_TAG
+    }
+
+    #[inline]
+    pub fn user_surface_idx(self) -> usize {
+        (self.source_tail & FAST_NODE_USER_IDX_MASK) as usize
     }
 
     /// True if the node's surface is verbatim its reading slice (`KIND_READING` or `FAST_NODE_UNKNOWN`).
@@ -64,6 +81,8 @@ pub(crate) struct FastLattice {
     offsets: Vec<usize>,
     chars: Vec<char>,
     nodes: Vec<FastNode>,
+    /// Surfaces of user dictionary nodes, indexed by `FastNode::user_surface_idx`.
+    user_surfaces: Vec<String>,
     /// Parallel to `nodes`: index of first homophone in `homophones` sharing `(begin, end, lid, rid)`,
     /// or `u32::MAX` if none.
     homophone_head: Vec<u32>,
@@ -304,6 +323,12 @@ impl FastLattice {
 
     #[inline]
     pub fn push_node_surface(&self, dict: &Dictionary, reading: &str, node: FastNode, out: &mut String) {
+        if node.is_user_dict() {
+            if let Some(s) = self.user_surfaces.get(node.user_surface_idx()) {
+                out.push_str(s);
+            }
+            return;
+        }
         let slice = self.reading_slice(reading, node.begin as usize, node.end as usize);
         if node.is_dictionary() {
             dict.push_entry_surface(slice, node.dict_tail(), out);
@@ -321,6 +346,21 @@ impl FastLattice {
         kana2_cache: &mut Kana2Cache,
         max_homophones: usize,
     ) {
+        self.build_with_user_dict(dict, reading, opts, kana2_cache, max_homophones, None);
+    }
+
+    /// Rebuilds the lattice in place (reusing internal buffers) sequentially,
+    /// including any user dictionary words.
+    pub(crate) fn build_with_user_dict(
+        &mut self,
+        dict: &Dictionary,
+        reading: &str,
+        opts: &LatticeOptions,
+        kana2_cache: &mut Kana2Cache,
+        max_homophones: usize,
+        user_dict: Option<&ResolvedUserDict>,
+    ) {
+        self.user_surfaces.clear();
         self.chars.clear();
         self.offsets.clear();
         for (byte_idx, ch) in reading.char_indices() {
@@ -356,6 +396,13 @@ impl FastLattice {
             self.begin_offsets.push(self.nodes.len() as u32);
             self.prefix_group_offsets.push(self.prefix_groups.len() as u32);
             let ch = self.chars[begin];
+
+            if let Some(ud) = user_dict
+                && !ud.is_empty()
+                && ud.may_start_with(ch)
+            {
+                self.push_user_dict_nodes(dict, reading, begin, len, ud, apply_penalties);
+            }
 
             if ch.is_ascii_digit() {
                 if begin == 0 || !self.chars[begin - 1].is_ascii_digit() {
@@ -651,11 +698,66 @@ impl FastLattice {
         self.finalize_end_csr_from_runs(len);
     }
 
+    fn push_user_dict_nodes(
+        &mut self,
+        dict: &Dictionary,
+        reading: &str,
+        begin: usize,
+        len: usize,
+        ud: &ResolvedUserDict,
+        apply_penalties: bool,
+    ) {
+        let rest = &reading[self.offsets[begin]..];
+        ud.for_each_prefix(rest, |byte_len, entry| {
+            let end = begin + rest[..byte_len].chars().count();
+            if entry.pos == UserPos::Abbreviation && !(begin == 0 && end == len) {
+                return;
+            }
+            let surf_idx = self.user_surfaces.len();
+            if surf_idx > FAST_NODE_USER_IDX_MASK as usize {
+                return;
+            }
+            let mut wcost = entry.cost;
+            if apply_penalties {
+                if begin == 0 {
+                    wcost += dict.prefix_penalty(entry.lid);
+                }
+                if end == len {
+                    wcost += dict.suffix_penalty(entry.rid);
+                }
+            }
+            self.user_surfaces.push(entry.word.clone());
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(FastNode {
+                begin: begin as u16,
+                end: end as u16,
+                lid: entry.lid,
+                rid: entry.rid,
+                wcost,
+                source_tail: FAST_NODE_USER_TAG | (surf_idx as u32),
+            });
+            self.homophone_head.push(u32::MAX);
+            self.end_counts[end] += 1;
+            self.end_runs.push((end as u16, idx, idx + 1));
+        });
+    }
+
     /// Builds a fresh `FastLattice` using the current rayon pool for start positions.
     pub fn build_parallel(
         dict: &Dictionary,
         reading: &str,
         opts: &LatticeOptions,
+    ) -> Self {
+        Self::build_parallel_with_user_dict(dict, reading, opts, None)
+    }
+
+    /// Builds a fresh `FastLattice` using the current rayon pool for start
+    /// positions, including any user dictionary words.
+    pub(crate) fn build_parallel_with_user_dict(
+        dict: &Dictionary,
+        reading: &str,
+        opts: &LatticeOptions,
+        user_dict: Option<&ResolvedUserDict>,
     ) -> Self {
         let mut chars = Vec::new();
         let mut offsets = Vec::new();
@@ -667,12 +769,47 @@ impl FastLattice {
         let len = chars.len();
         let apply_penalties = opts.boundary_penalties && dict.has_penalties();
 
-        let per_pos: Vec<Vec<FastNode>> = (0..len)
+        let per_pos: Vec<(Vec<FastNode>, Vec<String>)> = (0..len)
             .into_par_iter()
             .with_min_len(4)
             .map(|begin| {
                 let mut out = Vec::new();
+                let mut user_surfaces: Vec<String> = Vec::new();
                 let ch = chars[begin];
+                if let Some(ud) = user_dict
+                    && !ud.is_empty()
+                    && ud.may_start_with(ch)
+                {
+                    let rest = &reading[offsets[begin]..];
+                    ud.for_each_prefix(rest, |byte_len, entry| {
+                        let end = begin + rest[..byte_len].chars().count();
+                        if entry.pos == UserPos::Abbreviation && !(begin == 0 && end == len) {
+                            return;
+                        }
+                        let surf_idx = user_surfaces.len();
+                        if surf_idx > FAST_NODE_USER_IDX_MASK as usize {
+                            return;
+                        }
+                        let mut wcost = entry.cost;
+                        if apply_penalties {
+                            if begin == 0 {
+                                wcost += dict.prefix_penalty(entry.lid);
+                            }
+                            if end == len {
+                                wcost += dict.suffix_penalty(entry.rid);
+                            }
+                        }
+                        user_surfaces.push(entry.word.clone());
+                        out.push(FastNode {
+                            begin: begin as u16,
+                            end: end as u16,
+                            lid: entry.lid,
+                            rid: entry.rid,
+                            wcost,
+                            source_tail: FAST_NODE_USER_TAG | (surf_idx as u32),
+                        });
+                    });
+                }
                 if ch.is_ascii_digit() {
                     if begin == 0 || !chars[begin - 1].is_ascii_digit() {
                         let mut run = 1;
@@ -698,7 +835,7 @@ impl FastLattice {
                             source_tail: FAST_NODE_NUMBER,
                         });
                     }
-                    return out;
+                    return (out, user_surfaces);
                 }
 
                 let rest = &reading[offsets[begin]..];
@@ -794,20 +931,28 @@ impl FastLattice {
                         source_tail: FAST_NODE_UNKNOWN,
                     });
                 }
-                out
+                (out, user_surfaces)
             })
             .collect();
 
-        let total_nodes: usize = per_pos.iter().map(Vec::len).sum();
+        let total_nodes: usize = per_pos.iter().map(|(nodes, _)| nodes.len()).sum();
+        let total_user_surfaces: usize = per_pos.iter().map(|(_, surfaces)| surfaces.len()).sum();
         let mut nodes = Vec::with_capacity(total_nodes);
+        let mut user_surfaces = Vec::with_capacity(total_user_surfaces);
         let mut begin_offsets = Vec::with_capacity(len + 1);
         let mut end_counts = vec![0u32; len + 1];
-        for pos_nodes in per_pos {
+        for (mut pos_nodes, local_surfaces) in per_pos {
             begin_offsets.push(nodes.len() as u32);
-            for n in pos_nodes {
+            let base = user_surfaces.len() as u32;
+            for n in &mut pos_nodes {
+                if n.is_user_dict() {
+                    let local = n.source_tail & FAST_NODE_USER_IDX_MASK;
+                    n.source_tail = FAST_NODE_USER_TAG | (base + local);
+                }
                 end_counts[n.end as usize] += 1;
-                nodes.push(n);
+                nodes.push(*n);
             }
+            user_surfaces.extend(local_surfaces);
         }
         begin_offsets.push(nodes.len() as u32);
 
@@ -821,6 +966,7 @@ impl FastLattice {
             offsets,
             chars,
             nodes,
+            user_surfaces,
             homophone_head,
             homophones: Vec::new(),
             pair_table: Vec::new(),

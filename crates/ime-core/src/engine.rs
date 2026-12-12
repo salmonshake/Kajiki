@@ -24,6 +24,7 @@ use crate::lex_search::{
 };
 use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
+use crate::user_dict::{ResolvedUserDict, UserDictionary};
 use crate::viterbi::{ConnCost, FastConn, INF, Span, ViterbiScratch};
 
 /// Rank cost of dictionary words listed for a segment's exact reading.
@@ -43,6 +44,8 @@ pub struct EngineConfig {
     pub nbest_paths: usize,
     /// Where the user history is persisted; `None` keeps it in memory only.
     pub history_path: Option<PathBuf>,
+    /// Where the user dictionary is loaded from at startup; `None` starts empty.
+    pub user_dictionary_path: Option<PathBuf>,
     /// Fixed "today" for date candidates (tests); `None` uses the local date.
     pub today: Option<NaiveDate>,
     /// Write typed digits full-width in conversions (Mozc's default). The other width
@@ -67,6 +70,7 @@ impl Default for EngineConfig {
             segment_candidates: 20,
             nbest_paths: 60,
             history_path: None,
+            user_dictionary_path: None,
             today: None,
             fullwidth_digits: true,
             threads: 4,
@@ -375,6 +379,12 @@ pub struct Engine {
     history: RwLock<UserHistory>,
     /// What went wrong loading the history, if anything (the engine still starts).
     history_warning: Option<String>,
+    /// Validated user dictionary entries used by conversion and prediction.
+    user_dict: RwLock<Arc<ResolvedUserDict>>,
+    /// Fast path: no user dictionary means no lock and no copy during conversion.
+    has_user_dict: AtomicBool,
+    /// What went wrong loading the user dictionary, if anything.
+    user_dict_warning: Option<String>,
     /// Live digit-width setting (the config holds the startup value).
     fullwidth_digits: AtomicBool,
     /// Live emoji/symbol/emoticon candidate setting (the config holds the
@@ -404,6 +414,20 @@ impl Engine {
             None => (UserHistory::default(), None),
         };
         let lattice_opts = LatticeOptions::for_dictionary(&dict);
+        let (user_dict, user_dict_warning) = match &config.user_dictionary_path {
+            Some(path) => {
+                let (user_dict, warning) = UserDictionary::load_or_default(path);
+                (
+                    ResolvedUserDict::resolve(&user_dict, &dict, lattice_opts.unknown_id),
+                    warning,
+                )
+            }
+            None => (
+                ResolvedUserDict::resolve(&UserDictionary::default(), &dict, lattice_opts.unknown_id),
+                None,
+            ),
+        };
+        let has_user_dict = AtomicBool::new(!user_dict.is_empty());
         let name_ids = ["名詞,固有名詞,人名,姓", "名詞,固有名詞,人名,名"]
             .iter()
             .filter_map(|p| dict.find_pos(p))
@@ -456,6 +480,9 @@ impl Engine {
             lattice_opts,
             history: RwLock::new(history),
             history_warning,
+            user_dict: RwLock::new(Arc::new(user_dict)),
+            has_user_dict,
+            user_dict_warning,
             fullwidth_digits: AtomicBool::new(config.fullwidth_digits),
             emoji_candidates_enabled: AtomicBool::new(config.emoji_candidates_enabled),
             config,
@@ -508,13 +535,15 @@ impl Engine {
     fn convert_sequential(&self, reading: &str, scratch: &mut ConvertScratch) -> Conversion {
         let fullwidth_digits = self.fullwidth_digits();
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+        let user_dict = self.active_user_dict();
         scratch.kana2_cache.prepare(self.engine_id);
-        scratch.lattice.build(
+        scratch.lattice.build_with_user_dict(
             &self.dict,
             reading,
             &self.lattice_opts,
             &mut scratch.kana2_cache,
             self.config.nbest_paths,
+            user_dict.as_deref(),
         );
         scratch.surf_cache.reset(
             scratch.lattice.node_count(),
@@ -852,7 +881,17 @@ impl Engine {
     fn convert_parallel(&self, reading: &str) -> Conversion {
         let fullwidth_digits = self.fullwidth_digits();
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
-        let lattice = FastLattice::build_parallel(&self.dict, reading, &self.lattice_opts);
+        let user_dict = self.active_user_dict();
+        let lattice = if user_dict.is_some() {
+            FastLattice::build_parallel_with_user_dict(
+                &self.dict,
+                reading,
+                &self.lattice_opts,
+                user_dict.as_deref(),
+            )
+        } else {
+            FastLattice::build_parallel(&self.dict, reading, &self.lattice_opts)
+        };
         let whole = Span {
             begin: 0,
             end: lattice.len(),
@@ -1144,6 +1183,17 @@ impl Engine {
                 ));
             });
         }
+        if let Some(ud) = self.active_user_dict() {
+            ud.for_each_completion(prefix, |reading, entry| {
+                let extra = (reading.chars().count() - prefix_chars - 1) as i32;
+                dict_cands.push(Candidate::new(
+                    entry.word.as_str(),
+                    reading,
+                    entry.cost + PREDICT_EXTRA_CHAR_COST * extra,
+                    CandidateSource::Conversion,
+                ));
+            });
+        }
         dict_cands.sort_by_key(|c| c.cost);
 
         results.extend(dict_cands);
@@ -1157,6 +1207,35 @@ impl Engine {
     /// empty one), for the caller to log.
     pub fn history_warning(&self) -> Option<&str> {
         self.history_warning.as_deref()
+    }
+
+    /// A problem met while loading the user dictionary (the engine started with
+    /// an empty one), for the caller to log.
+    pub fn user_dictionary_warning(&self) -> Option<&str> {
+        self.user_dict_warning.as_deref()
+    }
+
+    /// Replaces the live user dictionary; the change applies to subsequent
+    /// conversions and predictions.
+    pub fn set_user_dictionary(&self, dict: UserDictionary) {
+        let resolved = ResolvedUserDict::resolve(&dict, &self.dict, self.lattice_opts.unknown_id);
+        let is_empty = resolved.is_empty();
+        *self
+            .user_dict
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(resolved);
+        self.has_user_dict.store(!is_empty, Ordering::Release);
+    }
+
+    fn active_user_dict(&self) -> Option<Arc<ResolvedUserDict>> {
+        if !self.has_user_dict.load(Ordering::Acquire) {
+            return None;
+        }
+        let user_dict = self
+            .user_dict
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some(Arc::clone(&user_dict))
     }
 
     /// Whether typed digits are written full-width in conversions.
@@ -2305,6 +2384,7 @@ pub enum EngineError {
 mod tests {
     use super::*;
     use crate::testutil::subset_dictionary;
+    use crate::user_dict::{UserDictEntry, UserPos};
 
     fn engine() -> Engine {
         let config = EngineConfig {
@@ -3165,5 +3245,153 @@ mod tests {
         let top = &again.segments[0].candidates[0];
         assert_eq!(top.surface, "😀");
         assert_eq!(top.source, CandidateSource::Emoji);
+    }
+
+    fn user_entry(reading: &str, word: &str, pos: UserPos) -> UserDictEntry {
+        UserDictEntry {
+            reading: reading.to_string(),
+            word: word.to_string(),
+            pos,
+        }
+    }
+
+    fn user_dictionary(entries: Vec<UserDictEntry>) -> UserDictionary {
+        UserDictionary {
+            entries,
+            ..UserDictionary::default()
+        }
+    }
+
+    fn engine_with_user_dict(entries: Vec<UserDictEntry>, parallel_min_chars: usize) -> Engine {
+        let config = EngineConfig {
+            today: NaiveDate::from_ymd_opt(2026, 12, 11),
+            parallel_min_chars,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config).expect("engine");
+        engine.set_user_dictionary(user_dictionary(entries));
+        engine
+    }
+
+    #[test]
+    fn user_dictionary_normal_pos_wins_single_sentence_and_parallel() {
+        let cases = [
+            (UserPos::Noun, "鏡"),
+            (UserPos::PersonalName, "山田"),
+            (UserPos::PlaceName, "東都"),
+            (UserPos::ProperNoun, "日本橋"),
+        ];
+        let long = "きょうはいいてんきですね".repeat(2);
+        assert!(long.chars().count() >= 24, "{long:?}");
+
+        for (pos, word) in cases {
+            let entries = vec![user_entry("きょう", word, pos)];
+            let sequential = engine_with_user_dict(entries.clone(), usize::MAX);
+            let parallel = engine_with_user_dict(entries, 24);
+
+            for engine in [&sequential, &parallel] {
+                assert_eq!(
+                    engine.convert("きょう").candidates[0].surface,
+                    word,
+                    "{pos:?}"
+                );
+                assert!(
+                    engine
+                        .convert("きょうはいいてんきです")
+                        .candidates[0]
+                        .surface
+                        .starts_with(word),
+                    "{pos:?}"
+                );
+                let long_surface = &engine.convert(&long).candidates[0].surface;
+                assert!(long_surface.starts_with(word), "{pos:?}");
+                assert_eq!(long_surface.matches(word).count(), 2, "{pos:?}: {long_surface}");
+            }
+        }
+    }
+
+    #[test]
+    fn user_dictionary_abbreviation_only_matches_the_whole_reading() {
+        let e = engine_with_user_dict(
+            vec![
+                user_entry("めあど", "mail@example.com", UserPos::Abbreviation),
+                user_entry("い", "info@example.com", UserPos::Abbreviation),
+            ],
+            usize::MAX,
+        );
+        assert_eq!(
+            e.convert("めあど").candidates[0].surface,
+            "mail@example.com"
+        );
+        assert_eq!(e.convert("い").candidates[0].surface, "info@example.com");
+
+        let conv = e.convert("いいてんきです");
+        assert_eq!(conv.candidates[0].surface, "いい天気です");
+        assert!(!surfaces(&conv.candidates).contains(&"info@example.com"));
+        assert!(
+            !surfaces(&conv.segments[0].candidates).contains(&"info@example.com")
+        );
+    }
+
+    #[test]
+    fn user_dictionary_predictions_rank_between_history_and_dictionary() {
+        let e = engine_with_user_dict(
+            vec![
+                user_entry("てんき", "天気予報", UserPos::Noun),
+                user_entry("てんき", "tenki@example.com", UserPos::Abbreviation),
+            ],
+            usize::MAX,
+        );
+        e.learn(&Candidate::new(
+            "転機",
+            "てんき",
+            0,
+            CandidateSource::Conversion,
+        ));
+        let cands = e.predict("てん", 10);
+        let s = surfaces(&cands);
+        let history = s
+            .iter()
+            .position(|surface| *surface == "転機")
+            .expect("history candidate");
+        let noun = s
+            .iter()
+            .position(|surface| *surface == "天気予報")
+            .expect("noun candidate");
+        let abbreviation = s
+            .iter()
+            .position(|surface| *surface == "tenki@example.com")
+            .expect("abbreviation candidate");
+        let dictionary = s
+            .iter()
+            .position(|surface| *surface == "天気")
+            .expect("dictionary candidate");
+        assert!(history < noun, "{s:?}");
+        assert!(history < abbreviation, "{s:?}");
+        assert!(noun < dictionary, "{s:?}");
+        assert!(abbreviation < dictionary, "{s:?}");
+    }
+
+    #[test]
+    fn set_user_dictionary_updates_conversion_immediately() {
+        let e = engine();
+        assert!(e.user_dictionary_warning().is_none());
+        assert_eq!(e.convert("きょう").candidates[0].surface, "今日");
+
+        e.set_user_dictionary(user_dictionary(vec![user_entry(
+            "きょう",
+            "鏡",
+            UserPos::Noun,
+        )]));
+        assert_eq!(e.convert("きょう").candidates[0].surface, "鏡");
+
+        e.set_user_dictionary(UserDictionary::default());
+        assert_eq!(e.convert("きょう").candidates[0].surface, "今日");
+        assert!(
+            e.convert("きょう")
+                .candidates
+                .iter()
+                .all(|c| c.surface != "鏡")
+        );
     }
 }
