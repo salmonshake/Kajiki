@@ -23,6 +23,41 @@ public enum CandidateFontSize: String, Codable, CaseIterable, Sendable, Equatabl
     case large = "large"
 }
 
+public enum CandidateLayout: String, Codable, CaseIterable, Sendable, Equatable {
+    case list = "list"
+    case grid = "grid"
+}
+
+public struct InputModes: Codable, Sendable, Equatable {
+    public var katakana: Bool
+    public var fullwidthRoman: Bool
+    public var halfwidthKatakana: Bool
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case katakana
+        case fullwidthRoman = "fullwidth_roman"
+        case halfwidthKatakana = "halfwidth_katakana"
+    }
+
+    public init(
+        katakana: Bool = true,
+        fullwidthRoman: Bool = true,
+        halfwidthKatakana: Bool = true
+    ) {
+        self.katakana = katakana
+        self.fullwidthRoman = fullwidthRoman
+        self.halfwidthKatakana = halfwidthKatakana
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = InputModes()
+        self.katakana = try container.decodeIfPresent(Bool.self, forKey: .katakana) ?? defaults.katakana
+        self.fullwidthRoman = try container.decodeIfPresent(Bool.self, forKey: .fullwidthRoman) ?? defaults.fullwidthRoman
+        self.halfwidthKatakana = try container.decodeIfPresent(Bool.self, forKey: .halfwidthKatakana) ?? defaults.halfwidthKatakana
+    }
+}
+
 public enum UiLanguage: String, Codable, CaseIterable, Sendable, Equatable {
     case system = "system"
     case ja = "ja"
@@ -65,8 +100,11 @@ public struct Settings: Codable, Sendable, Equatable {
     public var predictionMinChars: Int
     public var predictionCount: Int
     public var candidateFontSize: CandidateFontSize
+    public var candidateLayout: CandidateLayout
     public var uiLanguage: UiLanguage
+    public var inputModes: InputModes
     public var learningEnabled: Bool
+    public var emojiCandidatesEnabled: Bool
     public var resetHistorySeq: UInt64
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
@@ -80,8 +118,11 @@ public struct Settings: Codable, Sendable, Equatable {
         case predictionMinChars = "prediction_min_chars"
         case predictionCount = "prediction_count"
         case candidateFontSize = "candidate_font_size"
+        case candidateLayout = "candidate_layout"
         case uiLanguage = "ui_language"
+        case inputModes = "input_modes"
         case learningEnabled = "learning_enabled"
+        case emojiCandidatesEnabled = "emoji_candidates_enabled"
         case resetHistorySeq = "reset_history_seq"
     }
 
@@ -96,8 +137,11 @@ public struct Settings: Codable, Sendable, Equatable {
         predictionMinChars: Int = 1,
         predictionCount: Int = 5,
         candidateFontSize: CandidateFontSize = .medium,
+        candidateLayout: CandidateLayout = .list,
         uiLanguage: UiLanguage = .system,
+        inputModes: InputModes = InputModes(),
         learningEnabled: Bool = true,
+        emojiCandidatesEnabled: Bool = true,
         resetHistorySeq: UInt64 = 0
     ) {
         self.version = version
@@ -110,8 +154,11 @@ public struct Settings: Codable, Sendable, Equatable {
         self.predictionMinChars = predictionMinChars
         self.predictionCount = predictionCount
         self.candidateFontSize = candidateFontSize
+        self.candidateLayout = candidateLayout
         self.uiLanguage = uiLanguage
+        self.inputModes = inputModes
         self.learningEnabled = learningEnabled
+        self.emojiCandidatesEnabled = emojiCandidatesEnabled
         self.resetHistorySeq = resetHistorySeq
     }
 
@@ -128,8 +175,11 @@ public struct Settings: Codable, Sendable, Equatable {
         self.predictionMinChars = try container.decodeIfPresent(Int.self, forKey: .predictionMinChars) ?? defaults.predictionMinChars
         self.predictionCount = try container.decodeIfPresent(Int.self, forKey: .predictionCount) ?? defaults.predictionCount
         self.candidateFontSize = try container.decodeIfPresent(CandidateFontSize.self, forKey: .candidateFontSize) ?? defaults.candidateFontSize
+        self.candidateLayout = try container.decodeIfPresent(CandidateLayout.self, forKey: .candidateLayout) ?? defaults.candidateLayout
         self.uiLanguage = try container.decodeIfPresent(UiLanguage.self, forKey: .uiLanguage) ?? defaults.uiLanguage
+        self.inputModes = try container.decodeIfPresent(InputModes.self, forKey: .inputModes) ?? defaults.inputModes
         self.learningEnabled = try container.decodeIfPresent(Bool.self, forKey: .learningEnabled) ?? defaults.learningEnabled
+        self.emojiCandidatesEnabled = try container.decodeIfPresent(Bool.self, forKey: .emojiCandidatesEnabled) ?? defaults.emojiCandidatesEnabled
         self.resetHistorySeq = try container.decodeIfPresent(UInt64.self, forKey: .resetHistorySeq) ?? defaults.resetHistorySeq
     }
 
