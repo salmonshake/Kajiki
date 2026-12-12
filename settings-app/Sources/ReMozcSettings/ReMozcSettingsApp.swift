@@ -2,12 +2,23 @@ import AppKit
 import SettingsCore
 import SwiftUI
 
+/// Quits when the settings window is closed, like System Settings: otherwise
+/// the app stays in the Dock with no window, and clicking it does not bring one back.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
 @main
 struct ReMozcSettingsApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var viewModel = SettingsViewModel()
 
     var body: some Scene {
-        WindowGroup(viewModel.text(.windowTitle)) {
+        // One settings window (no File > New Window).
+        Window(viewModel.text(.windowTitle), id: "settings") {
             ContentView(viewModel: viewModel)
                 .frame(minWidth: Theme.windowMinWidth, minHeight: Theme.windowMinHeight)
         }
