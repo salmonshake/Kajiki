@@ -21,6 +21,10 @@ pub struct UserHistory {
     /// キーは format!("{reading}\t{surface}")
     entries: HashMap<String, HistoryEntry>,
     clock: u64,
+    /// Last reset sequence applied; older resets are ignored. Missing from
+    /// histories saved before resets existed, hence the default.
+    #[serde(default)]
+    reset_seq: u64,
 }
 
 fn make_key(reading: &str, surface: &str) -> String {
@@ -38,6 +42,23 @@ impl UserHistory {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn reset_seq(&self) -> u64 {
+        self.reset_seq
+    }
+
+    /// Applies a reset request that is newer than the last one seen. Replaying
+    /// the same sequence again (for example after learning more) does nothing.
+    /// Returns whether the history was cleared.
+    pub fn reset_if_newer(&mut self, seq: u64) -> bool {
+        if seq <= self.reset_seq {
+            return false;
+        }
+        self.entries.clear();
+        self.clock = 0;
+        self.reset_seq = seq;
+        true
     }
 
     /// clock を 1 進め、count を飽和加算で +1、last_used = clock。件数が MAX_ENTRIES を超えたら prune(MAX_ENTRIES)。
@@ -283,6 +304,56 @@ mod tests {
         h.record("きょう", "京");
         assert!(h.forget("きょう", "京"));
         assert!(!h.forget("きょう", "京"));
+    }
+
+    #[test]
+    fn old_history_without_reset_seq_loads() {
+        let json = r#"{"entries":{"きょう\t京":{"count":2,"last_used":1}},"clock":2}"#;
+        let h: UserHistory = serde_json::from_str(json).unwrap();
+        assert_eq!(h.reset_seq(), 0);
+        let entry = h.get("きょう", "京").expect("kept entry");
+        assert_eq!(entry.count, 2);
+        assert_eq!(entry.last_used, 1);
+        assert_eq!(h.clock, 2);
+    }
+
+    #[test]
+    fn reset_if_newer_clears_only_newer_sequences() {
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        assert!(!h.reset_if_newer(0));
+        assert_eq!(h.len(), 1);
+
+        assert!(h.reset_if_newer(1));
+        assert!(h.is_empty());
+        assert_eq!(h.reset_seq(), 1);
+
+        h.record("あした", "明日");
+        assert!(!h.reset_if_newer(1));
+        assert_eq!(h.len(), 1);
+        assert!(h.get("あした", "明日").is_some());
+
+        assert!(h.reset_if_newer(2));
+        assert!(h.is_empty());
+        assert_eq!(h.reset_seq(), 2);
+    }
+
+    #[test]
+    fn reset_seq_roundtrips_through_save_and_load() {
+        let dir = temp_dir("reset_seq_roundtrip");
+        let path = dir.join("history.json");
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        assert!(h.reset_if_newer(3));
+        h.record("あした", "明日");
+        h.save(&path).unwrap();
+
+        let loaded = UserHistory::load(&path).unwrap();
+        assert_eq!(loaded, h);
+        assert_eq!(loaded.reset_seq(), 3);
+        assert!(loaded.get("あした", "明日").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

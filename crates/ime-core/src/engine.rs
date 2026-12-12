@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use chrono::NaiveDate;
@@ -259,6 +259,7 @@ struct AssembleCtx<'a> {
     limit: usize,
     whole_segment_lookup: bool,
     history: &'a UserHistory,
+    fullwidth_digits: bool,
 }
 
 /// One candidate path collected for a segment before the context-aware order is
@@ -366,6 +367,8 @@ pub struct Engine {
     history: RwLock<UserHistory>,
     /// What went wrong loading the history, if anything (the engine still starts).
     history_warning: Option<String>,
+    /// Live digit-width setting (the config holds the startup value).
+    fullwidth_digits: AtomicBool,
     config: EngineConfig,
     pool: OnceLock<rayon::ThreadPool>,
     /// POS ids of family and given names (skipped by the collocation rewriter).
@@ -442,6 +445,7 @@ impl Engine {
             lattice_opts,
             history: RwLock::new(history),
             history_warning,
+            fullwidth_digits: AtomicBool::new(config.fullwidth_digits),
             config,
             pool: OnceLock::new(),
         })
@@ -490,6 +494,7 @@ impl Engine {
     }
 
     fn convert_sequential(&self, reading: &str, scratch: &mut ConvertScratch) -> Conversion {
+        let fullwidth_digits = self.fullwidth_digits();
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
         scratch.kana2_cache.prepare(self.engine_id);
         scratch.lattice.build(
@@ -600,6 +605,7 @@ impl Engine {
                 limit: max_limit,
                 whole_segment_lookup: true,
                 history: &history,
+                fullwidth_digits,
             };
 
             bufs.seen.clear();
@@ -696,6 +702,7 @@ impl Engine {
                     limit: sent_limit,
                     whole_segment_lookup: false,
                     history: &history,
+                    fullwidth_digits,
                 };
                 bufs.seen.clear();
                 for c in &candidates {
@@ -722,6 +729,7 @@ impl Engine {
                 limit: self.config.sentence_candidates,
                 whole_segment_lookup: false,
                 history: &history,
+                fullwidth_digits,
             };
             let mut stream = SubsequentPathStream {
                 lattice: &scratch.lattice,
@@ -779,6 +787,7 @@ impl Engine {
                     limit: self.config.segment_candidates,
                     whole_segment_lookup: true,
                     history: &history,
+                    fullwidth_digits,
                 };
                 let seg_cands = if let Some(contexts) = &seg_contexts {
                     self.assemble_segment_lex(
@@ -829,6 +838,7 @@ impl Engine {
     }
 
     fn convert_parallel(&self, reading: &str) -> Conversion {
+        let fullwidth_digits = self.fullwidth_digits();
         let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
         let lattice = FastLattice::build_parallel(&self.dict, reading, &self.lattice_opts);
         let whole = Span {
@@ -934,6 +944,7 @@ impl Engine {
                 limit: self.config.sentence_candidates,
                 whole_segment_lookup: false,
                 history: &history,
+                fullwidth_digits,
             };
             let mut stream = SubsequentPathStream {
                 lattice: &lattice,
@@ -984,6 +995,7 @@ impl Engine {
                 limit: self.config.segment_candidates,
                 whole_segment_lookup: true,
                 history: &history,
+                fullwidth_digits,
             };
             let candidates = if let Some(context) = context {
                 let mut seg_paths = SegPathScratch::default();
@@ -1135,6 +1147,32 @@ impl Engine {
         self.history_warning.as_deref()
     }
 
+    /// Whether typed digits are written full-width in conversions.
+    pub fn fullwidth_digits(&self) -> bool {
+        self.fullwidth_digits.load(Ordering::Relaxed)
+    }
+
+    /// Changes the digit width without rebuilding the engine.
+    pub fn set_fullwidth_digits(&self, enabled: bool) {
+        self.fullwidth_digits.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Clears the history when `seq` is newer than the last applied reset and
+    /// persists the result. Replaying an old `seq` keeps what was learned since.
+    pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
+        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
+        if !history.reset_if_newer(seq) {
+            return Ok(false);
+        }
+        if let Some(path) = &self.config.history_path {
+            // Keep the write lock while saving: a concurrent `save_history` takes
+            // the read lock and could otherwise clobber the cleared file with the
+            // old history, or race on the `.tmp` file.
+            history.save(path)?;
+        }
+        Ok(true)
+    }
+
     /// Records a committed candidate (sentence or segment) and its words.
     pub fn learn(&self, candidate: &Candidate) {
         self.history
@@ -1230,11 +1268,13 @@ impl Engine {
         &self,
         lattice: &FastLattice,
         reading: &str,
+        fullwidth_digits: bool,
         nodes: &[u32],
-        out: &mut String,
-        node_surf_ends: &mut Vec<usize>,
-        surf_cache: &mut NodeSurfCache,
+        bufs: &mut AssembleBuffers<'_>,
     ) -> (bool, usize) {
+        let out = &mut *bufs.surface_buf;
+        let node_surf_ends = &mut *bufs.node_surf_ends;
+        let surf_cache = &mut *bufs.surf_cache;
         out.clear();
         node_surf_ends.clear();
         let mut has_dict_number = false;
@@ -1252,7 +1292,7 @@ impl Engine {
             }
             if n.is_reading_surface() {
                 out.push_str(lattice.reading_slice(reading, n.begin as usize, n.end as usize));
-            } else if self.config.fullwidth_digits && n.is_number() {
+            } else if fullwidth_digits && n.is_number() {
                 let slice = lattice.reading_slice(reading, n.begin as usize, n.end as usize);
                 for c in slice.chars() {
                     out.push(match c {
@@ -1295,7 +1335,7 @@ impl Engine {
             let r_slice = ctx
                 .lattice
                 .reading_slice(ctx.reading, n.begin as usize, n.end as usize);
-            let w_surf = if n.is_number() && self.config.fullwidth_digits {
+            let w_surf = if n.is_number() && ctx.fullwidth_digits {
                 if k < content_nodes {
                     has_fullwidth_number_in_content = true;
                 }
@@ -1548,7 +1588,7 @@ impl Engine {
             let n = ctx.lattice.node(idx);
             let has_dict_number =
                 n.is_dictionary() && (self.pos_flags_of(n.lid) & POS_NUMBER != 0);
-            let is_fw_num = self.config.fullwidth_digits && n.is_number();
+            let is_fw_num = ctx.fullwidth_digits && n.is_number();
             let surf: &str = if n.is_reading_surface() {
                 span_reading
             } else if is_fw_num {
@@ -1631,10 +1671,9 @@ impl Engine {
         let (has_dict_number, content_nodes) = self.build_path_surface(
             ctx.lattice,
             ctx.reading,
+            ctx.fullwidth_digits,
             nodes,
-            bufs.surface_buf,
-            bufs.node_surf_ends,
-            bufs.surf_cache,
+            bufs,
         );
         match bufs.seen.mark_primary(bufs.surface_buf) {
             None => {
@@ -2277,6 +2316,55 @@ mod tests {
         assert!(s.contains(&"100円"), "{s:?}");
         assert!(s.contains(&"百円"), "{s:?}");
         assert!(s.contains(&"１００円"), "{s:?}");
+    }
+
+    #[test]
+    fn fullwidth_digits_can_change_without_rebuilding() {
+        let e = engine();
+        e.set_fullwidth_digits(false);
+        assert!(!e.fullwidth_digits());
+        assert_eq!(e.convert_romaji("100en").candidates[0].surface, "100円");
+
+        e.set_fullwidth_digits(true);
+        assert!(e.fullwidth_digits());
+        assert_eq!(e.convert_romaji("100en").candidates[0].surface, "１００円");
+    }
+
+    #[test]
+    fn history_reset_applies_once_and_clears_memory_and_file() {
+        let dir = std::env::temp_dir().join(format!("remozc-engine-reset-{}", std::process::id()));
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            ..EngineConfig::default()
+        };
+        let e = Engine::new(subset_dictionary(), config.clone()).expect("engine");
+        e.learn(&Candidate::new("教", "きょう", 0, CandidateSource::Conversion));
+        assert_eq!(e.history.read().unwrap().len(), 1);
+
+        assert!(e.apply_history_reset(1).expect("reset"));
+        assert!(e.history.read().unwrap().is_empty());
+        assert!(UserHistory::load(&path).expect("load").is_empty());
+
+        e.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        e.save_history().expect("save");
+        assert_eq!(e.history.read().unwrap().len(), 1);
+        // Replaying the same reset must not discard what was learned since.
+        assert!(!e.apply_history_reset(1).expect("reset"));
+        assert_eq!(e.history.read().unwrap().len(), 1);
+
+        // Restart: the old reset is already recorded in the file.
+        let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
+        assert!(!reloaded.apply_history_reset(1).expect("reset"));
+        assert_eq!(reloaded.history.read().unwrap().len(), 1);
+        assert!(reloaded.history.read().unwrap().get("きょう", "京").is_some());
+
+        // A reset requested while the engine was not running clears the rest.
+        assert!(reloaded.apply_history_reset(2).expect("reset"));
+        assert!(reloaded.history.read().unwrap().is_empty());
+        assert!(UserHistory::load(&path).expect("load").is_empty());
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
