@@ -3,6 +3,11 @@
 use ime_session::Key;
 
 pub const KEY_RETURN: u16 = 36;
+pub const KEY_L: u16 = 37;
+pub const KEY_J: u16 = 38;
+pub const KEY_QUOTE: u16 = 39;
+pub const KEY_K: u16 = 40;
+pub const KEY_SEMICOLON: u16 = 41;
 pub const KEY_TAB: u16 = 48;
 pub const KEY_SPACE: u16 = 49;
 pub const KEY_DELETE: u16 = 51;
@@ -33,6 +38,16 @@ pub struct Modifiers {
 /// handle it (shortcuts, function keys…), so the client gets it. Tab goes to
 /// the session, which passes it through when nothing is being typed.
 pub fn map_key(key_code: u16, characters: &str, mods: Modifiers) -> Option<Key> {
+    if mods.control && mods.shift && !mods.command && !mods.option {
+        match key_code {
+            KEY_J => return Some(Key::ModeHiragana),
+            KEY_K => return Some(Key::ModeKatakana),
+            KEY_L => return Some(Key::ModeFullWidthRoman),
+            KEY_SEMICOLON => return Some(Key::Eisu),
+            KEY_QUOTE => return Some(Key::ModeHalfWidthKatakana),
+            _ => {}
+        }
+    }
     if mods.command || mods.control {
         return None;
     }
@@ -80,6 +95,7 @@ mod tests {
 
     const NONE: Modifiers = Modifiers { shift: false, control: false, option: false, command: false };
     const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
+    const CTRL_SHIFT: Modifiers = Modifiers { shift: true, control: true, ..NONE };
 
     #[test]
     fn letters_and_symbols_are_chars() {
@@ -129,6 +145,29 @@ mod tests {
         );
         // JIS keyboards: the same key code types "]".
         assert_eq!(map_key(KEY_ANSI_BACKSLASH, "]", NONE), Some(Key::Char(']')));
+    }
+
+    #[test]
+    fn ctrl_shift_switches_input_mode() {
+        // NSEvent reports control characters for these combinations; the key
+        // code, not `characters`, decides the mode.
+        assert_eq!(map_key(KEY_J, "\u{0}", CTRL_SHIFT), Some(Key::ModeHiragana));
+        assert_eq!(map_key(KEY_K, "\u{0}", CTRL_SHIFT), Some(Key::ModeKatakana));
+        assert_eq!(map_key(KEY_L, "\u{0}", CTRL_SHIFT), Some(Key::ModeFullWidthRoman));
+        assert_eq!(map_key(KEY_SEMICOLON, "\u{0}", CTRL_SHIFT), Some(Key::Eisu));
+        assert_eq!(map_key(KEY_QUOTE, "\u{0}", CTRL_SHIFT), Some(Key::ModeHalfWidthKatakana));
+    }
+
+    #[test]
+    fn other_ctrl_shift_combinations_pass_through() {
+        let ctrl = Modifiers { control: true, ..NONE };
+        let ctrl_shift_command = Modifiers { command: true, ..CTRL_SHIFT };
+        let ctrl_shift_option = Modifiers { option: true, ..CTRL_SHIFT };
+        for key_code in [KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_QUOTE] {
+            assert_eq!(map_key(key_code, "\u{0}", ctrl), None);
+            assert_eq!(map_key(key_code, "\u{0}", ctrl_shift_command), None);
+            assert_eq!(map_key(key_code, "\u{0}", ctrl_shift_option), None);
+        }
     }
 
     #[test]
