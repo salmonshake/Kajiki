@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use ime_core::Settings;
 use ime_core::settings::UiLanguage;
+use ime_core::{Settings, UserDictionary};
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{AllocAnyThread, define_class, msg_send, sel};
@@ -101,7 +101,54 @@ impl SettingsStore {
     }
 }
 
+/// What a user dictionary reload attempt found.
+pub(crate) enum UserDictReloadOutcome {
+    /// The file is unchanged since the last load.
+    Unchanged,
+    /// The file was (re)read; `warning` describes a parse/read problem.
+    Reloaded { dict: UserDictionary, warning: Option<String> },
+}
+
+/// The user dictionary file and its last observed stamp.
+///
+/// Only the stamp is kept: the loaded dictionary itself lives in the engine.
+/// Pure and cheap enough to unit test: no globals are touched here.
+pub(crate) struct UserDictStore {
+    path: Option<PathBuf>,
+    stamp: Option<FileStamp>,
+}
+
+impl UserDictStore {
+    pub(crate) fn new(path: Option<PathBuf>) -> (Self, UserDictionary, Option<String>) {
+        match path {
+            Some(p) => {
+                let (dict, warning) = UserDictionary::load_or_default(&p);
+                let stamp = file_stamp(&p);
+                (Self { path: Some(p), stamp }, dict, warning)
+            }
+            None => (Self { path: None, stamp: None }, UserDictionary::default(), None),
+        }
+    }
+
+    /// Re-reads the file only when its stamp changed.
+    pub(crate) fn reload_if_changed(&mut self) -> UserDictReloadOutcome {
+        let new_stamp = self.path.as_deref().and_then(file_stamp);
+        if new_stamp == self.stamp {
+            return UserDictReloadOutcome::Unchanged;
+        }
+        // Remember the stamp before reading so a file that keeps failing is not
+        // parsed (and warned about) again until it changes.
+        self.stamp = new_stamp;
+        let (dict, warning) = match self.path.as_deref() {
+            Some(p) => UserDictionary::load_or_default(p),
+            None => (UserDictionary::default(), None),
+        };
+        UserDictReloadOutcome::Reloaded { dict, warning }
+    }
+}
+
 static STORE: OnceLock<Mutex<SettingsStore>> = OnceLock::new();
+static USER_DICT_STORE: OnceLock<Mutex<UserDictStore>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static UI_LANGUAGE: AtomicU8 = AtomicU8::new(0);
 
@@ -132,6 +179,12 @@ fn default_settings_path() -> Option<PathBuf> {
     })
 }
 
+fn default_user_dict_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home).join("Library/Application Support/ReMozc/user_dictionary.json")
+    })
+}
+
 fn store() -> &'static Mutex<SettingsStore> {
     STORE.get_or_init(|| {
         let (s, warning) = SettingsStore::new(default_settings_path());
@@ -147,6 +200,63 @@ fn store() -> &'static Mutex<SettingsStore> {
 /// Loads the settings once, early in startup.
 pub(crate) fn init() {
     let _ = store();
+}
+
+/// Loads the user dictionary once, early in startup.
+///
+/// The store's first read is returned, so startup never reads the file twice.
+pub(crate) fn load_initial_user_dictionary() -> UserDictionary {
+    let mut initial = None;
+    USER_DICT_STORE.get_or_init(|| {
+        let (store, dict, warning) = UserDictStore::new(default_user_dict_path());
+        if let Some(w) = warning {
+            crate::log_line(&w);
+        }
+        initial = Some(dict);
+        Mutex::new(store)
+    });
+    match initial {
+        Some(dict) => dict,
+        // The store was initialized by a previous call; load from its path.
+        None => load_user_dict_from_store(),
+    }
+}
+
+fn load_user_dict_from_store() -> UserDictionary {
+    let path = USER_DICT_STORE
+        .get()
+        .and_then(|store| store.lock().unwrap_or_else(PoisonError::into_inner).path.clone());
+    let (dict, warning) = match path {
+        Some(p) => UserDictionary::load_or_default(&p),
+        None => (UserDictionary::default(), None),
+    };
+    if let Some(w) = warning {
+        crate::log_line(&w);
+    }
+    dict
+}
+
+/// Re-reads the user dictionary when its stamp changed and hands it to the
+/// engine. The store lock is released before the engine is touched.
+fn reload_user_dict_if_changed() {
+    if USER_DICT_STORE.get().is_none() {
+        // A notification can arrive before startup reached `engine()`; read the
+        // file now and log its warning once.
+        let _ = load_initial_user_dictionary();
+    }
+    let Some(store) = USER_DICT_STORE.get() else {
+        return;
+    };
+    let outcome = store.lock().unwrap_or_else(PoisonError::into_inner).reload_if_changed();
+    let UserDictReloadOutcome::Reloaded { dict, warning } = outcome else {
+        return;
+    };
+    if let Some(w) = warning {
+        crate::log_line(&w);
+    }
+    if let Some(engine) = crate::engine() {
+        engine.set_user_dictionary(dict);
+    }
 }
 
 /// The current generation; no lock and no syscall (hot path).
@@ -184,6 +294,7 @@ pub(crate) fn reload_if_changed() {
     };
     // The lock is released before touching the engine.
     handle_reload(outcome);
+    reload_user_dict_if_changed();
 }
 
 pub(crate) fn reload_now() {
@@ -195,6 +306,7 @@ pub(crate) fn reload_now() {
         outcome
     };
     handle_reload(outcome);
+    reload_user_dict_if_changed();
 }
 
 fn apply_to_engine(settings: Settings) {
@@ -389,5 +501,109 @@ mod tests {
             ReloadOutcome::Unchanged => panic!("deletion not detected"),
         }
         assert_eq!(store.generation(), 2);
+    }
+
+    fn write_user_dict(path: &Path, reading: &str, word: &str) {
+        let json = format!(
+            r#"{{"version":1,"entries":[{{"reading":"{reading}","word":"{word}"}}]}}"#
+        );
+        std::fs::write(path, json).expect("write user dictionary");
+    }
+
+    #[test]
+    fn user_dict_absent_is_empty_without_warning() {
+        let path = temp_path("user-dict-absent");
+        let (mut store, dict, warning) = UserDictStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert!(dict.is_empty());
+        assert!(matches!(store.reload_if_changed(), UserDictReloadOutcome::Unchanged));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn user_dict_created_file_is_reloaded_then_unchanged() {
+        let path = temp_path("user-dict-created");
+        let (mut store, dict, warning) = UserDictStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert!(dict.is_empty());
+
+        write_user_dict(&path, "へんかん", "変換");
+        match store.reload_if_changed() {
+            UserDictReloadOutcome::Reloaded { dict, warning } => {
+                assert_eq!(warning, None);
+                assert_eq!(dict.entries.len(), 1);
+                assert_eq!(dict.entries[0].reading, "へんかん");
+                assert_eq!(dict.entries[0].word, "変換");
+            }
+            UserDictReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        assert!(matches!(store.reload_if_changed(), UserDictReloadOutcome::Unchanged));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn user_dict_atomic_rename_with_same_length_is_detected() {
+        let path = temp_path("user-dict-renamed");
+        write_user_dict(&path, "へんかん", "変換");
+        let (mut store, dict, warning) = UserDictStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert_eq!(dict.entries.len(), 1);
+        assert_eq!(dict.entries[0].word, "変換");
+
+        // Same byte length as the file above, different word.
+        let replacement = path.with_extension("json.tmp");
+        write_user_dict(&replacement, "へんかん", "返還");
+        std::fs::rename(&replacement, &path).expect("rename over user dictionary");
+
+        match store.reload_if_changed() {
+            UserDictReloadOutcome::Reloaded { dict, warning } => {
+                assert_eq!(dict.entries.len(), 1);
+                assert_eq!(dict.entries[0].word, "返還");
+                assert_eq!(warning, None);
+            }
+            UserDictReloadOutcome::Unchanged => panic!("rename not detected"),
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn user_dict_corrupt_file_warns_once_without_contents() {
+        let path = temp_path("user-dict-corrupt");
+        let (mut store, dict, warning) = UserDictStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert!(dict.is_empty());
+
+        std::fs::write(&path, r#"{"version":1,"entries":[{"reading":"よみ","word":"単語"},]}"#)
+            .expect("write corrupt user dictionary");
+        match store.reload_if_changed() {
+            UserDictReloadOutcome::Reloaded { dict, warning } => {
+                assert!(dict.is_empty());
+                let warning = warning.expect("corrupt file should warn");
+                assert!(!warning.contains("よみ"), "warning must not include the reading");
+                assert!(!warning.contains("単語"), "warning must not include the word");
+            }
+            UserDictReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        // The warning is not repeated while the file stays the same.
+        assert!(matches!(store.reload_if_changed(), UserDictReloadOutcome::Unchanged));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn user_dict_deletion_restores_empty_dictionary() {
+        let path = temp_path("user-dict-deleted");
+        write_user_dict(&path, "へんかん", "変換");
+        let (mut store, dict, warning) = UserDictStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert_eq!(dict.entries.len(), 1);
+
+        std::fs::remove_file(&path).expect("remove user dictionary");
+        match store.reload_if_changed() {
+            UserDictReloadOutcome::Reloaded { dict, warning } => {
+                assert!(dict.is_empty());
+                assert_eq!(warning, None);
+            }
+            UserDictReloadOutcome::Unchanged => panic!("deletion not detected"),
+        }
     }
 }

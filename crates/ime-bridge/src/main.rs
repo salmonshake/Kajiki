@@ -88,6 +88,10 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             };
             match Engine::open(&dic, config) {
                 Ok(engine) => {
+                    let user_dict = settings::load_initial_user_dictionary();
+                    if !user_dict.is_empty() {
+                        engine.set_user_dictionary(user_dict);
+                    }
                     if let Some(warning) = engine.history_warning() {
                         log_line(warning);
                     }
