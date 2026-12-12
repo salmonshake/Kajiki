@@ -1181,6 +1181,15 @@ impl Dictionary {
         }
     }
 
+    /// Looks up a bigram cost by a precomputed [`crate::lex::lex_pair_hash`] value.
+    #[inline]
+    pub fn lex_bigram_cost_by_hash(&self, hash: u64) -> i32 {
+        match &self.lexb {
+            Some(table) => table.get(self.bytes(), hash),
+            None => 0,
+        }
+    }
+
     #[inline]
     pub fn connection_view(&self) -> &ConnectionView {
         &self.conn
@@ -2628,6 +2637,61 @@ mod tests {
     fn build_requires_connection() {
         let b = DictionaryBuilder::new();
         assert!(matches!(b.build(), Err(DictError::Format(_))));
+    }
+
+    #[test]
+    fn lex_bigram_cost_by_hash_matches_pair_hash() {
+        use crate::lex::{LEX_TAG_ADJ, LEX_TAG_NOUN, LEX_TAG_VERB};
+
+        let build = |with_lex: bool| {
+            let mut b = DictionaryBuilder::new();
+            b.add_entries(vec![RawEntry {
+                reading: "あめ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 100,
+                surface: "雨".into(),
+            }]);
+            b.set_connection(ConnectionMatrix {
+                size: 2,
+                costs: vec![0; 4],
+            });
+            b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+            if with_lex {
+                let h1 = crate::lex::lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
+                let h2 = crate::lex::lex_pair_hash(LEX_TAG_ADJ, "熱", LEX_TAG_NOUN, "スープ");
+                b.set_lex_bigrams(vec![(h1, -480), (h2, 320)], 16);
+            }
+            Dictionary::from_bytes(b.build().unwrap()).unwrap()
+        };
+
+        let dict = build(true);
+        assert!(dict.has_lex_bigrams());
+        let entries = [
+            (LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降", -480),
+            (LEX_TAG_ADJ, "熱", LEX_TAG_NOUN, "スープ", 320),
+        ];
+        for &(tag1, stem1, tag2, stem2, expected) in &entries {
+            let hash = crate::lex::lex_pair_hash(tag1, stem1, tag2, stem2);
+            assert_eq!(
+                dict.lex_bigram_cost_by_hash(hash),
+                expected,
+                "{stem1:?} -> {stem2:?}"
+            );
+            assert_eq!(
+                dict.lex_bigram_cost_by_hash(hash),
+                dict.lex_bigram_cost(tag1, stem1, tag2, stem2),
+                "{stem1:?} -> {stem2:?}"
+            );
+        }
+        let missing = crate::lex::lex_pair_hash(LEX_TAG_NOUN, "犬", LEX_TAG_VERB, "走");
+        assert_eq!(dict.lex_bigram_cost_by_hash(missing), 0);
+
+        let dict = build(false);
+        assert!(!dict.has_lex_bigrams());
+        let hash = crate::lex::lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
+        assert_eq!(dict.lex_bigram_cost_by_hash(hash), 0);
+        assert_eq!(dict.lex_bigram_cost(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"), 0);
     }
 
     #[test]

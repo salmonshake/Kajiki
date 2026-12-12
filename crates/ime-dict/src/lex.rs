@@ -54,9 +54,9 @@ pub fn lex_stem(tag: u8, surface: &str) -> &str {
     surface
 }
 
-/// 64-bit FNV-1a over `(tag1, stem1, 0xFF, tag2, stem2)` with SplitMix64 finalizer.
+/// FNV-1a over `(tag1, stem1, 0xFF)`, before the SplitMix64 finalizer.
 #[inline]
-pub fn lex_pair_hash(tag1: u8, stem1: &str, tag2: u8, stem2: &str) -> u64 {
+pub fn lex_stem_prefix_hash(tag1: u8, stem1: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let prime = 0x0000_0100_0000_01B3u64;
     let mut feed = |bytes: &[u8]| {
@@ -68,6 +68,21 @@ pub fn lex_pair_hash(tag1: u8, stem1: &str, tag2: u8, stem2: &str) -> u64 {
     feed(&[tag1]);
     feed(stem1.as_bytes());
     feed(&[0xFF]);
+    h
+}
+
+/// Continues [`lex_stem_prefix_hash`] with `(tag2, stem2)` and applies the
+/// SplitMix64 finalizer, matching [`lex_pair_hash`] bit for bit.
+#[inline]
+pub fn lex_pair_hash_from_prefix(prefix_hash: u64, tag2: u8, stem2: &str) -> u64 {
+    let mut h = prefix_hash;
+    let prime = 0x0000_0100_0000_01B3u64;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(prime);
+        }
+    };
     feed(&[tag2]);
     feed(stem2.as_bytes());
 
@@ -77,6 +92,12 @@ pub fn lex_pair_hash(tag1: u8, stem1: &str, tag2: u8, stem2: &str) -> u64 {
     h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 31;
     h
+}
+
+/// 64-bit FNV-1a over `(tag1, stem1, 0xFF, tag2, stem2)` with SplitMix64 finalizer.
+#[inline]
+pub fn lex_pair_hash(tag1: u8, stem1: &str, tag2: u8, stem2: &str) -> u64 {
+    lex_pair_hash_from_prefix(lex_stem_prefix_hash(tag1, stem1), tag2, stem2)
 }
 
 /// Zero-copy open-addressed lexical bigram table backed by a `LEXB` section.
@@ -272,6 +293,37 @@ mod tests {
         assert_eq!(lex_stem(LEX_TAG_VERB, "する"), "する");
         assert_eq!(lex_stem(LEX_TAG_ADJ, "熱い"), "熱");
         assert_eq!(lex_stem(LEX_TAG_NOUN, "写真"), "写真");
+    }
+
+    #[test]
+    fn prefix_hash_matches_pair_hash() {
+        let cases = [
+            (LEX_TAG_NOUN, "", LEX_TAG_VERB, ""),
+            (LEX_TAG_IGNORE, "", LEX_TAG_ADV, ""),
+            (LEX_TAG_NOUN, "ame", LEX_TAG_VERB, "furu"),
+            (LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"),
+            (LEX_TAG_ADJ, "熱", LEX_TAG_NOUN, "スープ"),
+            (
+                LEX_TAG_VERB,
+                "食べさせられる",
+                LEX_TAG_VERB,
+                "とても長い後語幹のテスト文字列",
+            ),
+            (
+                LEX_TAG_ADV,
+                "abcdefghijklmnopqrstuvwxyz0123456789",
+                LEX_TAG_NOUN,
+                "あいうえおかきくけこ",
+            ),
+        ];
+        for &(tag1, stem1, tag2, stem2) in &cases {
+            let prefix = lex_stem_prefix_hash(tag1, stem1);
+            assert_eq!(
+                lex_pair_hash_from_prefix(prefix, tag2, stem2),
+                lex_pair_hash(tag1, stem1, tag2, stem2),
+                "({tag1}, {stem1:?}, {tag2}, {stem2:?})"
+            );
+        }
     }
 
     #[test]

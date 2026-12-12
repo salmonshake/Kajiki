@@ -20,7 +20,8 @@ pub use format::{Dictionary, DictionaryBuilder, EntryMeta, PrefixMatch, Storage,
 pub use keys::Kana2Cache;
 pub use lex::{
     LEX_TAG_ADJ, LEX_TAG_ADV, LEX_TAG_IGNORE, LEX_TAG_NOUN, LEX_TAG_VERB, LexBigramTable,
-    encode_lex_bigrams, lex_pair_hash, lex_pos_tag, lex_stem, parse_lex_bigrams_tsv,
+    encode_lex_bigrams, lex_pair_hash, lex_pair_hash_from_prefix, lex_pos_tag, lex_stem,
+    lex_stem_prefix_hash, parse_lex_bigrams_tsv,
 };
 pub use mozc::{ConnectionMatrix, ParseStats, RawEntry};
 pub use pos::PosClass;
