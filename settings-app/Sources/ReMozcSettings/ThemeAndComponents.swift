@@ -3,8 +3,8 @@ import SettingsCore
 import SwiftUI
 
 enum Theme {
-    static let sidebarWidth: CGFloat = 196
-    static let windowWidth: CGFloat = 720
+    static let sidebarWidth: CGFloat = 230
+    static let windowWidth: CGFloat = 760
     static let windowHeight: CGFloat = 520
     static let windowMinWidth: CGFloat = 640
     static let windowMinHeight: CGFloat = 440
