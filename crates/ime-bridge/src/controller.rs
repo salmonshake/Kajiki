@@ -339,6 +339,9 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
         CandidateSource::HalfWidth | CandidateSource::HalfWidthKatakana => Some(Annotation::HalfWidth),
         CandidateSource::FullWidth => Some(Annotation::FullWidth),
         CandidateSource::Date => Some(Annotation::Date),
+        CandidateSource::Emoji => Some(Annotation::Emoji),
+        CandidateSource::Symbol => Some(Annotation::Symbol),
+        CandidateSource::Emoticon => Some(Annotation::Emoticon),
         _ => None,
     }
 }
@@ -351,5 +354,12 @@ mod tests {
     fn settings_menu_title_is_localized() {
         assert_eq!(settings_menu_title(Locale::Ja), "ReMozc の設定…");
         assert_eq!(settings_menu_title(Locale::En), "ReMozc Settings…");
+    }
+
+    #[test]
+    fn annotation_covers_emoji_symbol_and_emoticon() {
+        assert_eq!(annotation(CandidateSource::Emoji), Some(Annotation::Emoji));
+        assert_eq!(annotation(CandidateSource::Symbol), Some(Annotation::Symbol));
+        assert_eq!(annotation(CandidateSource::Emoticon), Some(Annotation::Emoticon));
     }
 }

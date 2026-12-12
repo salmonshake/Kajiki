@@ -158,6 +158,9 @@ pub enum Annotation {
     FullWidth,
     HalfWidth,
     Date,
+    Emoji,
+    Symbol,
+    Emoticon,
 }
 
 impl Annotation {
@@ -169,6 +172,12 @@ impl Annotation {
             (Annotation::HalfWidth, Locale::En) => "Half-width",
             (Annotation::Date, Locale::Ja) => "日付",
             (Annotation::Date, Locale::En) => "Date",
+            (Annotation::Emoji, Locale::Ja) => "絵文字",
+            (Annotation::Emoji, Locale::En) => "Emoji",
+            (Annotation::Symbol, Locale::Ja) => "記号",
+            (Annotation::Symbol, Locale::En) => "Symbol",
+            (Annotation::Emoticon, Locale::Ja) => "顔文字",
+            (Annotation::Emoticon, Locale::En) => "Emoticon",
         }
     }
 }
@@ -323,6 +332,12 @@ mod tests {
     fn labels_in_both_languages() {
         assert_eq!(Annotation::HalfWidth.label(Locale::Ja), "[半]");
         assert_eq!(Annotation::Date.label(Locale::En), "Date");
+        assert_eq!(Annotation::Emoji.label(Locale::Ja), "絵文字");
+        assert_eq!(Annotation::Emoji.label(Locale::En), "Emoji");
+        assert_eq!(Annotation::Symbol.label(Locale::Ja), "記号");
+        assert_eq!(Annotation::Symbol.label(Locale::En), "Symbol");
+        assert_eq!(Annotation::Emoticon.label(Locale::Ja), "顔文字");
+        assert_eq!(Annotation::Emoticon.label(Locale::En), "Emoticon");
         assert_eq!(footer_hint(Locale::En), "Space Next");
         assert_eq!(prediction_hint(Locale::Ja, true), "Enter で確定");
         assert_eq!(Locale::from_first_language(Some("en-JP")), Locale::En);
