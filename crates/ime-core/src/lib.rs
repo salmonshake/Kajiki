@@ -25,5 +25,6 @@ pub use engine::{Conversion, Engine, EngineConfig, EngineError, Segment};
 pub use ime_dict::Dictionary;
 pub use romaji::{Composer, romaji_to_hiragana};
 pub use settings::{
-    CandidateFontSize, CandidateLayout, Punctuation, RomajiConfig, Settings, SlashKey, YenKey,
+    CandidateFontSize, CandidateLayout, InputModes, Punctuation, RomajiConfig, Settings, SlashKey,
+    YenKey,
 };

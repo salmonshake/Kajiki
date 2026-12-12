@@ -134,6 +134,28 @@ pub enum UiLanguage {
     En,
 }
 
+/// Optional input modes that can be switched to in addition to Hiragana and Direct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputModes {
+    /// Full-width Katakana mode.
+    pub katakana: bool,
+    /// Full-width Roman (alphanumeric) mode.
+    pub fullwidth_roman: bool,
+    /// Half-width Katakana mode.
+    pub halfwidth_katakana: bool,
+}
+
+impl Default for InputModes {
+    fn default() -> Self {
+        Self {
+            katakana: true,
+            fullwidth_roman: true,
+            halfwidth_katakana: true,
+        }
+    }
+}
+
 /// Romaji conversion behavior derived from [`Settings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RomajiConfig {
@@ -171,6 +193,8 @@ pub struct Settings {
     pub candidate_layout: CandidateLayout,
     /// Language of ReMozc's own UI.
     pub ui_language: UiLanguage,
+    /// Optional input modes that can be switched to.
+    pub input_modes: InputModes,
     /// Whether conversion learning is enabled.
     pub learning_enabled: bool,
     /// Whether emoji, symbol, and emoticon candidates are appended to
@@ -195,6 +219,7 @@ impl Default for Settings {
             candidate_font_size: CandidateFontSize::default(),
             candidate_layout: CandidateLayout::default(),
             ui_language: UiLanguage::default(),
+            input_modes: InputModes::default(),
             learning_enabled: true,
             emoji_candidates_enabled: true,
             reset_history_seq: 0,
@@ -285,6 +310,14 @@ mod tests {
         assert_eq!(settings.candidate_font_size, CandidateFontSize::Medium);
         assert_eq!(settings.candidate_layout, CandidateLayout::List);
         assert_eq!(settings.ui_language, UiLanguage::System);
+        assert_eq!(
+            settings.input_modes,
+            InputModes {
+                katakana: true,
+                fullwidth_roman: true,
+                halfwidth_katakana: true,
+            }
+        );
         assert!(settings.learning_enabled);
         assert!(settings.emoji_candidates_enabled);
         assert_eq!(settings.reset_history_seq, 0);
@@ -312,6 +345,11 @@ mod tests {
             candidate_font_size: CandidateFontSize::Large,
             candidate_layout: CandidateLayout::Grid,
             ui_language: UiLanguage::En,
+            input_modes: InputModes {
+                katakana: false,
+                fullwidth_roman: true,
+                halfwidth_katakana: false,
+            },
             learning_enabled: false,
             emoji_candidates_enabled: false,
             reset_history_seq: 42,
@@ -343,6 +381,7 @@ mod tests {
         assert_eq!(parsed.candidate_font_size, CandidateFontSize::Medium);
         assert_eq!(parsed.candidate_layout, CandidateLayout::List);
         assert_eq!(parsed.ui_language, UiLanguage::System);
+        assert_eq!(parsed.input_modes, InputModes::default());
         assert!(parsed.learning_enabled);
         assert!(parsed.emoji_candidates_enabled);
         assert_eq!(parsed.reset_history_seq, 0);
@@ -353,6 +392,39 @@ mod tests {
         let parsed = Settings::from_json_slice(br#"{"emoji_candidates_enabled":false}"#)
             .expect("parse emoji_candidates_enabled");
         assert!(!parsed.emoji_candidates_enabled);
+    }
+
+    #[test]
+    fn input_modes_default_to_all_enabled() {
+        let settings = Settings::default();
+        assert_eq!(settings.input_modes, InputModes::default());
+        assert!(settings.input_modes.katakana);
+        assert!(settings.input_modes.fullwidth_roman);
+        assert!(settings.input_modes.halfwidth_katakana);
+    }
+
+    #[test]
+    fn partial_input_modes_json_fills_missing_modes_with_true() {
+        let parsed = Settings::from_json_slice(br#"{"input_modes":{"halfwidth_katakana":false}}"#)
+            .expect("parse partial input_modes");
+        assert!(parsed.input_modes.katakana);
+        assert!(parsed.input_modes.fullwidth_roman);
+        assert!(!parsed.input_modes.halfwidth_katakana);
+    }
+
+    #[test]
+    fn input_modes_round_trip() {
+        let settings = Settings {
+            input_modes: InputModes {
+                katakana: false,
+                fullwidth_roman: true,
+                halfwidth_katakana: false,
+            },
+            ..Settings::default()
+        };
+        let json = serde_json::to_vec(&settings).expect("serialize input_modes");
+        let parsed = Settings::from_json_slice(&json).expect("deserialize input_modes");
+        assert_eq!(parsed.input_modes, settings.input_modes);
     }
 
     #[test]
