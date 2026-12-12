@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use chrono::NaiveDate;
 use ime_dict::lex::{LEX_TAG_IGNORE, lex_pos_tag};
-use ime_dict::{Dictionary, Kana2Cache, PosClass};
+use ime_dict::{Dictionary, Kana2Cache, PosClass, SymbolKind};
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
 
@@ -28,6 +28,10 @@ use crate::viterbi::{ConnCost, FastConn, INF, Span, ViterbiScratch};
 
 /// Rank cost of dictionary words listed for a segment's exact reading.
 const LOOKUP_COST: i32 = 35_000;
+
+/// Rank cost of emoji, symbol, and emoticon candidates (they follow normal
+/// conversion candidates).
+const SYMBOL_COST: i32 = 45_000;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -51,6 +55,9 @@ pub struct EngineConfig {
     pub parallel_min_chars: usize,
     /// Mozc's particle_omission_transition_cost_bonus (0 turns it off).
     pub particle_omission_bonus: i32,
+    /// Whether emoji, symbol, and emoticon candidates are appended to
+    /// segment candidates.
+    pub emoji_candidates_enabled: bool,
 }
 
 impl Default for EngineConfig {
@@ -65,6 +72,7 @@ impl Default for EngineConfig {
             threads: 4,
             parallel_min_chars: 24,
             particle_omission_bonus: PARTICLE_OMISSION_BONUS,
+            emoji_candidates_enabled: true,
         }
     }
 }
@@ -369,6 +377,9 @@ pub struct Engine {
     history_warning: Option<String>,
     /// Live digit-width setting (the config holds the startup value).
     fullwidth_digits: AtomicBool,
+    /// Live emoji/symbol/emoticon candidate setting (the config holds the
+    /// startup value).
+    emoji_candidates_enabled: AtomicBool,
     config: EngineConfig,
     pool: OnceLock<rayon::ThreadPool>,
     /// POS ids of family and given names (skipped by the collocation rewriter).
@@ -446,6 +457,7 @@ impl Engine {
             history: RwLock::new(history),
             history_warning,
             fullwidth_digits: AtomicBool::new(config.fullwidth_digits),
+            emoji_candidates_enabled: AtomicBool::new(config.emoji_candidates_enabled),
             config,
             pool: OnceLock::new(),
         })
@@ -1157,6 +1169,18 @@ impl Engine {
         self.fullwidth_digits.store(enabled, Ordering::Relaxed);
     }
 
+    /// Whether emoji, symbol, and emoticon candidates are appended to
+    /// segment candidates.
+    pub fn emoji_candidates_enabled(&self) -> bool {
+        self.emoji_candidates_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Changes the emoji/symbol/emoticon candidate setting without rebuilding
+    /// the engine.
+    pub fn set_emoji_candidates_enabled(&self, enabled: bool) {
+        self.emoji_candidates_enabled.store(enabled, Ordering::Relaxed);
+    }
+
     /// Clears the history when `seq` is newer than the last applied reset and
     /// persists the result. Replaying an old `seq` keeps what was learned since.
     pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
@@ -1731,6 +1755,32 @@ impl Engine {
         }
     }
 
+    /// Appends emoji, symbol, and emoticon candidates registered for the exact
+    /// `span_reading`, skipping surfaces that are already present.
+    fn append_symbol_candidates(
+        &self,
+        span_reading: &str,
+        seen: &mut SeenSet,
+        out: &mut Vec<Candidate>,
+    ) {
+        if !self.emoji_candidates_enabled() || !self.dict.has_symbols() {
+            return;
+        }
+        let mut idx = 0i32;
+        self.dict.for_each_symbol(span_reading, |surface, kind| {
+            if !seen.insert_secondary(surface) {
+                return;
+            }
+            let source = match kind {
+                SymbolKind::Symbol => CandidateSource::Symbol,
+                SymbolKind::Emoji => CandidateSource::Emoji,
+                SymbolKind::Emoticon => CandidateSource::Emoticon,
+            };
+            out.push(Candidate::new(surface, span_reading, SYMBOL_COST + idx, source));
+            idx += 1;
+        });
+    }
+
     /// Shared `finish_assemble` for single-segment conversions where `sent_cands` is a prefix of
     /// `seg_cands` (containing at least the same top-3 candidates) and `bufs.seen` holds `seg_cands`.
     fn finish_single_seg_pair(
@@ -1899,6 +1949,7 @@ impl Engine {
                     }
                 });
             }
+            self.append_symbol_candidates(span_reading, bufs.seen, seg_cands);
         }
         ctx.history.rerank(seg_cands);
         ctx.history.rerank(sent_cands);
@@ -2025,6 +2076,7 @@ impl Engine {
                     }
                 });
             }
+            self.append_symbol_candidates(span_reading, bufs.seen, out);
         }
         ctx.history.rerank(out);
     }
@@ -2953,5 +3005,165 @@ mod tests {
         assert_eq!(single.segments.len(), 1);
         assert_eq!(single.candidates[0].surface, "雨が降る");
         assert_eq!(single, single_sequential.convert("あめがふる"));
+    }
+
+    fn build_symbol_test_dict(
+        entries: Vec<ime_dict::RawEntry>,
+        symbols: Vec<(&str, &str, SymbolKind)>,
+    ) -> Dictionary {
+        use ime_dict::RawSymbolEntry;
+
+        let pos_names = vec![
+            "BOS/EOS,*,*,*,*,*,*".to_string(),
+            "名詞,一般,*,*,*,*,*".to_string(),
+        ];
+        let mut b = ime_dict::DictionaryBuilder::new();
+        b.add_entries(entries);
+        let n = pos_names.len();
+        b.set_connection(ime_dict::ConnectionMatrix {
+            size: n,
+            costs: vec![0; n * n],
+        });
+        b.set_pos_names(pos_names);
+        b.add_symbols(
+            symbols
+                .into_iter()
+                .map(|(reading, surface, kind)| RawSymbolEntry {
+                    reading: reading.to_string(),
+                    surface: surface.to_string(),
+                    kind,
+                })
+                .collect(),
+        );
+        Dictionary::from_bytes(b.build().expect("build symbol test dict"))
+            .expect("load symbol test dict")
+    }
+
+    fn symbol_engine() -> Engine {
+        let entries = vec![entry("えがお", 1, 1, 1000, "笑顔")];
+        let symbols = vec![
+            ("えがお", "😀", SymbolKind::Emoji),
+            ("えがお", "→", SymbolKind::Symbol),
+            ("えがお", "(^^)", SymbolKind::Emoticon),
+        ];
+        Engine::new(
+            build_symbol_test_dict(entries, symbols),
+            EngineConfig::default(),
+        )
+        .expect("engine")
+    }
+
+    #[test]
+    fn symbol_candidates_follow_conversion_candidates() {
+        let e = symbol_engine();
+        assert!(e.emoji_candidates_enabled());
+        let conv = e.convert("えがお");
+
+        // Sentence candidates never receive symbols.
+        assert_eq!(conv.candidates[0].surface, "笑顔");
+        for surface in ["😀", "→", "(^^)"] {
+            assert!(
+                !conv.candidates.iter().any(|c| c.surface == surface),
+                "unexpected sentence candidate {surface}: {:?}",
+                surfaces(&conv.candidates)
+            );
+        }
+
+        let seg = &conv.segments[0].candidates;
+        assert_eq!(seg[0].surface, "笑顔", "best candidate changed: {:?}", surfaces(seg));
+        let last_conversion = seg
+            .iter()
+            .rposition(|c| {
+                !matches!(
+                    c.source,
+                    CandidateSource::Emoji | CandidateSource::Symbol | CandidateSource::Emoticon
+                )
+            })
+            .expect("conversion candidate");
+        for (surface, source) in [
+            ("😀", CandidateSource::Emoji),
+            ("→", CandidateSource::Symbol),
+            ("(^^)", CandidateSource::Emoticon),
+        ] {
+            let pos = seg
+                .iter()
+                .position(|c| c.surface == surface)
+                .unwrap_or_else(|| panic!("missing {surface}: {:?}", surfaces(seg)));
+            assert_eq!(seg[pos].source, source, "{surface}");
+            assert_eq!(seg[pos].reading, "えがお");
+            assert!(pos > last_conversion, "{surface} before normal candidates");
+        }
+    }
+
+    #[test]
+    fn emoji_candidates_can_be_toggled_without_rebuilding() {
+        let e = symbol_engine();
+        e.set_emoji_candidates_enabled(false);
+        assert!(!e.emoji_candidates_enabled());
+        let off = e.convert("えがお");
+        assert!(
+            !off.segments[0].candidates.iter().any(|c| matches!(
+                c.source,
+                CandidateSource::Emoji | CandidateSource::Symbol | CandidateSource::Emoticon
+            )),
+            "{:?}",
+            surfaces(&off.segments[0].candidates)
+        );
+
+        e.set_emoji_candidates_enabled(true);
+        assert!(e.emoji_candidates_enabled());
+        let on = e.convert("えがお");
+        assert!(
+            on.segments[0]
+                .candidates
+                .iter()
+                .any(|c| c.source == CandidateSource::Emoji),
+            "{:?}",
+            surfaces(&on.segments[0].candidates)
+        );
+    }
+
+    #[test]
+    fn duplicate_symbol_surfaces_are_not_appended_twice() {
+        let entries = vec![entry("やじるし", 1, 1, 1000, "→")];
+        let symbols = vec![
+            ("やじるし", "→", SymbolKind::Symbol),
+            ("やじるし", "⇒", SymbolKind::Symbol),
+        ];
+        let e = Engine::new(
+            build_symbol_test_dict(entries, symbols),
+            EngineConfig::default(),
+        )
+        .expect("engine");
+        let conv = e.convert("やじるし");
+        let seg = &conv.segments[0].candidates;
+        let arrows: Vec<&Candidate> = seg.iter().filter(|c| c.surface == "→").collect();
+        assert_eq!(arrows.len(), 1, "{:?}", surfaces(seg));
+        assert_eq!(arrows[0].source, CandidateSource::Conversion);
+        // The symbol table itself is active: the non-duplicate entry is appended.
+        assert!(
+            seg.iter()
+                .any(|c| c.surface == "⇒" && c.source == CandidateSource::Symbol),
+            "{:?}",
+            surfaces(seg)
+        );
+    }
+
+    #[test]
+    fn learned_emoji_is_promoted_and_keeps_its_source() {
+        let e = symbol_engine();
+        let emoji = e.convert("えがお").segments[0]
+            .candidates
+            .iter()
+            .find(|c| c.surface == "😀")
+            .expect("😀")
+            .clone();
+        e.learn(&emoji);
+
+        let again = e.convert("えがお");
+        assert_eq!(again.candidates[0].surface, "😀");
+        let top = &again.segments[0].candidates[0];
+        assert_eq!(top.surface, "😀");
+        assert_eq!(top.source, CandidateSource::Emoji);
     }
 }

@@ -160,6 +160,9 @@ pub struct Settings {
     pub ui_language: UiLanguage,
     /// Whether conversion learning is enabled.
     pub learning_enabled: bool,
+    /// Whether emoji, symbol, and emoticon candidates are appended to
+    /// segment candidates.
+    pub emoji_candidates_enabled: bool,
     /// Sequence number used to request a history reset.
     pub reset_history_seq: u64,
 }
@@ -179,6 +182,7 @@ impl Default for Settings {
             candidate_font_size: CandidateFontSize::default(),
             ui_language: UiLanguage::default(),
             learning_enabled: true,
+            emoji_candidates_enabled: true,
             reset_history_seq: 0,
         }
     }
@@ -267,6 +271,7 @@ mod tests {
         assert_eq!(settings.candidate_font_size, CandidateFontSize::Medium);
         assert_eq!(settings.ui_language, UiLanguage::System);
         assert!(settings.learning_enabled);
+        assert!(settings.emoji_candidates_enabled);
         assert_eq!(settings.reset_history_seq, 0);
         assert_eq!(
             settings.romaji(),
@@ -292,6 +297,7 @@ mod tests {
             candidate_font_size: CandidateFontSize::Large,
             ui_language: UiLanguage::En,
             learning_enabled: false,
+            emoji_candidates_enabled: false,
             reset_history_seq: 42,
         };
         let json = serde_json::to_vec(&settings).expect("serialize settings");
@@ -321,7 +327,15 @@ mod tests {
         assert_eq!(parsed.candidate_font_size, CandidateFontSize::Medium);
         assert_eq!(parsed.ui_language, UiLanguage::System);
         assert!(parsed.learning_enabled);
+        assert!(parsed.emoji_candidates_enabled);
         assert_eq!(parsed.reset_history_seq, 0);
+    }
+
+    #[test]
+    fn emoji_candidates_can_be_disabled_in_json() {
+        let parsed = Settings::from_json_slice(br#"{"emoji_candidates_enabled":false}"#)
+            .expect("parse emoji_candidates_enabled");
+        assert!(!parsed.emoji_candidates_enabled);
     }
 
     #[test]

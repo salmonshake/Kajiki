@@ -18,6 +18,12 @@ pub enum CandidateSource {
     Date,
     /// Promoted by the user history.
     History,
+    /// Emoji from the dictionary's `SYMB` section.
+    Emoji,
+    /// Symbol from the dictionary's `SYMB` section.
+    Symbol,
+    /// Emoticon from the dictionary's `SYMB` section.
+    Emoticon,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
