@@ -52,7 +52,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>ComponentInputModeDict</key>
   <dict>
     <key>tsVisibleInputModeOrderedArrayKey</key>
-    <array><string>$BUNDLE_ID.Japanese</string></array>
+    <array>
+      <string>$BUNDLE_ID.Japanese</string>
+      <string>$BUNDLE_ID.Japanese.Katakana</string>
+      <string>$BUNDLE_ID.Japanese.FullWidthRoman</string>
+      <string>$BUNDLE_ID.Japanese.HalfWidthKana</string>
+      <string>$BUNDLE_ID.Roman</string>
+    </array>
     <key>tsInputModeListKey</key>
     <dict>
       <key>$BUNDLE_ID.Japanese</key>
@@ -65,6 +71,46 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <key>tsInputModeDefaultStateKey</key><true/>
         <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
       </dict>
+      <key>$BUNDLE_ID.Japanese.Katakana</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.Japanese.Katakana</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smJapanese</string>
+        <key>tsInputModePrimaryInScriptKey</key><false/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><false/>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>$BUNDLE_ID.Japanese.FullWidthRoman</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.Japanese.FullWidthRoman</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smJapanese</string>
+        <key>tsInputModePrimaryInScriptKey</key><false/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><false/>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>$BUNDLE_ID.Japanese.HalfWidthKana</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.Japanese.HalfWidthKana</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smJapanese</string>
+        <key>tsInputModePrimaryInScriptKey</key><false/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><false/>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
+      <key>$BUNDLE_ID.Roman</key>
+      <dict>
+        <key>TISInputSourceID</key><string>$BUNDLE_ID.Roman</string>
+        <key>TISIntendedLanguage</key><string>ja</string>
+        <key>tsInputModeScriptKey</key><string>smRoman</string>
+        <key>tsInputModePrimaryInScriptKey</key><true/>
+        <key>tsInputModeIsVisibleKey</key><true/>
+        <key>tsInputModeDefaultStateKey</key><false/>
+        <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
+      </dict>
     </dict>
   </dict>
 </dict>
@@ -73,11 +119,19 @@ PLIST
 
 
 # Display names for the input source list and the input menu (without them
-# macOS shows the raw input-mode ID).
+# macOS shows the raw input-mode ID). The extra modes are off until enabled in
+# System Settings; Ctrl+Shift+J/K/L/;/' switch modes either way.
+names_ja=("ReMozc" "カタカナ (ReMozc)" "全角英字 (ReMozc)" "半角カナ (ReMozc)" "英字 (ReMozc)")
+names_en=("ReMozc" "Katakana (ReMozc)" "Full-width Roman (ReMozc)" "Half-width Katakana (ReMozc)" "Alphanumeric (ReMozc)")
+mode_ids=("$BUNDLE_ID.Japanese" "$BUNDLE_ID.Japanese.Katakana" "$BUNDLE_ID.Japanese.FullWidthRoman" "$BUNDLE_ID.Japanese.HalfWidthKana" "$BUNDLE_ID.Roman")
 for lang in ja en; do
   mkdir -p "$APP/Contents/Resources/$lang.lproj"
-  printf '"CFBundleName" = "ReMozc";\n"CFBundleDisplayName" = "ReMozc";\n"%s.Japanese" = "ReMozc";\n"%s" = "ReMozc";\n' \
-    "$BUNDLE_ID" "$BUNDLE_ID" > "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+  out="$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+  printf '"CFBundleName" = "ReMozc";\n"CFBundleDisplayName" = "ReMozc";\n"%s" = "ReMozc";\n' "$BUNDLE_ID" > "$out"
+  for i in 0 1 2 3 4; do
+    if [ "$lang" = ja ]; then name=${names_ja[$i]}; else name=${names_en[$i]}; fi
+    printf '"%s" = "%s";\n' "${mode_ids[$i]}" "$name" >> "$out"
+  done
 done
 
 plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
