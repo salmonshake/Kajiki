@@ -4,7 +4,6 @@ import SwiftUI
 struct InputView: View {
     let viewModel: SettingsViewModel
 
-    @State private var typingMethod = 0
 
     var body: some View {
         Form {
@@ -72,25 +71,6 @@ struct InputView: View {
                     )
                 }
                 .accessibilityHint(viewModel.text(.inputModesHelp))
-
-                LabeledContent {
-                    HStack(spacing: Theme.spaceSM) {
-                        ComingSoonBadge(text: viewModel.text(.comingSoonBadge))
-                        Picker("", selection: $typingMethod) {
-                            Text(viewModel.text(.typingMethodRomaji)).tag(0)
-                            Text(viewModel.text(.typingMethodKana)).tag(1)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .fixedSize()
-                        .disabled(true)
-                    }
-                } label: {
-                    SettingRowLabel(
-                        title: viewModel.text(.typingMethodLabel),
-                        subtitle: viewModel.text(.typingMethodHelp)
-                    )
-                }
             }
         }
         .formStyle(.grouped)

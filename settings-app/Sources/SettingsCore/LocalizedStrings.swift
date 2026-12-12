@@ -39,10 +39,6 @@ public enum StringKey: String, CaseIterable, Sendable {
     case inputModeKatakana
     case inputModeFullwidthRoman
     case inputModeHalfwidthKatakana
-    case typingMethodLabel
-    case typingMethodHelp
-    case typingMethodRomaji
-    case typingMethodKana
 
     case predictionSectionPredictions
     case predictionEnabledLabel
@@ -170,16 +166,12 @@ public enum LocalizedStrings {
         .fullwidthDigitsHelp: "オフにすると半角数字で入力します",
         .spaceHalfwidthLabel: "スペースを常に半角で入力",
         .spaceHalfwidthHelp: "Shift キーを押さずに半角スペースを入力します",
-        .inputSectionModes: "入力モードと方式",
+        .inputSectionModes: "入力モード",
         .inputModesLabel: "使用する入力モード",
         .inputModesHelp: "ひらがな・英字に加えて入力メニューに表示するモード",
         .inputModeKatakana: "カタカナ",
         .inputModeFullwidthRoman: "全角英字",
         .inputModeHalfwidthKatakana: "半角カナ",
-        .typingMethodLabel: "入力方式",
-        .typingMethodHelp: "日本語のキー配列を選択します",
-        .typingMethodRomaji: "ローマ字",
-        .typingMethodKana: "かな",
 
         .predictionSectionPredictions: "予測候補",
         .predictionEnabledLabel: "予測候補を表示",
@@ -297,16 +289,12 @@ public enum LocalizedStrings {
         .fullwidthDigitsHelp: "When off, half-width numerals are entered.",
         .spaceHalfwidthLabel: "Always enter half-width space",
         .spaceHalfwidthHelp: "Enter a half-width space without holding the Shift key.",
-        .inputSectionModes: "Input Modes & Typing Method",
+        .inputSectionModes: "Input Modes",
         .inputModesLabel: "Input modes",
         .inputModesHelp: "Modes shown in the input menu in addition to Hiragana and Alphanumeric.",
         .inputModeKatakana: "Katakana",
         .inputModeFullwidthRoman: "Full-width Roman",
         .inputModeHalfwidthKatakana: "Half-width Katakana",
-        .typingMethodLabel: "Typing method",
-        .typingMethodHelp: "Choose the Japanese keyboard layout.",
-        .typingMethodRomaji: "Romaji",
-        .typingMethodKana: "Kana",
 
         .predictionSectionPredictions: "Predictions",
         .predictionEnabledLabel: "Show predictions",

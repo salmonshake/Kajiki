@@ -18,7 +18,7 @@ ReMozc（日本語入力メソッド）に同梱する、macOS 14 以降向け S
 | `settings-general` | 設定ウインドウ（一般） | メイン（初期画面） | 表示言語の設定 | [settings-general.html](mockups/settings-general.html) |
 | `settings-general-unregistered` | 設定ウインドウ（一般・入力ソース未追加時） | メイン状態差分 | ReMozc がシステム入力ソースに未追加のときの案内バナー表示 | [settings-general-unregistered.html](mockups/settings-general-unregistered.html) |
 | `settings-general-en` | 設定ウインドウ（一般・英語表示） | 英語版見本 | 表示言語を English にしたときの「一般」画面 | [settings-general-en.html](mockups/settings-general-en.html) |
-| `settings-input` | 設定ウインドウ（入力） | メイン | 文字・記号、入力モード・入力方式の設定 | [settings-input.html](mockups/settings-input.html) |
+| `settings-input` | 設定ウインドウ（入力） | メイン | 文字・記号、入力モードの設定 | [settings-input.html](mockups/settings-input.html) |
 | `settings-input-en` | 設定ウインドウ（入力・英語表示） | 英語版見本 | 表示言語を English にしたときの「入力」画面 | [settings-input-en.html](mockups/settings-input-en.html) |
 | `settings-prediction` | 設定ウインドウ（予測と候補） | メイン | 予測候補の条件と候補ウインドウ表示の設定 | [settings-prediction.html](mockups/settings-prediction.html) |
 | `settings-dictionary` | 設定ウインドウ（学習と辞書） | メイン | 変換学習の制御・リセット、ユーザー辞書一覧 | [settings-dictionary.html](mockups/settings-dictionary.html) |
@@ -97,7 +97,6 @@ flowchart LR
 | 文字と記号 | 数字を全角で入力 | `Toggle` | オン／オフ（既定: オフ） | 「オフにすると半角数字で入力します」 | 有効 |
 | 文字と記号 | スペースを常に半角で入力 | `Toggle` | オン／オフ（既定: オン） | 「Shift キーを押さずに半角スペースを入力します」 | 有効 |
 | 入力モードと方式 | 使用する入力モード | チェックボックス群 | カタカナ（既定オン）／全角英字／半角カナ | 「ひらがな・英字に加えて入力メニューに表示するモード」 | 無効（準備中） |
-| 入力モードと方式 | 入力方式 | `Picker` (.segmented) | `ローマ字`（既定）／ `かな` | 「日本語のキー配列を選択します」 | 無効（準備中） |
 
 ### 2. 設定ウインドウ — 予測と候補（`settings-prediction`）
 - **構成**: `Form(.grouped)` に 2 セクション（「予測候補」「候補ウインドウ」）。
@@ -185,7 +184,6 @@ flowchart LR
 | 項目名 | 使用する入力モード | Input modes |
 | 補足 | ひらがな・英字に加えて入力メニューに表示するモード | Modes shown in the input menu in addition to Hiragana and Alphanumeric. |
 | 選択肢 | カタカナ ／ 全角英字 ／ 半角カナ | Katakana / Full-width Roman / Half-width Katakana |
-| 項目名 | 入力方式 | Typing method |
 | 補足 | 日本語のキー配列を選択します | Choose the Japanese keyboard layout. |
 | 選択肢 | ローマ字 ／ かな | Romaji / Kana |
 
@@ -322,3 +320,6 @@ flowchart LR
   - ReMozc が入力ソースに未追加のときの案内バナーを「一般」画面（[settings-general-unregistered.html](mockups/settings-general-unregistered.html)）へ移動。
   - 英語版モックアップ 2 枚（[settings-general-en.html](mockups/settings-general-en.html)、[settings-input-en.html](mockups/settings-input-en.html)）を追加し、長い英語ラベルでも行崩れしないレイアウトを確認・反映。
   - `design.md` に全項目の日英対訳表（項目名・補足・選択肢）を追加。
+
+
+> 2026-12-13: 「入力方式（ローマ字／かな）」は外した（かな入力は作らない）。
