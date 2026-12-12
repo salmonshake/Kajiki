@@ -4,9 +4,6 @@ import SwiftUI
 struct InputView: View {
     let viewModel: SettingsViewModel
 
-    @State private var katakanaEnabled = true
-    @State private var fullwidthRomanEnabled = false
-    @State private var halfwidthKatakanaEnabled = false
     @State private var typingMethod = 0
 
     var body: some View {
@@ -58,14 +55,14 @@ struct InputView: View {
                 .accessibilityHint(viewModel.text(.spaceHalfwidthHelp))
             }
 
-            Section {
+            Section(viewModel.text(.inputSectionModes)) {
                 LabeledContent {
                     HStack(spacing: Theme.spaceMD) {
-                        Toggle(viewModel.text(.inputModeKatakana), isOn: $katakanaEnabled)
+                        Toggle(viewModel.text(.inputModeKatakana), isOn: viewModel.binding(\.inputModes.katakana))
                             .toggleStyle(.checkbox)
-                        Toggle(viewModel.text(.inputModeFullwidthRoman), isOn: $fullwidthRomanEnabled)
+                        Toggle(viewModel.text(.inputModeFullwidthRoman), isOn: viewModel.binding(\.inputModes.fullwidthRoman))
                             .toggleStyle(.checkbox)
-                        Toggle(viewModel.text(.inputModeHalfwidthKatakana), isOn: $halfwidthKatakanaEnabled)
+                        Toggle(viewModel.text(.inputModeHalfwidthKatakana), isOn: viewModel.binding(\.inputModes.halfwidthKatakana))
                             .toggleStyle(.checkbox)
                     }
                 } label: {
@@ -74,27 +71,25 @@ struct InputView: View {
                         subtitle: viewModel.text(.inputModesHelp)
                     )
                 }
-                .disabled(true)
+                .accessibilityHint(viewModel.text(.inputModesHelp))
 
                 LabeledContent {
-                    Picker("", selection: $typingMethod) {
-                        Text(viewModel.text(.typingMethodRomaji)).tag(0)
-                        Text(viewModel.text(.typingMethodKana)).tag(1)
+                    HStack(spacing: Theme.spaceSM) {
+                        ComingSoonBadge(text: viewModel.text(.comingSoonBadge))
+                        Picker("", selection: $typingMethod) {
+                            Text(viewModel.text(.typingMethodRomaji)).tag(0)
+                            Text(viewModel.text(.typingMethodKana)).tag(1)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                        .disabled(true)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
                 } label: {
                     SettingRowLabel(
                         title: viewModel.text(.typingMethodLabel),
                         subtitle: viewModel.text(.typingMethodHelp)
                     )
-                }
-                .disabled(true)
-            } header: {
-                HStack(spacing: Theme.spaceSM) {
-                    Text(viewModel.text(.inputSectionModes))
-                    ComingSoonBadge(text: viewModel.text(.comingSoonBadge))
                 }
             }
         }

@@ -5,8 +5,6 @@ struct PredictionView: View {
     let viewModel: SettingsViewModel
 
     @State private var typoCorrection = false
-    @State private var candidateLayout = 0
-    @State private var showEmojiSymbols = false
 
     var body: some View {
         Form {
@@ -80,32 +78,20 @@ struct PredictionView: View {
                     .fixedSize()
                 }
 
-                LabeledContent {
-                    HStack(spacing: Theme.spaceSM) {
-                        ComingSoonBadge(text: viewModel.text(.comingSoonBadge))
-                        Picker("", selection: $candidateLayout) {
-                            Text(viewModel.text(.candidateLayoutVertical)).tag(0)
-                            Text(viewModel.text(.candidateLayoutGrid)).tag(1)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .fixedSize()
-                        .disabled(true)
+                LabeledContent(viewModel.text(.candidateLayoutLabel)) {
+                    Picker("", selection: viewModel.binding(\.candidateLayout)) {
+                        Text(viewModel.text(.candidateLayoutVertical)).tag(CandidateLayout.list)
+                        Text(viewModel.text(.candidateLayoutGrid)).tag(CandidateLayout.grid)
                     }
-                } label: {
-                    Text(viewModel.text(.candidateLayoutLabel))
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
 
-                LabeledContent {
-                    HStack(spacing: Theme.spaceSM) {
-                        ComingSoonBadge(text: viewModel.text(.comingSoonBadge))
-                        Toggle("", isOn: $showEmojiSymbols)
-                            .labelsHidden()
-                            .disabled(true)
-                    }
-                } label: {
-                    Text(viewModel.text(.showEmojiSymbolsLabel))
-                }
+                Toggle(
+                    viewModel.text(.showEmojiSymbolsLabel),
+                    isOn: viewModel.binding(\.emojiCandidatesEnabled)
+                )
             }
         }
         .formStyle(.grouped)
