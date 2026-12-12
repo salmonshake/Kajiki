@@ -15,6 +15,8 @@ pub enum Key {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
     ShiftLeft,
     ShiftRight,
     Eisu,
@@ -23,6 +25,15 @@ pub enum Key {
     /// The JIS `¥` key.
     Yen,
 }
+
+/// Candidates per page in the list layout.
+pub const CANDIDATE_LIST_PAGE_SIZE: usize = 9;
+/// Columns in the grid layout.
+pub const CANDIDATE_GRID_COLS: usize = 4;
+/// Rows in the grid layout.
+pub const CANDIDATE_GRID_ROWS: usize = 9;
+/// Candidates per page in the grid layout.
+pub const CANDIDATE_GRID_PAGE_SIZE: usize = CANDIDATE_GRID_COLS * CANDIDATE_GRID_ROWS;
 
 /// From this many typed chars, the conversion of the whole input comes first.
 const REALTIME_FIRST_CHARS: usize = 4;
@@ -397,6 +408,8 @@ impl<C: Converter> Session<C> {
                 let reading = composer.finish();
                 self.start_conversion(reading)
             }
+            // Page keys are not part of composition; let the client handle them.
+            Key::PageUp | Key::PageDown => self.respond(false, None),
             _ => self.respond(true, None),
         }
     }
@@ -449,8 +462,9 @@ impl<C: Converter> Session<C> {
     }
 
     fn handle_converting(&mut self, key: Key) -> Response {
+        let is_grid = self.settings.candidate_layout == ime_core::CandidateLayout::Grid;
         match key {
-            Key::Space | Key::Down => {
+            Key::Space => {
                 if let State::Converting(conv) = &mut self.state {
                     conv.window_open = true;
                     if let Some(seg) = conv.segments.get_mut(conv.focus) {
@@ -459,9 +473,39 @@ impl<C: Converter> Session<C> {
                 }
                 self.respond(true, None)
             }
+            Key::Down => {
+                if let State::Converting(conv) = &mut self.state {
+                    if is_grid && conv.window_open {
+                        if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                            let next = seg.selected + CANDIDATE_GRID_COLS;
+                            seg.selected = if next < seg.candidates.len() {
+                                next
+                            } else {
+                                seg.selected % CANDIDATE_GRID_COLS
+                            };
+                        }
+                    } else {
+                        conv.window_open = true;
+                        if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                            seg.selected = (seg.selected + 1) % seg.candidates.len();
+                        }
+                    }
+                }
+                self.respond(true, None)
+            }
             Key::Up => {
                 if let State::Converting(conv) = &mut self.state {
-                    if conv.window_open {
+                    if is_grid && conv.window_open {
+                        if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                            let len = seg.candidates.len();
+                            seg.selected = if seg.selected >= CANDIDATE_GRID_COLS {
+                                seg.selected - CANDIDATE_GRID_COLS
+                            } else {
+                                let col = seg.selected;
+                                ((len - 1 - col) / CANDIDATE_GRID_COLS) * CANDIDATE_GRID_COLS + col
+                            };
+                        }
+                    } else if conv.window_open {
                         if let Some(seg) = conv.segments.get_mut(conv.focus) {
                             if seg.selected == 0 {
                                 seg.selected = seg.candidates.len() - 1;
@@ -475,7 +519,66 @@ impl<C: Converter> Session<C> {
                 }
                 self.respond(true, None)
             }
-            Key::Char(c @ '1'..='9') if self.is_window_open() => {
+            Key::Right => {
+                if let State::Converting(conv) = &mut self.state {
+                    if is_grid && conv.window_open {
+                        if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                            seg.selected = (seg.selected + 1) % seg.candidates.len();
+                        }
+                    } else {
+                        conv.window_open = false;
+                        if conv.focus + 1 < conv.segments.len() {
+                            conv.focus += 1;
+                        }
+                    }
+                }
+                self.respond(true, None)
+            }
+            Key::Left => {
+                if let State::Converting(conv) = &mut self.state {
+                    if is_grid && conv.window_open {
+                        if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                            if seg.selected == 0 {
+                                seg.selected = seg.candidates.len() - 1;
+                            } else {
+                                seg.selected -= 1;
+                            }
+                        }
+                    } else {
+                        conv.window_open = false;
+                        conv.focus = conv.focus.saturating_sub(1);
+                    }
+                }
+                self.respond(true, None)
+            }
+            Key::PageDown | Key::PageUp => {
+                if let State::Converting(conv) = &mut self.state
+                    && conv.window_open
+                {
+                    let page_size = if is_grid {
+                        CANDIDATE_GRID_PAGE_SIZE
+                    } else {
+                        CANDIDATE_LIST_PAGE_SIZE
+                    };
+                    if let Some(seg) = conv.segments.get_mut(conv.focus) {
+                        let len = seg.candidates.len();
+                        let page_count = len.div_ceil(page_size);
+                        if page_count > 1 {
+                            let cur_page = seg.selected / page_size;
+                            let next_page = if key == Key::PageDown {
+                                (cur_page + 1) % page_count
+                            } else if cur_page == 0 {
+                                page_count - 1
+                            } else {
+                                cur_page - 1
+                            };
+                            seg.selected = next_page * page_size;
+                        }
+                    }
+                }
+                self.respond(true, None)
+            }
+            Key::Char(c @ '1'..='9') if self.is_window_open() && !is_grid => {
                 let page = match &self.state {
                     State::Converting(conv) => {
                         conv.segments.get(conv.focus).map_or(0, |s| s.selected / 9)
@@ -485,22 +588,6 @@ impl<C: Converter> Session<C> {
                 let idx = page * 9 + (c as usize - '1' as usize);
                 self.choose_candidate(idx)
                     .unwrap_or_else(|| self.respond(true, None))
-            }
-            Key::Left => {
-                if let State::Converting(conv) = &mut self.state {
-                    conv.window_open = false;
-                    conv.focus = conv.focus.saturating_sub(1);
-                }
-                self.respond(true, None)
-            }
-            Key::Right => {
-                if let State::Converting(conv) = &mut self.state {
-                    conv.window_open = false;
-                    if conv.focus + 1 < conv.segments.len() {
-                        conv.focus += 1;
-                    }
-                }
-                self.respond(true, None)
             }
             Key::Enter => {
                 let commit = self.commit_all();

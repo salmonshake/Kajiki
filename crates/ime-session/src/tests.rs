@@ -965,3 +965,195 @@ fn learning_disabled_does_not_learn_predictions() {
     assert_eq!(resp.commit, Some("記者会見".to_string()));
     assert!(s.converter.learned.borrow().is_empty());
 }
+
+fn grid_settings() -> Settings {
+    Settings {
+        candidate_layout: ime_core::CandidateLayout::Grid,
+        ..Settings::default()
+    }
+}
+
+/// A fake whose conversion of "きしゃ" has `count` candidates.
+fn fake_with_count(count: usize) -> Fake {
+    let reading = "きしゃ";
+    let surfaces: Vec<String> = (0..count).map(|i| format!("候補{i}")).collect();
+    let refs: Vec<&str> = surfaces.iter().map(|s| s.as_str()).collect();
+    let mut table = HashMap::new();
+    table.insert(
+        reading.to_string(),
+        conv(reading, &[(reading, refs.as_slice())]),
+    );
+    Fake {
+        table,
+        pred: HashMap::new(),
+        learned: RefCell::new(Vec::new()),
+    }
+}
+
+#[test]
+fn grid_down_and_up_move_within_column_and_wrap() {
+    let mut s = Session::with_settings(fake_with_count(10), grid_settings());
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+
+    // Column 0: 0 -> 4 -> 8, then the last (partial) row wraps to the top.
+    assert_eq!(s.handle(Key::Down).candidates.unwrap().selected, 4);
+    assert_eq!(s.handle(Key::Down).candidates.unwrap().selected, 8);
+    assert_eq!(s.handle(Key::Down).candidates.unwrap().selected, 0);
+    // Up the same column: 0 -> 8 -> 4 -> 0.
+    assert_eq!(s.handle(Key::Up).candidates.unwrap().selected, 8);
+    assert_eq!(s.handle(Key::Up).candidates.unwrap().selected, 4);
+    assert_eq!(s.handle(Key::Up).candidates.unwrap().selected, 0);
+
+    // Column 2: 2 -> 6 -> 2 (there is no row below 6).
+    assert_eq!(s.handle(Key::Right).candidates.unwrap().selected, 1);
+    assert_eq!(s.handle(Key::Right).candidates.unwrap().selected, 2);
+    assert_eq!(s.handle(Key::Up).candidates.unwrap().selected, 6);
+    assert_eq!(s.handle(Key::Down).candidates.unwrap().selected, 2);
+}
+
+#[test]
+fn grid_right_and_left_move_within_page() {
+    let mut s = Session::with_settings(fake_with_count(10), grid_settings());
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+
+    assert_eq!(s.handle(Key::Right).candidates.unwrap().selected, 1);
+    assert_eq!(s.handle(Key::Right).candidates.unwrap().selected, 2);
+    assert_eq!(s.handle(Key::Left).candidates.unwrap().selected, 1);
+    assert_eq!(s.handle(Key::Left).candidates.unwrap().selected, 0);
+    // The window stays open and wraps to the last candidate.
+    assert_eq!(s.handle(Key::Left).candidates.unwrap().selected, 9);
+}
+
+#[test]
+fn grid_page_down_and_up_step_by_page() {
+    let mut s = Session::with_settings(fake_with_count(80), grid_settings());
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+
+    // 36 candidates per page, 80 items = 3 pages: 0 -> 36 -> 72 -> 0.
+    assert_eq!(s.handle(Key::PageDown).candidates.unwrap().selected, 36);
+    assert_eq!(s.handle(Key::PageDown).candidates.unwrap().selected, 72);
+    assert_eq!(s.handle(Key::PageDown).candidates.unwrap().selected, 0);
+    assert_eq!(s.handle(Key::PageUp).candidates.unwrap().selected, 72);
+    assert_eq!(s.handle(Key::PageUp).candidates.unwrap().selected, 36);
+    assert_eq!(s.handle(Key::PageUp).candidates.unwrap().selected, 0);
+}
+
+#[test]
+fn list_page_down_and_up_step_by_page() {
+    let mut s = Session::new(fake_with_count(20));
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+
+    // 9 candidates per page, 20 items = 3 pages: 0 -> 9 -> 18 -> 0.
+    assert_eq!(s.handle(Key::PageDown).candidates.unwrap().selected, 9);
+    assert_eq!(s.handle(Key::PageDown).candidates.unwrap().selected, 18);
+    assert_eq!(s.handle(Key::PageDown).candidates.unwrap().selected, 0);
+    assert_eq!(s.handle(Key::PageUp).candidates.unwrap().selected, 18);
+    assert_eq!(s.handle(Key::PageUp).candidates.unwrap().selected, 9);
+    assert_eq!(s.handle(Key::PageUp).candidates.unwrap().selected, 0);
+}
+
+#[test]
+fn page_keys_do_nothing_with_closed_window() {
+    let mut s = Session::new(fake_with_count(20));
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+    s.handle(Key::Escape);
+
+    let resp = s.handle(Key::PageDown);
+    assert!(resp.handled);
+    assert!(resp.candidates.is_none());
+    let resp = s.handle(Key::PageUp);
+    assert!(resp.handled);
+    assert!(resp.candidates.is_none());
+}
+
+#[test]
+fn grid_digits_commit_and_type_instead_of_selecting() {
+    for digit in '1'..='9' {
+        let mut s = Session::with_settings(fake_with_count(10), grid_settings());
+        type_str(&mut s, "kisha");
+        s.handle(Key::Space);
+
+        let resp = s.handle(Key::Char(digit));
+        assert_eq!(resp.commit, Some("候補0".to_string()), "digit {digit}");
+        assert_eq!(resp.preedit.text(), digit.to_string(), "digit {digit}");
+        assert!(resp.candidates.is_none(), "digit {digit}");
+    }
+}
+
+#[test]
+fn grid_escape_closes_window_then_arrows_move_focus() {
+    let mut s = Session::with_settings(fake(), grid_settings());
+    type_str(&mut s, "kishaninoru");
+    let resp = s.handle(Key::Space);
+    assert!(resp.candidates.is_some());
+
+    // Esc closes the window but keeps converting; Right/Left then move focus.
+    let resp = s.handle(Key::Escape);
+    assert!(resp.candidates.is_none());
+    assert_eq!(resp.preedit.parts[0].style, SegmentStyle::Focused);
+
+    let resp = s.handle(Key::Right);
+    assert!(resp.candidates.is_none());
+    assert_eq!(resp.preedit.parts[1].style, SegmentStyle::Focused);
+
+    let resp = s.handle(Key::Left);
+    assert_eq!(resp.preedit.parts[0].style, SegmentStyle::Focused);
+}
+
+#[test]
+fn grid_shift_left_and_right_resize_segment() {
+    let mut s = Session::with_settings(fake(), grid_settings());
+    type_str(&mut s, "kishaninoru");
+    s.handle(Key::Space);
+
+    let resp = s.handle(Key::ShiftLeft);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "記者".to_string(),
+                style: SegmentStyle::Focused,
+            },
+            PreeditPart {
+                text: "に乗る".to_string(),
+                style: SegmentStyle::Converted,
+            },
+        ]
+    );
+
+    let resp = s.handle(Key::ShiftRight);
+    assert_eq!(
+        resp.preedit.parts,
+        vec![
+            PreeditPart {
+                text: "記者に".to_string(),
+                style: SegmentStyle::Focused,
+            },
+            PreeditPart {
+                text: "乗る".to_string(),
+                style: SegmentStyle::Converted,
+            },
+        ]
+    );
+}
+
+#[test]
+fn page_keys_pass_through_when_not_converting() {
+    let mut s = Session::new(fake());
+    for key in [Key::PageUp, Key::PageDown] {
+        let resp = s.handle(key);
+        assert!(!resp.handled, "{key:?} should pass through on empty");
+    }
+
+    type_str(&mut s, "ka");
+    for key in [Key::PageUp, Key::PageDown] {
+        let resp = s.handle(key);
+        assert!(!resp.handled, "{key:?} should pass through while composing");
+    }
+    assert_eq!(s.handle(Key::Enter).commit, Some("か".to_string()));
+}
