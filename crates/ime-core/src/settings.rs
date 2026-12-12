@@ -109,6 +109,17 @@ pub enum CandidateFontSize {
     Large,
 }
 
+/// Layout used in the candidate window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateLayout {
+    /// Vertical single-column list (default).
+    #[default]
+    List,
+    /// Multi-column grid.
+    Grid,
+}
+
 /// Language of ReMozc's own UI (candidate annotations, headers, menu items).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +167,8 @@ pub struct Settings {
     pub prediction_count: usize,
     /// Candidate font size.
     pub candidate_font_size: CandidateFontSize,
+    /// Candidate window layout.
+    pub candidate_layout: CandidateLayout,
     /// Language of ReMozc's own UI.
     pub ui_language: UiLanguage,
     /// Whether conversion learning is enabled.
@@ -180,6 +193,7 @@ impl Default for Settings {
             prediction_min_chars: DEFAULT_PREDICTION_MIN_CHARS,
             prediction_count: DEFAULT_PREDICTION_COUNT,
             candidate_font_size: CandidateFontSize::default(),
+            candidate_layout: CandidateLayout::default(),
             ui_language: UiLanguage::default(),
             learning_enabled: true,
             emoji_candidates_enabled: true,
@@ -269,6 +283,7 @@ mod tests {
         assert_eq!(settings.prediction_min_chars, DEFAULT_PREDICTION_MIN_CHARS);
         assert_eq!(settings.prediction_count, DEFAULT_PREDICTION_COUNT);
         assert_eq!(settings.candidate_font_size, CandidateFontSize::Medium);
+        assert_eq!(settings.candidate_layout, CandidateLayout::List);
         assert_eq!(settings.ui_language, UiLanguage::System);
         assert!(settings.learning_enabled);
         assert!(settings.emoji_candidates_enabled);
@@ -295,6 +310,7 @@ mod tests {
             prediction_min_chars: 3,
             prediction_count: 9,
             candidate_font_size: CandidateFontSize::Large,
+            candidate_layout: CandidateLayout::Grid,
             ui_language: UiLanguage::En,
             learning_enabled: false,
             emoji_candidates_enabled: false,
@@ -325,6 +341,7 @@ mod tests {
         assert!(parsed.prediction_enabled);
         assert_eq!(parsed.prediction_min_chars, DEFAULT_PREDICTION_MIN_CHARS);
         assert_eq!(parsed.candidate_font_size, CandidateFontSize::Medium);
+        assert_eq!(parsed.candidate_layout, CandidateLayout::List);
         assert_eq!(parsed.ui_language, UiLanguage::System);
         assert!(parsed.learning_enabled);
         assert!(parsed.emoji_candidates_enabled);
@@ -358,12 +375,47 @@ mod tests {
     }
 
     #[test]
+    fn candidate_layout_parses_known_values() {
+        for (json, expected) in [
+            (
+                br#"{"candidate_layout":"list"}"#.as_slice(),
+                CandidateLayout::List,
+            ),
+            (
+                br#"{"candidate_layout":"grid"}"#.as_slice(),
+                CandidateLayout::Grid,
+            ),
+        ] {
+            let parsed = Settings::from_json_slice(json).expect("parse candidate_layout");
+            assert_eq!(parsed.candidate_layout, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_candidate_layout_uses_defaults_with_warning() {
+        let path = temp_path("invalid-candidate-layout");
+        std::fs::write(
+            &path,
+            br#"{"candidate_layout":"columns","punctuation":"comma_period"}"#,
+        )
+        .expect("write invalid candidate layout settings");
+        let (settings, warning) = Settings::load_or_default(&path);
+        std::fs::remove_file(&path).expect("remove invalid candidate layout settings");
+
+        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.candidate_layout, CandidateLayout::List);
+        let warning = warning.expect("warning for invalid candidate layout");
+        assert!(warning.contains("settings file is invalid"));
+        assert!(!warning.contains("columns"));
+    }
+
+    #[test]
     fn unknown_keys_are_ignored() {
         let parsed = Settings::from_json_slice(
             br#"{
                 "punctuation": "touten_period",
                 "input_style": "kana",
-                "candidate_layout": "grid",
+                "future_option": "grid",
                 "typo_correction": true,
                 "display_language": "ja"
             }"#,

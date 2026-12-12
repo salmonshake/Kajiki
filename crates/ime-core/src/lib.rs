@@ -24,4 +24,6 @@ pub use candidate::{Candidate, CandidateSource};
 pub use engine::{Conversion, Engine, EngineConfig, EngineError, Segment};
 pub use ime_dict::Dictionary;
 pub use romaji::{Composer, romaji_to_hiragana};
-pub use settings::{CandidateFontSize, Punctuation, RomajiConfig, Settings, SlashKey, YenKey};
+pub use settings::{
+    CandidateFontSize, CandidateLayout, Punctuation, RomajiConfig, Settings, SlashKey, YenKey,
+};
