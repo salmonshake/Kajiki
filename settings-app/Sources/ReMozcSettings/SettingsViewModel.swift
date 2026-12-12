@@ -10,10 +10,17 @@ import SwiftUI
 public final class SettingsViewModel {
     public private(set) var settings: RemozcSettings
     private var unknownFields: [String: JSONValue]
+    public private(set) var userDictionary: UserDictionary
+    private var userDictUnknownFields: [String: JSONValue]
+    public private(set) var userDictLoadFailed: Bool
+    private var pendingUserDictSave: UserDictionary?
     private let directory: URL?
 
     public var didResetLearning = false
     public var resetErrorAlertPresented = false
+    public var userDictSaveErrorAlertPresented = false
+    public var userDictOverwriteConfirmPresented = false
+    public var userDictImportMessage: String?
     public var isInputSourceRegistered = true
 
     public init(directory: URL? = nil) {
@@ -21,6 +28,10 @@ public final class SettingsViewModel {
         let doc = SettingsCore.load(from: directory)
         self.settings = doc.settings
         self.unknownFields = doc.unknownFields
+        let dictResult = SettingsCore.loadUserDictionary(from: directory)
+        self.userDictionary = dictResult.document.dictionary
+        self.userDictUnknownFields = dictResult.document.unknownFields
+        self.userDictLoadFailed = dictResult.error != nil
         checkInputSourceRegistration()
     }
 
@@ -77,6 +88,92 @@ public final class SettingsViewModel {
     public func openInputSourcesSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func posText(_ pos: UserPos) -> String {
+        LocalizedStrings.userPosText(pos, language: resolvedLanguage)
+    }
+
+    public func validationErrorText(_ error: UserDictValidationError) -> String {
+        LocalizedStrings.userDictValidationErrorText(error, language: resolvedLanguage)
+    }
+
+    public func userDictCountText(filteredCount: Int? = nil) -> String {
+        LocalizedStrings.userDictCountText(
+            total: userDictionary.entries.count,
+            filtered: filteredCount,
+            language: resolvedLanguage
+        )
+    }
+
+    public func addUserDictEntry(reading: String, word: String, pos: UserPos) {
+        var updated = userDictionary
+        updated.entries.append(UserDictEntry(reading: reading, word: word, pos: pos))
+        commitUserDictionary(updated)
+    }
+
+    public func updateUserDictEntry(
+        original: UserDictEntry,
+        reading: String,
+        word: String,
+        pos: UserPos
+    ) {
+        var updated = userDictionary
+        if let index = updated.entries.firstIndex(of: original) {
+            updated.entries[index] = UserDictEntry(reading: reading, word: word, pos: pos)
+            commitUserDictionary(updated)
+        }
+    }
+
+    public func deleteUserDictEntries(withIDs ids: Set<String>) {
+        var updated = userDictionary
+        updated.entries.removeAll { ids.contains($0.id) }
+        commitUserDictionary(updated)
+    }
+
+    public func importFromMacOSUserDictionary() {
+        let replacements = NSSpellChecker.shared.userReplacementsDictionary
+        let result = SettingsCore.importMacOSReplacements(replacements, into: userDictionary)
+        userDictImportMessage = LocalizedStrings.userDictImportResultText(
+            result,
+            language: resolvedLanguage
+        )
+        if result.addedCount > 0 {
+            commitUserDictionary(result.dictionary)
+        }
+    }
+
+    public func confirmPendingUserDictOverwrite() {
+        guard let pending = pendingUserDictSave else { return }
+        pendingUserDictSave = nil
+        persistUserDictionary(pending)
+    }
+
+    public func cancelPendingUserDictOverwrite() {
+        pendingUserDictSave = nil
+    }
+
+    private func commitUserDictionary(_ updated: UserDictionary) {
+        if userDictLoadFailed {
+            pendingUserDictSave = updated
+            userDictOverwriteConfirmPresented = true
+            return
+        }
+        persistUserDictionary(updated)
+    }
+
+    private func persistUserDictionary(_ updated: UserDictionary) {
+        let doc = UserDictionaryDocument(
+            dictionary: updated,
+            unknownFields: userDictUnknownFields
+        )
+        do {
+            try SettingsCore.saveUserDictionary(doc, to: directory)
+            userDictionary = updated
+            userDictLoadFailed = false
+        } catch {
+            userDictSaveErrorAlertPresented = true
         }
     }
 }
