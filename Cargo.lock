@@ -297,6 +297,7 @@ version = "0.1.0"
 dependencies = [
  "ime-core",
  "ime-session",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -309,6 +310,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ime-dict",
+ "libc",
  "rayon",
  "rustc-hash",
  "serde",

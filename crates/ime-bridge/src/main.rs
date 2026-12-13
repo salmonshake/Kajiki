@@ -71,12 +71,26 @@ pub(crate) fn log_line(message: &str) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if let Ok(mut f) =
-        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("bridge.log"))
+    let path = dir.join("bridge.log");
+    // Keep the log bounded: past LOG_MAX_BYTES it becomes bridge.log.1
+    // (replacing the previous one) and a new log starts.
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("bridge.log.1"));
+    }
+    // O_NOFOLLOW: a symlink planted at the log path is not written through.
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
     {
         let _ = writeln!(f, "[{secs}] {message}");
     }
 }
+
+/// Size at which the log is rotated.
+const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// The shared engine; None when the dictionary cannot be opened (keys then
 /// pass through untouched). Failures and history problems go to the log.
