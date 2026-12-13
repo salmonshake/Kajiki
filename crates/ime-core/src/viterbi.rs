@@ -1283,6 +1283,159 @@ impl ViterbiScratch {
         Some(best_total)
     }
 
+    /// Best total cost over `span` using the `fwd` table left by the last
+    /// [`Self::compute_forward`] call, without building any A* state.
+    pub(crate) fn best_total_cost<L: LatticeView, C: ConnCost>(
+        &mut self,
+        lattice: &L,
+        span: Span,
+        conn: &mut C,
+    ) -> Option<i32> {
+        if span.begin >= span.end {
+            return None;
+        }
+        let max_pos = lattice
+            .max_pos()
+            .max(span.left_rid as usize + 1)
+            .max(span.right_lid as usize + 1);
+        self.ensure_rid_cap(max_pos);
+        let fwd_stamp = self.cur_fwd_stamp;
+        let r_stamp = self.next_rid_stamp();
+        let mut best = INF;
+        {
+            let fwd = &self.fwd[..];
+            let rid_stamp = &mut self.rid_stamp[..];
+            let rid_val = &mut self.rid_val[..];
+            lattice.visit_end_nodes(span.end, |u_idx, u_rid| {
+                let (st, fwd_c) = fwd[u_idx as usize];
+                if st != fwd_stamp || fwd_c >= INF {
+                    return;
+                }
+                let r = u_rid as usize;
+                let c = if rid_stamp[r] == r_stamp {
+                    rid_val[r]
+                } else {
+                    let c = conn.cost(u_rid, span.right_lid).min(INF);
+                    rid_stamp[r] = r_stamp;
+                    rid_val[r] = c;
+                    c
+                };
+                if c < INF {
+                    best = best.min(sat_add(fwd_c, c));
+                }
+            });
+        }
+        (best < INF).then_some(best)
+    }
+
+    /// Best total cost and its node path over `span`, using the `fwd` table left
+    /// by the last [`Self::compute_forward`] call without building any A* state.
+    /// Ties on `fwd + conn` are broken by the smaller node index, matching the
+    /// `GroupMember`/`RankedGroup` order used by the A* search.
+    pub(crate) fn best_path_1best<L: LatticeView, C: ConnCost>(
+        &mut self,
+        lattice: &L,
+        span: Span,
+        conn: &mut C,
+        out_nodes: &mut Vec<u32>,
+    ) -> Option<i32> {
+        out_nodes.clear();
+        if span.begin >= span.end {
+            return None;
+        }
+        let max_pos = lattice
+            .max_pos()
+            .max(span.left_rid as usize + 1)
+            .max(span.right_lid as usize + 1);
+        self.ensure_rid_cap(max_pos);
+        let fwd_stamp = self.cur_fwd_stamp;
+
+        let mut best_total = INF;
+        let mut best_u = u32::MAX;
+        {
+            let r_stamp = self.next_rid_stamp();
+            let fwd = &self.fwd[..];
+            let rid_stamp = &mut self.rid_stamp[..];
+            let rid_val = &mut self.rid_val[..];
+            lattice.visit_end_nodes(span.end, |u_idx, u_rid| {
+                let (st, fwd_c) = fwd[u_idx as usize];
+                if st != fwd_stamp || fwd_c >= INF {
+                    return;
+                }
+                let r = u_rid as usize;
+                let c = if rid_stamp[r] == r_stamp {
+                    rid_val[r]
+                } else {
+                    let c = conn.cost(u_rid, span.right_lid).min(INF);
+                    rid_stamp[r] = r_stamp;
+                    rid_val[r] = c;
+                    c
+                };
+                if c >= INF {
+                    return;
+                }
+                let total = sat_add(fwd_c, c);
+                if total < INF && (total < best_total || (total == best_total && u_idx < best_u))
+                {
+                    best_total = total;
+                    best_u = u_idx;
+                }
+            });
+        }
+        if best_total >= INF {
+            return None;
+        }
+
+        let mut cur = best_u;
+        loop {
+            out_nodes.push(cur);
+            let meta = lattice.node_meta(cur);
+            if meta.begin == span.begin {
+                break;
+            }
+            let r_stamp = self.next_rid_stamp();
+            let mut best_prev = INF;
+            let mut best_prev_u = u32::MAX;
+            {
+                let fwd = &self.fwd[..];
+                let rid_stamp = &mut self.rid_stamp[..];
+                let rid_val = &mut self.rid_val[..];
+                lattice.visit_end_nodes(meta.begin, |u_idx, u_rid| {
+                    let (st, fwd_c) = fwd[u_idx as usize];
+                    if st != fwd_stamp || fwd_c >= INF {
+                        return;
+                    }
+                    let r = u_rid as usize;
+                    let c = if rid_stamp[r] == r_stamp {
+                        rid_val[r]
+                    } else {
+                        let c = conn.cost(u_rid, meta.lid).min(INF);
+                        rid_stamp[r] = r_stamp;
+                        rid_val[r] = c;
+                        c
+                    };
+                    if c >= INF {
+                        return;
+                    }
+                    let total = sat_add(fwd_c, c);
+                    if total < INF
+                        && (total < best_prev || (total == best_prev && u_idx < best_prev_u))
+                    {
+                        best_prev = total;
+                        best_prev_u = u_idx;
+                    }
+                });
+            }
+            if best_prev_u == u32::MAX {
+                out_nodes.clear();
+                return None;
+            }
+            cur = best_prev_u;
+        }
+        out_nodes.reverse();
+        Some(best_total)
+    }
+
     #[inline]
     fn ensure_group_sorted_at(&mut self, group_id: u32, member_pos: u32) {
         let g = &mut self.rid_groups[group_id as usize];
@@ -2175,6 +2328,131 @@ mod tests {
             right_lid: 9,
         };
         check_pruned_backward(&partial, span, &conn, &[0, 10, 1000]);
+    }
+
+    /// `best_total_cost` / `best_path_1best` must agree with the first result of
+    /// the lazy A* search, both in cost and in the node column.
+    fn check_1best_matches_astar<F: Fn(u16, u16) -> i32>(
+        lattice: &Lattice,
+        span: Span,
+        conn: &F,
+    ) {
+        let mut astar_scratch = ViterbiScratch::default();
+        let mut astar_conn = FnConn(conn);
+        astar_scratch.compute_forward(lattice, span, &mut astar_conn);
+        astar_scratch.init_astar(lattice, span, &mut astar_conn);
+        let mut expected_nodes = Vec::new();
+        let expected =
+            astar_scratch.next_path_into(lattice, span, &mut astar_conn, &mut expected_nodes);
+
+        let mut scratch = ViterbiScratch::default();
+        let mut conn_wrapper = FnConn(conn);
+        scratch.compute_forward(lattice, span, &mut conn_wrapper);
+        let total = scratch.best_total_cost(lattice, span, &mut conn_wrapper);
+        let mut nodes = Vec::new();
+        let path = scratch.best_path_1best(lattice, span, &mut conn_wrapper, &mut nodes);
+
+        assert_eq!(total, expected);
+        assert_eq!(path, expected);
+        if expected.is_some() {
+            assert_eq!(nodes, expected_nodes);
+        } else {
+            assert!(nodes.is_empty());
+        }
+    }
+
+    #[test]
+    fn best_1best_matches_astar_single_node() {
+        let nodes = vec![node(0, 2, 1, 1, 10, "あい")];
+        let l = Lattice::from_nodes("あい", nodes);
+        check_1best_matches_astar(&l, Span::whole(&l), &|_, _| 0);
+        check_1best_matches_astar(&l, Span::whole(&l), &|rid, lid| {
+            i32::from(rid) * 3 + i32::from(lid) * 5 - 7
+        });
+    }
+
+    #[test]
+    fn best_1best_matches_astar_multiple_nodes() {
+        let l = base_lattice();
+        check_1best_matches_astar(&l, Span::whole(&l), &|_, _| 0);
+        check_1best_matches_astar(&l, Span::whole(&l), &|rid, lid| {
+            if rid == 1 && lid == 2 { 100 } else { 0 }
+        });
+        let branching = branching_lattice();
+        check_1best_matches_astar(&branching, Span::whole(&branching), &|rid, lid| {
+            (i32::from(rid) * 13 + i32::from(lid) * 7) % 17 + if rid == lid { 3 } else { 0 }
+        });
+    }
+
+    #[test]
+    fn best_1best_matches_astar_cost_ties() {
+        // Two whole-span nodes with the same total cost: the smaller node index
+        // must win.
+        let nodes = vec![
+            node(0, 2, 1, 1, 10, "あい"),
+            node(0, 2, 2, 2, 10, "あい"),
+        ];
+        let l = Lattice::from_nodes("あい", nodes);
+        check_1best_matches_astar(&l, Span::whole(&l), &|_, _| 0);
+
+        // Two nodes ending at the same position with the same rid and cost: the
+        // smaller node index must win.
+        let nodes = vec![
+            node(0, 1, 1, 1, 10, "あ"),
+            node(0, 1, 1, 1, 10, "あ"),
+            node(1, 2, 1, 1, 5, "い"),
+        ];
+        let l = Lattice::from_nodes("あい", nodes);
+        check_1best_matches_astar(&l, Span::whole(&l), &|_, _| 0);
+    }
+
+    #[test]
+    fn best_1best_matches_astar_unreachable_and_empty() {
+        let nodes = vec![node(0, 1, 1, 1, 10, "あ"), node(2, 3, 1, 1, 5, "う")];
+        let l = Lattice::from_nodes("あいう", nodes);
+        check_1best_matches_astar(&l, Span::whole(&l), &|_, _| 0);
+
+        let empty = Span {
+            begin: 2,
+            end: 2,
+            left_rid: 0,
+            right_lid: 0,
+        };
+        let mut scratch = ViterbiScratch::default();
+        let zero = |_: u16, _: u16| 0;
+        let mut conn = FnConn(&zero);
+        scratch.compute_forward(&l, Span::whole(&l), &mut conn);
+        assert_eq!(scratch.best_total_cost(&l, empty, &mut conn), None);
+        let mut out = Vec::new();
+        assert_eq!(
+            scratch.best_path_1best(&l, empty, &mut conn, &mut out),
+            None
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn best_1best_matches_astar_partial_span() {
+        let nodes = vec![
+            node(0, 1, 1, 1, 10, "あ"),
+            node(1, 2, 2, 1, 6, "い"),
+            node(1, 3, 1, 2, 7, "いう"),
+            node(2, 3, 2, 3, 5, "う"),
+            node(3, 4, 1, 2, 8, "え"),
+            node(2, 4, 2, 1, 9, "うえ"),
+            node(3, 5, 1, 1, 4, "えお"),
+            node(4, 5, 2, 2, 3, "お"),
+        ];
+        let l = Lattice::from_nodes("あいうえお", nodes);
+        let span = Span {
+            begin: 1,
+            end: 4,
+            left_rid: 7,
+            right_lid: 9,
+        };
+        check_1best_matches_astar(&l, span, &|rid, lid| {
+            (i32::from(rid) * 5 + i32::from(lid) * 3) % 7 - 3
+        });
     }
 }
 

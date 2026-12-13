@@ -7,13 +7,16 @@
 //! dictionary's `TYPO` section, when present, provides a per-keystroke language
 //! model; otherwise a small built-in fallback favours natural romaji.
 
+use std::cell::RefCell;
+
 use ime_dict::Dictionary;
+use ime_dict::typing::{TYPO_ALPHA, TYPO_TABLE_LEN, typo_sym_index};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::candidate::{Candidate, CandidateSource};
 use crate::engine::Engine;
 use crate::history::UserHistory;
-use crate::romaji::romaji_to_hiragana_with_config;
+use crate::romaji::{romaji_to_hiragana_into, romaji_to_hiragana_with_config};
 use crate::settings::RomajiConfig;
 
 /// Shortest raw input worth correcting.
@@ -146,6 +149,31 @@ fn lm_step_delta(dict: &Dictionary, prev2: u8, prev1: u8, cur: u8) -> i32 {
     2_500
 }
 
+/// O(1) language-model step costs: one flat-table lookup when the dictionary
+/// carries a `TYPO` section, otherwise the general backoff walk.
+struct TypoLm<'a> {
+    dict: &'a Dictionary,
+    table: Option<&'a [u16; TYPO_TABLE_LEN]>,
+    base_cost: i32,
+}
+
+impl TypoLm<'_> {
+    #[inline]
+    fn step_delta(&self, prev2: u8, prev1: u8, cur: u8) -> i32 {
+        if let Some(table) = self.table
+            && let (Some(i2), Some(i1), Some(ic)) = (
+                typo_sym_index(prev2),
+                typo_sym_index(prev1),
+                typo_sym_index(cur),
+            )
+        {
+            let plane = TYPO_ALPHA * TYPO_ALPHA;
+            return i32::from(table[i2 * plane + i1 * TYPO_ALPHA + ic]) - self.base_cost;
+        }
+        lm_step_delta(self.dict, prev2, prev1, cur)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BeamState {
     buf: [u8; 32],
@@ -200,49 +228,108 @@ impl BeamState {
     }
 
     #[inline]
-    fn push_byte(&mut self, b: u8, dict: &Dictionary) {
+    fn push_byte(&mut self, b: u8, lm: &TypoLm<'_>) {
         if (self.len as usize) < self.buf.len() {
-            self.lm_delta =
-                self.lm_delta
-                    .saturating_add(lm_step_delta(dict, self.prev2(), self.prev1(), b));
+            self.lm_delta = self
+                .lm_delta
+                .saturating_add(lm.step_delta(self.prev2(), self.prev1(), b));
             self.buf[self.len as usize] = b;
             self.len += 1;
+            debug_assert!(self.buf[self.len as usize..].iter().all(|&x| x == 0));
         }
     }
 }
 
 /// Recomputes the LM delta of a whole buffer (used after inserting an `n`).
-fn lm_delta_of(dict: &Dictionary, buf: &[u8]) -> i32 {
+fn lm_delta_of(lm: &TypoLm<'_>, buf: &[u8]) -> i32 {
     let mut delta = 0i32;
     for (i, &b) in buf.iter().enumerate() {
         let prev2 = if i >= 2 { buf[i - 2] } else { 0 };
         let prev1 = if i >= 1 { buf[i - 1] } else { 0 };
-        delta = delta.saturating_add(lm_step_delta(dict, prev2, prev1, b));
+        delta = delta.saturating_add(lm.step_delta(prev2, prev1, b));
     }
     delta
 }
 
-/// Sorts by romaji and keeps the cheapest state for each identical string.
-fn dedup_states(states: &mut Vec<BeamState>) {
-    if states.len() <= 1 {
-        return;
+/// Reusable buffers for the typo beam search and its dictionary scoring.
+#[derive(Default)]
+struct TypoScratch {
+    /// Three-slot ring buffer: position `i` lives in `beams[i % 3]`.
+    beams: [Vec<BeamState>; 3],
+    dedup_map: FxHashMap<([u8; 32], u8), usize>,
+    dedup_out: Vec<BeamState>,
+    kana_buf: String,
+    surface_buf: String,
+    kana_map: FxHashMap<(String, bool), i32>,
+    kana_candidates: Vec<(String, bool, i32)>,
+    exact_matches: Vec<(i32, String)>,
+}
+
+thread_local! {
+    static TYPO_SCRATCH: RefCell<TypoScratch> = RefCell::new(TypoScratch::default());
+}
+
+/// Deduplicates `states` by `(buf, len)`, keeping the lowest `beam_score` for
+/// each key, and writes the survivors to `out`.
+fn dedup_into(
+    states: impl IntoIterator<Item = BeamState>,
+    map: &mut FxHashMap<([u8; 32], u8), usize>,
+    out: &mut Vec<BeamState>,
+) {
+    map.clear();
+    out.clear();
+    for state in states {
+        let key = (state.buf, state.len);
+        if let Some(&idx) = map.get(&key) {
+            if state.beam_score() < out[idx].beam_score() {
+                out[idx] = state;
+            }
+        } else {
+            map.insert(key, out.len());
+            out.push(state);
+        }
     }
-    states.sort_unstable_by(|a, b| {
-        a.romaji()
-            .cmp(b.romaji())
-            .then_with(|| a.beam_score().cmp(&b.beam_score()))
-    });
-    states.dedup_by(|a, b| a.romaji() == b.romaji());
 }
 
 /// Prunes one beam before expanding it. The unedited state is always kept.
-fn tidy_for_expansion(states: &mut Vec<BeamState>) {
-    dedup_states(states);
-    let mut edited: Vec<BeamState> = states.iter().copied().filter(|s| s.edits > 0).collect();
-    edited.sort_by_key(|s| s.beam_score());
-    edited.truncate(BEAM_WIDTH);
-    states.retain(|s| s.edits == 0);
-    states.extend(edited);
+fn tidy_for_expansion(
+    states: &mut Vec<BeamState>,
+    map: &mut FxHashMap<([u8; 32], u8), usize>,
+    dedup_out: &mut Vec<BeamState>,
+) {
+    map.clear();
+    dedup_out.clear();
+    let mut unedited: Option<BeamState> = None;
+    for &state in states.iter() {
+        if state.edits == 0 {
+            if unedited.is_none_or(|s| state.beam_score() < s.beam_score()) {
+                unedited = Some(state);
+            }
+            continue;
+        }
+        let key = (state.buf, state.len);
+        if let Some(&idx) = map.get(&key) {
+            if state.beam_score() < dedup_out[idx].beam_score() {
+                dedup_out[idx] = state;
+            }
+        } else {
+            map.insert(key, dedup_out.len());
+            dedup_out.push(state);
+        }
+    }
+    if dedup_out.len() > BEAM_WIDTH {
+        dedup_out.select_nth_unstable_by(BEAM_WIDTH, |a, b| {
+            a.beam_score()
+                .cmp(&b.beam_score())
+                .then_with(|| a.romaji().cmp(b.romaji()))
+        });
+        dedup_out.truncate(BEAM_WIDTH);
+    }
+    states.clear();
+    if let Some(state) = unedited {
+        states.push(state);
+    }
+    states.extend_from_slice(dedup_out);
 }
 
 fn push_unique(buf: &mut [u8; 8], count: &mut usize, b: u8) {
@@ -252,21 +339,31 @@ fn push_unique(buf: &mut [u8; 8], count: &mut usize, b: u8) {
     }
 }
 
-/// Generates corrected romaji candidates from `raw`, cheapest first.
-fn generate_romaji_candidates(dict: &Dictionary, raw: &[u8]) -> Vec<BeamState> {
+/// Generates corrected romaji candidates from `raw` into `scratch.dedup_out`,
+/// cheapest first.
+fn generate_romaji_candidates(lm: &TypoLm<'_>, raw: &[u8], scratch: &mut TypoScratch) {
     let n = raw.len();
-    let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
-    beams[0].push(BeamState::EMPTY);
+    for beam in &mut scratch.beams {
+        beam.clear();
+    }
+    scratch.beams[0].push(BeamState::EMPTY);
 
     for i in 0..n {
-        tidy_for_expansion(&mut beams[i]);
-        let states = std::mem::take(&mut beams[i]);
-        for state in states {
+        let slot = i % 3;
+        let next_slot = (i + 1) % 3;
+        let skip_slot = (i + 2) % 3;
+        tidy_for_expansion(
+            &mut scratch.beams[slot],
+            &mut scratch.dedup_map,
+            &mut scratch.dedup_out,
+        );
+        let mut states = std::mem::take(&mut scratch.beams[slot]);
+        for state in states.iter().copied() {
             // 1. Keep the typed key.
             if state.can_push(1) {
                 let mut next = state;
-                next.push_byte(raw[i], dict);
-                beams[i + 1].push(next);
+                next.push_byte(raw[i], lm);
+                scratch.beams[next_slot].push(next);
             }
 
             if state.edits >= MAX_EDITS {
@@ -283,8 +380,8 @@ fn generate_romaji_candidates(dict: &Dictionary, raw: &[u8]) -> Vec<BeamState> {
                     let mut next = state;
                     next.edits += 1;
                     next.edit_cost = sub_cost;
-                    next.push_byte(c, dict);
-                    beams[i + 1].push(next);
+                    next.push_byte(c, lm);
+                    scratch.beams[next_slot].push(next);
                 }
             }
 
@@ -294,7 +391,7 @@ fn generate_romaji_candidates(dict: &Dictionary, raw: &[u8]) -> Vec<BeamState> {
                 let mut next = state;
                 next.edits += 1;
                 next.edit_cost = del_cost;
-                beams[i + 1].push(next);
+                scratch.beams[next_slot].push(next);
             }
 
             // 4. Swap with the next key.
@@ -304,9 +401,9 @@ fn generate_romaji_candidates(dict: &Dictionary, raw: &[u8]) -> Vec<BeamState> {
                 let mut next = state;
                 next.edits += 1;
                 next.edit_cost = trans_cost;
-                next.push_byte(raw[i + 1], dict);
-                next.push_byte(raw[i], dict);
-                beams[i + 2].push(next);
+                next.push_byte(raw[i + 1], lm);
+                next.push_byte(raw[i], lm);
+                scratch.beams[skip_slot].push(next);
             }
 
             // 5. Insert a key before the current one and keep the current one.
@@ -317,9 +414,9 @@ fn generate_romaji_candidates(dict: &Dictionary, raw: &[u8]) -> Vec<BeamState> {
                         let mut next = state;
                         next.edits += 1;
                         next.edit_cost = insert_cost;
-                        next.push_byte(c, dict);
-                        next.push_byte(raw[i], dict);
-                        beams[i + 1].push(next);
+                        next.push_byte(c, lm);
+                        next.push_byte(raw[i], lm);
+                        scratch.beams[next_slot].push(next);
                     }
                 } else {
                     let mut chars = [0u8; 8];
@@ -335,73 +432,103 @@ fn generate_romaji_candidates(dict: &Dictionary, raw: &[u8]) -> Vec<BeamState> {
                         let mut next = state;
                         next.edits += 1;
                         next.edit_cost = insert_cost;
-                        next.push_byte(c, dict);
-                        next.push_byte(raw[i], dict);
-                        beams[i + 1].push(next);
+                        next.push_byte(c, lm);
+                        next.push_byte(raw[i], lm);
+                        scratch.beams[next_slot].push(next);
                     }
                 }
             }
         }
+        states.clear();
+        scratch.beams[slot] = states;
     }
 
+    let final_slot = n % 3;
+
     // Word-final insertion: complete an unfinished reading with a vowel.
-    let finals = beams[n].clone();
-    for state in finals {
-        if state.edits >= MAX_EDITS {
-            continue;
-        }
-        let insert_cost = state.edit_cost + COST_INSERT;
-        if insert_cost > MAX_EDIT_COST || !state.can_push(1) {
-            continue;
-        }
-        for &c in b"aiueon" {
-            let mut next = state;
-            next.edits += 1;
-            next.edit_cost = insert_cost;
-            next.push_byte(c, dict);
-            beams[n].push(next);
+    {
+        let cur = &mut scratch.beams[final_slot];
+        let orig_len = cur.len();
+        for idx in 0..orig_len {
+            let state = cur[idx];
+            if state.edits >= MAX_EDITS {
+                continue;
+            }
+            let insert_cost = state.edit_cost + COST_INSERT;
+            if insert_cost > MAX_EDIT_COST || !state.can_push(1) {
+                continue;
+            }
+            for &c in b"aiueon" {
+                let mut next = state;
+                next.edits += 1;
+                next.edit_cost = insert_cost;
+                next.push_byte(c, lm);
+                cur.push(next);
+            }
         }
     }
 
     // `nn` completion: insert a third `n` before a vowel or `y` so the second
     // `n` becomes the start of the next kana instead of a trailing ん.
-    let current = beams[n].clone();
-    for state in current {
-        let insert_cost = state.edit_cost + COST_N_DOUBLE;
-        if insert_cost > MAX_EDIT_COST || !state.can_push(1) {
-            continue;
-        }
-        let len = state.len as usize;
-        for j in 0..len {
-            if len - j < 3
-                || state.buf[j] != b'n'
-                || state.buf[j + 1] != b'n'
-                || (j > 0 && state.buf[j - 1] == b'n')
-                || !matches!(state.buf[j + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
-            {
+    {
+        let cur = &mut scratch.beams[final_slot];
+        let orig_len = cur.len();
+        for idx in 0..orig_len {
+            let state = cur[idx];
+            let insert_cost = state.edit_cost + COST_N_DOUBLE;
+            if insert_cost > MAX_EDIT_COST || !state.can_push(1) {
                 continue;
             }
-            let mut next = state;
-            next.buf.copy_within(j + 2..len, j + 3);
-            next.buf[j + 2] = b'n';
-            next.len += 1;
-            next.edits = next.edits.max(1);
-            next.edit_cost = insert_cost;
-            next.nn_completed = true;
-            next.lm_delta = lm_delta_of(dict, &next.buf[..next.len as usize]);
-            beams[n].push(next);
+            let len = state.len as usize;
+            for j in 0..len {
+                if len - j < 3
+                    || state.buf[j] != b'n'
+                    || state.buf[j + 1] != b'n'
+                    || (j > 0 && state.buf[j - 1] == b'n')
+                    || !matches!(state.buf[j + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
+                {
+                    continue;
+                }
+                let mut next = state;
+                next.buf.copy_within(j + 2..len, j + 3);
+                next.buf[j + 2] = b'n';
+                next.len += 1;
+                next.edits = next.edits.max(1);
+                next.edit_cost = insert_cost;
+                next.nn_completed = true;
+                next.lm_delta = lm_delta_of(lm, &next.buf[..next.len as usize]);
+                debug_assert!(next.buf[next.len as usize..].iter().all(|&x| x == 0));
+                cur.push(next);
+            }
         }
     }
 
-    dedup_states(&mut beams[n]);
-    let mut out: Vec<BeamState> = beams[n]
-        .iter()
-        .copied()
-        .filter(|s| s.edits > 0 || s.nn_completed)
-        .collect();
-    out.sort_by_key(|s| s.beam_score());
-    out.truncate(MAX_ROMAJI_CANDIDATES);
-    out
+    let mut final_states = std::mem::take(&mut scratch.beams[final_slot]);
+    dedup_into(
+        final_states
+            .iter()
+            .copied()
+            .filter(|s| s.edits > 0 || s.nn_completed),
+        &mut scratch.dedup_map,
+        &mut scratch.dedup_out,
+    );
+    final_states.clear();
+    scratch.beams[final_slot] = final_states;
+    if scratch.dedup_out.len() > MAX_ROMAJI_CANDIDATES {
+        scratch
+            .dedup_out
+            .select_nth_unstable_by(MAX_ROMAJI_CANDIDATES, |a, b| {
+                a.beam_score()
+                    .cmp(&b.beam_score())
+                    .then_with(|| a.romaji().cmp(b.romaji()))
+            });
+        scratch.dedup_out.truncate(MAX_ROMAJI_CANDIDATES);
+    }
+    scratch.dedup_out.sort_by(|a, b| {
+        a.beam_score()
+            .cmp(&b.beam_score())
+            .then_with(|| a.romaji().cmp(b.romaji()))
+    });
 }
 
 #[inline]
@@ -459,6 +586,26 @@ pub(crate) fn correct_typos(
     romaji_config: RomajiConfig,
     limit: usize,
 ) -> Vec<Candidate> {
+    TYPO_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => correct_typos_with(engine, raw_keys, romaji_config, limit, &mut scratch),
+        // Re-entered on this thread: use a fresh scratch.
+        Err(_) => correct_typos_with(
+            engine,
+            raw_keys,
+            romaji_config,
+            limit,
+            &mut TypoScratch::default(),
+        ),
+    })
+}
+
+fn correct_typos_with(
+    engine: &Engine,
+    raw_keys: &str,
+    romaji_config: RomajiConfig,
+    limit: usize,
+    scratch: &mut TypoScratch,
+) -> Vec<Candidate> {
     let raw = raw_keys.as_bytes();
     if limit == 0
         || raw.len() < MIN_ROMAJI_LEN
@@ -498,39 +645,55 @@ pub(crate) fn correct_typos(
             }
         }
         let orig_chars = orig_reading.chars().count();
-        for (reading, m) in dict.predictive_search(orig_reading, 8) {
+        let mut has_prediction = false;
+        dict.for_each_predictive(orig_reading, 8, |reading, first| {
             if reading.chars().count() <= orig_chars {
-                continue;
+                return true;
             }
             let mut predictive = false;
-            dict.for_each_group_entry(m.first, |e| {
+            dict.for_each_group_entry(first, |e| {
                 if engine.predict_ok(e.lid) {
                     predictive = true;
                 }
             });
             if predictive {
-                return Vec::new();
+                has_prediction = true;
+                return false;
             }
+            true
+        });
+        if has_prediction {
+            return Vec::new();
         }
     }
 
     let orig_cost = if !has_internal_ascii {
         engine
-            .viterbi_best_path(orig_reading)
-            .map_or(i32::MAX / 4, |(cost, _, _)| cost)
+            .viterbi_best_cost(orig_reading)
+            .unwrap_or(i32::MAX / 4)
     } else {
         i32::MAX / 4
     };
 
+    let table = engine.typing_step_table();
+    let lm = TypoLm {
+        dict,
+        table,
+        base_cost: dict.typing_base_cost() as i32,
+    };
+    generate_romaji_candidates(&lm, raw, scratch);
+
     // Convert each romaji candidate to trimmed kana, keeping the cheapest
     // romaji penalty for every (kana, trailing-pending) pair.
-    let mut kana_candidates: FxHashMap<(String, bool), i32> = FxHashMap::default();
-    for state in generate_romaji_candidates(dict, raw) {
+    scratch.kana_map.clear();
+    for idx in 0..scratch.dedup_out.len() {
+        let state = scratch.dedup_out[idx];
         let Ok(romaji) = std::str::from_utf8(state.romaji()) else {
             continue;
         };
-        let kana = romaji_to_hiragana_with_config(romaji, romaji_config);
-        let trailing_bytes = kana
+        romaji_to_hiragana_into(romaji, romaji_config, &mut scratch.kana_buf);
+        let trailing_bytes = scratch
+            .kana_buf
             .bytes()
             .rev()
             .take_while(u8::is_ascii_alphabetic)
@@ -539,7 +702,7 @@ pub(crate) fn correct_typos(
             continue;
         }
         let had_trailing_pending = trailing_bytes == 1;
-        let trimmed = &kana[..kana.len() - trailing_bytes];
+        let trimmed = &scratch.kana_buf[..scratch.kana_buf.len() - trailing_bytes];
         if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
             continue;
         }
@@ -549,46 +712,54 @@ pub(crate) fn correct_typos(
         let romaji_penalty = state
             .edit_cost
             .saturating_add((state.lm_delta / 4).max(-500));
-        kana_candidates
-            .entry((trimmed.to_string(), had_trailing_pending))
+        let key = (trimmed.to_string(), had_trailing_pending);
+        scratch
+            .kana_map
+            .entry(key)
             .and_modify(|best| *best = (*best).min(romaji_penalty))
             .or_insert(romaji_penalty);
     }
 
-    let mut kana_candidates: Vec<(String, bool, i32)> = kana_candidates
-        .into_iter()
-        .map(|((kana, trailing), penalty)| (kana, trailing, penalty))
-        .collect();
-    kana_candidates.sort_by_key(|(_, _, penalty)| *penalty);
+    scratch.kana_candidates.clear();
+    for ((kana, trailing), penalty) in scratch.kana_map.drain() {
+        scratch.kana_candidates.push((kana, trailing, penalty));
+    }
+    scratch
+        .kana_candidates
+        .sort_by_key(|(_, _, penalty)| *penalty);
+    let kana_candidates = std::mem::take(&mut scratch.kana_candidates);
 
     let history = engine.history_read();
     let mut accepted: Vec<Candidate> = Vec::new();
     let mut viterbi_tried = 0usize;
 
-    for (kana, had_trailing_pending, romaji_penalty) in kana_candidates {
+    for (kana, had_trailing_pending, romaji_penalty) in &kana_candidates {
         let kana_chars = kana.chars().count();
+        let had_trailing_pending = *had_trailing_pending;
+        let romaji_penalty = *romaji_penalty;
         let mut found_complete = false;
 
         // (a) Exact dictionary / user dictionary match.
         if !had_trailing_pending {
-            if let Some(first) = dict.lookup_group(&kana) {
-                let mut matches: Vec<(i32, String)> = Vec::new();
+            if let Some(first) = dict.lookup_group(kana) {
+                scratch.exact_matches.clear();
                 dict.for_each_group_entry(first, |e| {
                     if !engine.predict_ok(e.lid) {
                         return;
                     }
                     let lang_cost = entry_lang_cost(engine, e.cost as i32, e.lid, e.rid, dict);
                     let mut surface = String::new();
-                    dict.push_entry_surface(&kana, e.tail, &mut surface);
-                    matches.push((lang_cost, surface));
+                    dict.push_entry_surface(kana, e.tail, &mut surface);
+                    scratch.exact_matches.push((lang_cost, surface));
                 });
-                matches.sort_by_key(|(cost, _)| *cost);
-                let mut seen: FxHashSet<String> = FxHashSet::default();
-                for (lang_cost, surface) in matches.into_iter().take(2) {
-                    if !seen.insert(surface.clone()) {
+                scratch.exact_matches.sort_by_key(|(cost, _)| *cost);
+                let kept = scratch.exact_matches.len().min(2);
+                for k in 0..kept {
+                    if (0..k).any(|j| scratch.exact_matches[j].1 == scratch.exact_matches[k].1) {
                         continue;
                     }
                     found_complete = true;
+                    let (lang_cost, surface) = scratch.exact_matches[k].clone();
                     consider(
                         &mut accepted,
                         &history,
@@ -609,7 +780,7 @@ pub(crate) fn correct_typos(
             }
             if let Some(ud) = &user_dict {
                 let kana_len = kana.len();
-                ud.for_each_prefix(&kana, |len, entry| {
+                ud.for_each_prefix(kana, |len, entry| {
                     if len != kana_len {
                         return;
                     }
@@ -638,29 +809,33 @@ pub(crate) fn correct_typos(
         // (b) Dictionary / user dictionary completion.
         if kana_chars >= 3 {
             let mut best: Option<(i32, String, String)> = None;
-            for (reading, m) in dict.predictive_search(&kana, MAX_PREDICT_PER_KANA) {
-                let reading_chars = reading.chars().count();
-                if reading_chars <= kana_chars {
-                    continue;
-                }
-                let extra = (reading_chars - kana_chars) as i32;
-                dict.for_each_group_entry(m.first, |e| {
-                    if !engine.predict_ok(e.lid) {
-                        return;
+            {
+                let surface_buf = &mut scratch.surface_buf;
+                dict.for_each_predictive(kana, MAX_PREDICT_PER_KANA, |reading, first| {
+                    let reading_chars = reading.chars().count();
+                    if reading_chars <= kana_chars {
+                        return true;
                     }
-                    let lang_cost = entry_lang_cost(engine, e.cost as i32, e.lid, e.rid, dict)
-                        + COMPLETION_PENALTY
-                        + TYPO_PREDICT_EXTRA_CHAR_COST * (extra - 1);
-                    let mut surface = String::new();
-                    dict.push_entry_surface(&reading, e.tail, &mut surface);
-                    let replace = best.as_ref().is_none_or(|(cost, _, _)| lang_cost < *cost);
-                    if replace {
-                        best = Some((lang_cost, reading.clone(), surface));
-                    }
+                    let extra = (reading_chars - kana_chars) as i32;
+                    dict.for_each_group_entry(first, |e| {
+                        if !engine.predict_ok(e.lid) {
+                            return;
+                        }
+                        let lang_cost = entry_lang_cost(engine, e.cost as i32, e.lid, e.rid, dict)
+                            + COMPLETION_PENALTY
+                            + TYPO_PREDICT_EXTRA_CHAR_COST * (extra - 1);
+                        if best.as_ref().is_some_and(|(cost, _, _)| lang_cost >= *cost) {
+                            return;
+                        }
+                        surface_buf.clear();
+                        dict.push_entry_surface(reading, e.tail, surface_buf);
+                        best = Some((lang_cost, reading.to_string(), surface_buf.clone()));
+                    });
+                    true
                 });
             }
             if let Some(ud) = &user_dict {
-                ud.for_each_completion(&kana, |reading, entry| {
+                ud.for_each_completion(kana, |reading, entry| {
                     let extra = (reading.chars().count() - kana_chars) as i32;
                     let lang_cost = entry_lang_cost(engine, entry.cost, entry.lid, entry.rid, dict)
                         + COMPLETION_PENALTY
@@ -689,9 +864,19 @@ pub(crate) fn correct_typos(
         // (c) Lightweight Viterbi for a reading the dictionary can compose.
         if !had_trailing_pending && !found_complete && viterbi_tried < MAX_KANA_VITERBI {
             viterbi_tried += 1;
-            if let Some((_, has_unknown_node, candidate)) = engine.viterbi_best_path(&kana)
-                && !has_unknown_node
-            {
+            let mut max_lang = max_allowed_cost(kana_chars)
+                .saturating_add(HISTORY_BONUS)
+                .saturating_sub(romaji_penalty);
+            if !has_internal_ascii {
+                max_lang = max_lang.min(
+                    orig_cost
+                        .saturating_sub(MIN_IMPROVEMENT_MARGIN)
+                        .saturating_add(HISTORY_BONUS)
+                        .saturating_sub(romaji_penalty)
+                        .saturating_sub(1),
+                );
+            }
+            if let Some((_, _, candidate)) = engine.viterbi_best_path_bounded(kana, max_lang) {
                 let lang_cost = candidate.cost;
                 consider(
                     &mut accepted,
@@ -708,6 +893,7 @@ pub(crate) fn correct_typos(
         }
     }
 
+    scratch.kana_candidates = kana_candidates;
     accepted.sort_by_key(|c| c.cost);
     let mut seen: FxHashSet<String> = FxHashSet::default();
     accepted.retain(|c| seen.insert(c.surface.clone()));
@@ -829,6 +1015,95 @@ mod tests {
         assert_corrected(&engine, "tneki", "てんき", "天気");
         assert_corrected(&engine, "nihogno", "にほんご", "日本語");
         assert_corrected(&engine, "nyuuuryoku", "にゅうりょく", "入力");
+    }
+
+    #[test]
+    fn typo_lm_table_matches_general_backoff() {
+        let dict = typo_dictionary();
+        let table = dict.build_typing_step_table().expect("typing table");
+        let base_cost = dict.typing_base_cost() as i32;
+        let fast = TypoLm {
+            dict: &dict,
+            table: Some(&table),
+            base_cost,
+        };
+        let slow = TypoLm {
+            dict: &dict,
+            table: None,
+            base_cost,
+        };
+        let symbols: Vec<u8> = std::iter::once(0)
+            .chain(b'a'..=b'z')
+            .chain(*b"-'")
+            .collect();
+        for &prev2 in &symbols {
+            for &prev1 in &symbols {
+                for &cur in &symbols {
+                    assert_eq!(
+                        fast.step_delta(prev2, prev1, cur),
+                        slow.step_delta(prev2, prev1, cur),
+                        "prev2={prev2} prev1={prev1} cur={cur}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn romaji_candidates_match_between_table_and_fallback() {
+        let dict = typo_dictionary();
+        let table = dict.build_typing_step_table().expect("typing table");
+        let base_cost = dict.typing_base_cost() as i32;
+        let fast = TypoLm {
+            dict: &dict,
+            table: Some(&table),
+            base_cost,
+        };
+        let slow = TypoLm {
+            dict: &dict,
+            table: None,
+            base_cost,
+        };
+        let mut fast_scratch = TypoScratch::default();
+        let mut slow_scratch = TypoScratch::default();
+        for raw in [
+            "kpnnichiha",
+            "arigaotu",
+            "benkyuou",
+            "ohayu",
+            "konnnichiha",
+            "nyuuuryoku",
+        ] {
+            generate_romaji_candidates(&fast, raw.as_bytes(), &mut fast_scratch);
+            generate_romaji_candidates(&slow, raw.as_bytes(), &mut slow_scratch);
+            let fast_items: Vec<_> = fast_scratch
+                .dedup_out
+                .iter()
+                .map(|s| {
+                    (
+                        s.romaji().to_vec(),
+                        s.edits,
+                        s.edit_cost,
+                        s.lm_delta,
+                        s.nn_completed,
+                    )
+                })
+                .collect();
+            let slow_items: Vec<_> = slow_scratch
+                .dedup_out
+                .iter()
+                .map(|s| {
+                    (
+                        s.romaji().to_vec(),
+                        s.edits,
+                        s.edit_cost,
+                        s.lm_delta,
+                        s.nn_completed,
+                    )
+                })
+                .collect();
+            assert_eq!(fast_items, slow_items, "raw {raw}");
+        }
     }
 
     #[test]

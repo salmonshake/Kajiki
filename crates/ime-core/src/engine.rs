@@ -423,6 +423,9 @@ pub struct Engine {
     lex_tags: Vec<u8>,
     /// Connection costs with Mozc's particle-omission bonus.
     connector: Connector,
+    /// Flat `TYPO_ALPHA^3` typing-cost table, built on first use so opening a
+    /// dictionary stays cheap and feature-off engines hold no extra memory.
+    typing_table: OnceLock<Option<Box<[u16; ime_dict::typing::TYPO_TABLE_LEN]>>>,
 }
 
 impl Engine {
@@ -505,6 +508,7 @@ impl Engine {
             emoji_candidates_enabled: AtomicBool::new(config.emoji_candidates_enabled),
             config,
             pool: OnceLock::new(),
+            typing_table: OnceLock::new(),
         })
     }
 
@@ -553,26 +557,46 @@ impl Engine {
         self.predict_ok.get(lid as usize).copied().unwrap_or(true)
     }
 
+    #[inline]
+    pub(crate) fn typing_step_table(
+        &self,
+    ) -> Option<&[u16; ime_dict::typing::TYPO_TABLE_LEN]> {
+        self.typing_table
+            .get_or_init(|| self.dict.build_typing_step_table())
+            .as_deref()
+    }
+
     pub(crate) fn history_read(&self) -> std::sync::RwLockReadGuard<'_, UserHistory> {
         self.history.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs only Pass 1 of the conversion search for `reading` and returns the
-    /// best path's cost, whether it contains an unknown node, and its candidate.
-    pub(crate) fn viterbi_best_path(&self, reading: &str) -> Option<(i32, bool, Candidate)> {
+    /// best path's cost and candidate. Paths whose cost exceeds `max_cost`, or
+    /// that contain an unknown node, are rejected before any surface expansion
+    /// or `Candidate` allocation.
+    pub(crate) fn viterbi_best_path_bounded(
+        &self,
+        reading: &str,
+        max_cost: i32,
+    ) -> Option<(i32, bool, Candidate)> {
         if reading.is_empty() {
             return None;
         }
         CONVERT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut scratch) => self.viterbi_best_path_with(reading, &mut scratch),
+            Ok(mut scratch) => {
+                self.viterbi_best_path_bounded_with(reading, max_cost, &mut scratch)
+            }
             // Re-entered on this thread: use a fresh scratch.
-            Err(_) => self.viterbi_best_path_with(reading, &mut ConvertScratch::default()),
+            Err(_) => {
+                self.viterbi_best_path_bounded_with(reading, max_cost, &mut ConvertScratch::default())
+            }
         })
     }
 
-    fn viterbi_best_path_with(
+    fn viterbi_best_path_bounded_with(
         &self,
         reading: &str,
+        max_cost: i32,
         scratch: &mut ConvertScratch,
     ) -> Option<(i32, bool, Candidate)> {
         let user_dict = self.active_user_dict();
@@ -595,20 +619,25 @@ impl Engine {
         scratch
             .viterbi
             .compute_forward(&scratch.lattice, whole, &mut conn);
-        scratch
+        let best_cost = scratch
             .viterbi
-            .init_astar(&scratch.lattice, whole, &mut conn);
-        let best_cost = scratch.viterbi.next_path_into(
-            &scratch.lattice,
-            whole,
-            &mut conn,
-            &mut scratch.best_nodes,
-        )?;
+            .best_path_1best(&scratch.lattice, whole, &mut conn, &mut scratch.best_nodes)?;
+        if best_cost > max_cost {
+            return None;
+        }
+
+        // Unknown nodes make a correction untrustworthy (and are expensive to
+        // spell out); reject them before expanding any surface.
+        if scratch.best_nodes.iter().any(|&index| {
+            let node = scratch.lattice.node(index);
+            !node.is_dictionary() && !node.is_user_dict() && !node.is_number()
+        }) {
+            return None;
+        }
 
         let fullwidth_digits = self.fullwidth_digits();
         let mut surface = String::new();
         let mut words = Vec::with_capacity(scratch.best_nodes.len());
-        let mut has_unknown_node = false;
         let mut first_lid = 0u16;
         let mut last_rid = 0u16;
         for (k, &index) in scratch.best_nodes.iter().enumerate() {
@@ -617,9 +646,6 @@ impl Engine {
                 first_lid = node.lid;
             }
             last_rid = node.rid;
-            if !node.is_dictionary() && !node.is_user_dict() && !node.is_number() {
-                has_unknown_node = true;
-            }
             let reading_slice = scratch
                 .lattice
                 .reading_slice(reading, node.begin as usize, node.end as usize)
@@ -652,7 +678,50 @@ impl Engine {
         candidate.words = words;
         candidate.lid = first_lid;
         candidate.rid = last_rid;
-        Some((best_cost, has_unknown_node, candidate))
+        Some((best_cost, false, candidate))
+    }
+
+    /// Cost-only Pass-1 Viterbi: no surface expansion and no `Candidate`
+    /// allocation, for comparing a reading against a typo correction.
+    pub(crate) fn viterbi_best_cost(&self, reading: &str) -> Option<i32> {
+        if reading.is_empty() {
+            return None;
+        }
+        CONVERT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut scratch) => self.viterbi_best_cost_with(reading, &mut scratch),
+            // Re-entered on this thread: use a fresh scratch.
+            Err(_) => self.viterbi_best_cost_with(reading, &mut ConvertScratch::default()),
+        })
+    }
+
+    fn viterbi_best_cost_with(
+        &self,
+        reading: &str,
+        scratch: &mut ConvertScratch,
+    ) -> Option<i32> {
+        let user_dict = self.active_user_dict();
+        scratch.kana2_cache.prepare(self.engine_id);
+        scratch.lattice.build_with_user_dict(
+            &self.dict,
+            reading,
+            &self.lattice_opts,
+            &mut scratch.kana2_cache,
+            1,
+            user_dict.as_deref(),
+        );
+        let whole = Span {
+            begin: 0,
+            end: scratch.lattice.len(),
+            left_rid: 0,
+            right_lid: 0,
+        };
+        let mut conn = FastConn::new(&self.dict, &self.connector);
+        scratch
+            .viterbi
+            .compute_forward(&scratch.lattice, whole, &mut conn);
+        scratch
+            .viterbi
+            .best_total_cost(&scratch.lattice, whole, &mut conn)
     }
 
     pub fn convert_romaji(&self, romaji: &str) -> Conversion {
