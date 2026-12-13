@@ -24,6 +24,8 @@ pub enum CandidateSource {
     Symbol,
     /// Emoticon from the dictionary's `SYMB` section.
     Emoticon,
+    /// Typo-corrected suggestion produced from the raw romaji key sequence.
+    TypoCorrection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

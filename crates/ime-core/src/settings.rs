@@ -200,6 +200,8 @@ pub struct Settings {
     /// Whether emoji, symbol, and emoticon candidates are appended to
     /// segment candidates.
     pub emoji_candidates_enabled: bool,
+    /// Whether romaji typo-correction candidates are shown in predictions.
+    pub typo_correction_enabled: bool,
     /// Sequence number used to request a history reset.
     pub reset_history_seq: u64,
 }
@@ -222,6 +224,7 @@ impl Default for Settings {
             input_modes: InputModes::default(),
             learning_enabled: true,
             emoji_candidates_enabled: true,
+            typo_correction_enabled: true,
             reset_history_seq: 0,
         }
     }
@@ -320,6 +323,7 @@ mod tests {
         );
         assert!(settings.learning_enabled);
         assert!(settings.emoji_candidates_enabled);
+        assert!(settings.typo_correction_enabled);
         assert_eq!(settings.reset_history_seq, 0);
         assert_eq!(
             settings.romaji(),
@@ -352,6 +356,7 @@ mod tests {
             },
             learning_enabled: false,
             emoji_candidates_enabled: false,
+            typo_correction_enabled: false,
             reset_history_seq: 42,
         };
         let json = serde_json::to_vec(&settings).expect("serialize settings");
@@ -384,7 +389,19 @@ mod tests {
         assert_eq!(parsed.input_modes, InputModes::default());
         assert!(parsed.learning_enabled);
         assert!(parsed.emoji_candidates_enabled);
+        assert!(parsed.typo_correction_enabled);
         assert_eq!(parsed.reset_history_seq, 0);
+    }
+
+    #[test]
+    fn typo_correction_can_be_disabled_in_json() {
+        let parsed = Settings::from_json_slice(br#"{"typo_correction_enabled":false}"#)
+            .expect("parse typo_correction_enabled");
+        assert!(!parsed.typo_correction_enabled);
+
+        let parsed = Settings::from_json_slice(br#"{"typo_correction_enabled":true}"#)
+            .expect("parse typo_correction_enabled");
+        assert!(parsed.typo_correction_enabled);
     }
 
     #[test]
@@ -495,6 +512,8 @@ mod tests {
         .expect("unknown keys are ignored");
         assert_eq!(parsed.punctuation, Punctuation::ToutenPeriod);
         assert_eq!(parsed.slash_key, SlashKey::Nakaguro);
+        // `typo_correction` is a different key, so it does not set the flag.
+        assert!(parsed.typo_correction_enabled);
     }
 
     #[test]

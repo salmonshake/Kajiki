@@ -96,11 +96,43 @@ fn flush_str(pending: &str, config: RomajiConfig) -> &str {
     }
 }
 
+/// One-kana romaji for the leading kana of a two-kana table entry.
+fn single_kana_romaji(c: char) -> &'static str {
+    match c {
+        'き' => "ki",
+        'ぎ' => "gi",
+        'し' => "shi",
+        'じ' => "ji",
+        'ち' => "chi",
+        'ぢ' => "di",
+        'つ' => "tsu",
+        'て' => "te",
+        'で' => "de",
+        'と' => "to",
+        'ど' => "do",
+        'に' => "ni",
+        'ひ' => "hi",
+        'ふ' => "fu",
+        'び' => "bi",
+        'ぴ' => "pi",
+        'み' => "mi",
+        'り' => "ri",
+        'い' => "i",
+        'う' => "u",
+        'ゔ' => "vu",
+        _ => "",
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Composer {
     committed: String, // 変換済みのかな
     pending: String,   // まだかなにならないローマ字（小文字 ASCII）
     config: RomajiConfig,
+    /// `committed` に対応する打鍵列。
+    raw_committed: String,
+    /// `committed` に追加した各チャンクの `(kana_chars, raw_bytes)`。
+    committed_spans: Vec<(u8, u8)>,
 }
 
 impl Composer {
@@ -126,13 +158,33 @@ impl Composer {
         self.config
     }
 
+    /// `committed` と打鍵列の対応を保ったまま 1 チャンク追加する。
+    fn push_committed_chunk(&mut self, kana: &str, raw: &str) {
+        self.committed.push_str(kana);
+        self.raw_committed.push_str(raw);
+        self.committed_spans
+            .push((kana.chars().count() as u8, raw.len() as u8));
+    }
+
     /// 1 文字入力する。
     pub fn push(&mut self, c: char) {
         if !c.is_ascii() || c.is_ascii_digit() {
-            self.committed
-                .push_str(flush_str(&self.pending, self.config));
-            self.pending.clear();
-            self.committed.push(c);
+            if !self.pending.is_empty() {
+                if self.pending == "n" || lookup_table(&self.pending, self.config).is_some() {
+                    let kana = flush_str(&self.pending, self.config).to_string();
+                    let raw = std::mem::take(&mut self.pending);
+                    self.push_committed_chunk(&kana, &raw);
+                } else {
+                    // 未変換の ASCII 列は 1 文字ずつ戻せるように分割する。
+                    let pending = std::mem::take(&mut self.pending);
+                    for b in pending.bytes() {
+                        let raw = (b as char).to_string();
+                        self.push_committed_chunk(&raw, &raw);
+                    }
+                }
+            }
+            let raw = c.to_string();
+            self.push_committed_chunk(&raw, &raw);
             return;
         }
 
@@ -150,8 +202,8 @@ impl Composer {
             if let Some(kana) = exact
                 && !longer
             {
-                self.committed.push_str(kana);
-                self.pending.clear();
+                let raw = std::mem::take(&mut self.pending);
+                self.push_committed_chunk(kana, &raw);
                 break;
             }
             if longer {
@@ -163,28 +215,27 @@ impl Composer {
                 break;
             };
             let Some(second) = chars.next() else {
-                self.committed.push(first);
+                let raw = first.to_string();
                 self.pending.clear();
+                self.push_committed_chunk(&raw, &raw);
                 continue;
             };
 
             if first == 'n' && second != 'y' {
-                self.committed.push('ん');
+                let raw = first.to_string();
+                self.push_committed_chunk("ん", &raw);
                 self.pending.remove(0);
                 continue;
             }
-            if first == second && is_consonant(first) {
-                self.committed.push('っ');
-                self.pending.remove(0);
-                continue;
-            }
-            if first == 't' && second == 'c' {
-                self.committed.push('っ');
+            if (first == second && is_consonant(first)) || (first == 't' && second == 'c') {
+                let raw = first.to_string();
+                self.push_committed_chunk("っ", &raw);
                 self.pending.remove(0);
                 continue;
             }
 
-            self.committed.push(first);
+            let raw = first.to_string();
+            self.push_committed_chunk(&raw, &raw);
             self.pending.remove(0);
         }
     }
@@ -200,9 +251,32 @@ impl Composer {
     pub fn backspace(&mut self) {
         if !self.pending.is_empty() {
             self.pending.pop();
-        } else {
-            self.committed.pop();
+            return;
         }
+        if self.committed.pop().is_some()
+            && let Some((kana_chars, raw_bytes)) = self.committed_spans.pop()
+        {
+            let new_len = self
+                .raw_committed
+                .len()
+                .saturating_sub(raw_bytes as usize);
+            self.raw_committed.truncate(new_len);
+            if kana_chars > 1
+                && let Some(last) = self.committed.chars().last()
+            {
+                let repl = single_kana_romaji(last);
+                self.raw_committed.push_str(repl);
+                self.committed_spans
+                    .push((kana_chars - 1, repl.len() as u8));
+            }
+        }
+    }
+
+    /// `committed` と `pending` に対応する打鍵列を返す。
+    pub fn raw_keys(&self) -> String {
+        let mut out = self.raw_committed.clone();
+        out.push_str(&self.pending);
+        out
     }
 
     /// 表示用: committed + pending をそのまま連結した文字列。
@@ -217,6 +291,8 @@ impl Composer {
         self.committed
             .push_str(flush_str(&self.pending, self.config));
         self.pending.clear();
+        self.raw_committed.clear();
+        self.committed_spans.clear();
         std::mem::take(&mut self.committed)
     }
 
@@ -230,6 +306,8 @@ impl Composer {
     pub fn clear(&mut self) {
         self.committed.clear();
         self.pending.clear();
+        self.raw_committed.clear();
+        self.committed_spans.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -299,6 +377,104 @@ mod tests {
         assert_eq!(c.preedit(), "しn");
         assert_eq!(c.finish(), "しん");
         assert!(c.is_empty());
+    }
+
+    fn raw_keys_after(input: &str) -> String {
+        let mut composer = Composer::new();
+        composer.push_str(input);
+        composer.raw_keys()
+    }
+
+    #[test]
+    fn raw_keys_track_normal_words() {
+        for input in ["kyou", "gakkou", "matcha", "kanji", "konnnichiha"] {
+            assert_eq!(raw_keys_after(input), input, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn raw_keys_track_typo_examples() {
+        for input in ["kpnnichiha", "arigaotu", "benkyuou", "ohayu"] {
+            assert_eq!(raw_keys_after(input), input, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn raw_keys_drop_pending_on_backspace() {
+        let mut composer = Composer::new();
+        composer.push_str("ky");
+        assert_eq!(composer.raw_keys(), "ky");
+        composer.backspace();
+        assert_eq!(composer.raw_keys(), "k");
+        assert_eq!(composer.preedit(), "k");
+
+        composer.push('a');
+        assert_eq!(composer.raw_keys(), "ka");
+        assert_eq!(composer.preedit(), "か");
+    }
+
+    #[test]
+    fn raw_keys_drop_committed_on_backspace() {
+        let mut composer = Composer::new();
+        composer.push_str("ka");
+        assert_eq!(composer.raw_keys(), "ka");
+
+        composer.backspace();
+        assert_eq!(composer.raw_keys(), "");
+        assert_eq!(composer.preedit(), "");
+    }
+
+    #[test]
+    fn raw_keys_split_two_kana_yoon_on_backspace() {
+        let mut composer = Composer::new();
+        composer.push_str("kyou");
+        assert_eq!(composer.raw_keys(), "kyou");
+
+        composer.backspace();
+        assert_eq!(composer.preedit(), "きょ");
+        assert_eq!(composer.raw_keys(), "kyo");
+
+        composer.backspace();
+        assert_eq!(composer.preedit(), "き");
+        assert_eq!(composer.raw_keys(), "ki");
+
+        composer.push('a');
+        assert_eq!(composer.preedit(), "きあ");
+        assert_eq!(composer.raw_keys(), "kia");
+    }
+
+    #[test]
+    fn raw_keys_include_digits_and_non_ascii() {
+        assert_eq!(raw_keys_after("123en"), "123en");
+        assert_eq!(raw_keys_after("ky1"), "ky1");
+        assert_eq!(raw_keys_after("kaあ"), "kaあ");
+
+        let mut composer = Composer::new();
+        composer.push_str("123en");
+        assert_eq!(composer.peek_finished(), "123えん");
+        assert_eq!(composer.raw_keys(), "123en");
+    }
+
+    #[test]
+    fn raw_keys_lowercase_ascii_uppercase_input() {
+        assert_eq!(raw_keys_after("KYOU"), "kyou");
+        assert_eq!(raw_keys_after("KaNji"), "kanji");
+    }
+
+    #[test]
+    fn raw_keys_are_empty_after_clear_and_finish() {
+        let mut composer = Composer::new();
+        composer.push_str("kyou");
+        assert_eq!(composer.finish(), "きょう");
+        assert_eq!(composer.raw_keys(), "");
+        assert!(composer.is_empty());
+
+        let mut composer = Composer::new();
+        composer.push_str("shin");
+        assert_eq!(composer.raw_keys(), "shin");
+        composer.clear();
+        assert_eq!(composer.raw_keys(), "");
+        assert_eq!(composer.preedit(), "");
     }
 
     use crate::settings::{Punctuation, SlashKey};
