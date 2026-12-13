@@ -69,6 +69,25 @@ pub fn candidate_clicked(index: usize) {
     }
 }
 
+/// Applies a click on prediction `index` (while typing or right after a
+/// commit) to the controller that showed the panel.
+pub fn prediction_clicked(index: usize) {
+    let Some(controller) = ACTIVE.with(|a| a.borrow().as_ref().and_then(Weak::load)) else { return };
+    // SAFETY: `-[IMKInputController client]` returns the current client, which
+    // conforms to IMKTextInput.
+    let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
+    let Some(client) = client else { return };
+    controller.sync_settings();
+    let response = {
+        let mut session = controller.ivars().session.borrow_mut();
+        let Some(session) = session.as_mut() else { return };
+        session.select_prediction(index)
+    };
+    if response.handled {
+        controller.apply(&response, &client);
+    }
+}
+
 pub struct Ivars {
     session: RefCell<Option<Session<Arc<Engine>>>>,
     /// Whether this controller last told the UI to show something.
@@ -409,6 +428,7 @@ impl Controller {
             // Predictions hang under the start of the composition.
             let items = view.items.iter().map(item).collect();
             if let Some(anchor) = self.resolve_prediction_anchor(response, client) {
+                ACTIVE.with(|a| *a.borrow_mut() = Some(Weak::new(self)));
                 self.show_ui(
                     Content::Prediction {
                         items,

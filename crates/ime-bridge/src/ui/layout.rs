@@ -206,6 +206,17 @@ impl Metrics {
         (width, PADDING * 2.0 + self.header_height + HEADER_GAP + row_widths.len() as f64 * self.row_height)
     }
 
+    /// The prediction row under `y` (view y, from the top), if any: rows start
+    /// below the header.
+    pub fn prediction_row_at(self, y: f64, rows: usize) -> Option<usize> {
+        let offset = y - PADDING - self.header_height - HEADER_GAP;
+        if offset < 0.0 {
+            return None;
+        }
+        let row = (offset / self.row_height) as usize;
+        (row < rows).then_some(row)
+    }
+
     /// The candidate row under `y` (view y, from the top), if any.
     pub fn candidate_row_at(self, y: f64, rows: usize) -> Option<usize> {
         let offset = y - PADDING;
@@ -724,6 +735,16 @@ mod tests {
         assert_eq!(m.candidate_row_at(PADDING + 1.0, 3), Some(0));
         assert_eq!(m.candidate_row_at(PADDING + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
         assert_eq!(m.candidate_row_at(PADDING + ROW_HEIGHT * 3.0 + 1.0, 3), None);
+    }
+
+    #[test]
+    fn hit_tests_prediction_rows_below_the_header() {
+        let m = Metrics::for_size(CandidateFontSize::Medium);
+        let first = PADDING + HEADER_HEIGHT + HEADER_GAP;
+        assert_eq!(m.prediction_row_at(PADDING + 1.0, 3), None);
+        assert_eq!(m.prediction_row_at(first + 1.0, 3), Some(0));
+        assert_eq!(m.prediction_row_at(first + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(m.prediction_row_at(first + ROW_HEIGHT * 3.0 + 1.0, 3), None);
     }
 
     #[test]

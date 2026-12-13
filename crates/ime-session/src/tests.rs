@@ -2035,3 +2035,16 @@ fn dismiss_zero_query_only_clears_unselected_empty_prediction() {
     let resp = s.handle(Key::Tab);
     assert_eq!(resp.predictions.unwrap().selected, Some(1));
 }
+
+#[test]
+fn clicking_a_prediction_commits_it() {
+    let mut s = Session::new(fake());
+    let resp = type_str(&mut s, "kishik");
+    let view = resp.predictions.expect("predictions while typing");
+    let second = view.items[1].surface.clone();
+    let resp = s.select_prediction(1);
+    assert_eq!(resp.commit, Some(second));
+    assert!(resp.preedit.is_empty());
+    // Out of range or without a panel: nothing happens.
+    assert!(!s.select_prediction(99).handled);
+}

@@ -702,6 +702,21 @@ impl<C: Converter> Session<C> {
     /// The user clicked candidate `index` of the focused segment in the window.
     /// Same as pressing its digit: select it and close the window (see below).
     /// Out of range or not converting → `handled: false`, nothing changes.
+    /// Commits prediction `index` (a click on the prediction panel), the same
+    /// as choosing it with Tab and pressing Enter. Out of range or no panel →
+    /// `handled: false`, nothing changes.
+    pub fn select_prediction(&mut self, index: usize) -> Response {
+        let valid = self.prediction.as_ref().is_some_and(|p| index < p.items.len())
+            && matches!(self.state, State::Empty | State::Composing(_));
+        if !valid {
+            return self.respond(false, None);
+        }
+        if let Some(p) = self.prediction.as_mut() {
+            p.selected = Some(index);
+        }
+        self.handle(Key::Enter)
+    }
+
     pub fn select_candidate(&mut self, index: usize) -> Response {
         self.choose_candidate(index)
             .unwrap_or_else(|| self.respond(false, None))

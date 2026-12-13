@@ -100,8 +100,17 @@ define_class!(
                 }
                 _ => None,
             };
+            // Predictions: rows below the header (no paging).
+            let prediction = match self.ivars().content.borrow().as_ref() {
+                Some(Content::Prediction { items, font_size, .. }) => {
+                    layout::Metrics::for_size(*font_size).prediction_row_at(point.y, items.len())
+                }
+                _ => None,
+            };
             if let Some(index) = index {
                 crate::controller::candidate_clicked(index);
+            } else if let Some(index) = prediction {
+                crate::controller::prediction_clicked(index);
             }
         }
 
