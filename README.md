@@ -159,6 +159,12 @@ Thanks also to Works Applications for SudachiDict, to the UniDic and
 NEologd projects, to the Tatoeba contributors and to the Wikipedia
 contributors, whose data the dictionary is built from.
 
+## Contributing and security
+
+Issues and pull requests are welcome. Please report security problems
+privately, as described in [SECURITY.md](SECURITY.md). Changes are listed
+in [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 The code is under the [BSD 3-Clause License](LICENSE).
