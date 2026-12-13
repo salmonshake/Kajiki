@@ -64,6 +64,13 @@ pub trait Converter {
         Vec::new()
     }
 
+    /// Next-word (zero-query) predictions after committing `prev_surface`.
+    fn predict_next(&self, _prev_surface: &str, _limit: usize) -> Vec<Candidate> {
+        Vec::new()
+    }
+    /// Records that `next_surface` was committed right after `prev_surface`.
+    fn learn_next_word(&self, _prev_surface: &str, _next_surface: &str) {}
+
     /// Typo-corrected candidates for a raw romaji key sequence, best first.
     /// Default: none.
     fn correct_typos(
@@ -136,6 +143,8 @@ pub struct Session<C: Converter> {
     mode: Mode,
     state: State,
     prediction: Option<PredictionView>,
+    /// The last committed surface eligible as a bigram predecessor.
+    prev_learnable: Option<String>,
     settings: Settings,
     secret_mode: bool,
 }
@@ -171,17 +180,20 @@ impl Converter for Engine {
         self.learn(candidate);
     }
 
-    fn learn_boundaries(
-        &self,
-        reading: &str,
-        initial_lengths: &[usize],
-        final_lengths: &[usize],
-    ) {
+    fn learn_boundaries(&self, reading: &str, initial_lengths: &[usize], final_lengths: &[usize]) {
         self.learn_boundaries(reading, initial_lengths, final_lengths);
     }
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
         self.predict(prefix, limit)
+    }
+
+    fn predict_next(&self, prev_surface: &str, limit: usize) -> Vec<Candidate> {
+        self.predict_next(prev_surface, limit)
+    }
+
+    fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
+        self.learn_next_word(prev_surface, next_surface);
     }
 
     fn correct_typos(
@@ -203,17 +215,20 @@ impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
         (**self).learn(candidate);
     }
 
-    fn learn_boundaries(
-        &self,
-        reading: &str,
-        initial_lengths: &[usize],
-        final_lengths: &[usize],
-    ) {
+    fn learn_boundaries(&self, reading: &str, initial_lengths: &[usize], final_lengths: &[usize]) {
         (**self).learn_boundaries(reading, initial_lengths, final_lengths);
     }
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
         (**self).predict(prefix, limit)
+    }
+
+    fn predict_next(&self, prev_surface: &str, limit: usize) -> Vec<Candidate> {
+        (**self).predict_next(prev_surface, limit)
+    }
+
+    fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
+        (**self).learn_next_word(prev_surface, next_surface);
     }
 
     fn correct_typos(
@@ -259,6 +274,7 @@ impl<C: Converter> Session<C> {
             mode: Mode::Hiragana,
             state: State::Empty,
             prediction: None,
+            prev_learnable: None,
             settings: Settings::default(),
             secret_mode: false,
         }
@@ -270,6 +286,7 @@ impl<C: Converter> Session<C> {
             mode: Mode::Hiragana,
             state: State::Empty,
             prediction: None,
+            prev_learnable: None,
             settings: settings.normalized(),
             secret_mode: false,
         }
@@ -288,6 +305,9 @@ impl<C: Converter> Session<C> {
     /// `set_settings`.
     pub fn set_secret_mode(&mut self, enabled: bool) {
         self.secret_mode = enabled;
+        if enabled {
+            self.prev_learnable = None;
+        }
     }
 
     /// Whether the current state allows recording selected candidates.
@@ -298,15 +318,39 @@ impl<C: Converter> Session<C> {
     pub fn set_settings(&mut self, settings: Settings) {
         let settings = settings.normalized();
         self.settings = settings;
+        if !self.should_learn() {
+            self.prev_learnable = None;
+        }
         if let State::Composing(composer) = &mut self.state {
             composer.set_config(settings.romaji());
         }
         if matches!(self.state, State::Composing(_)) {
             self.update_prediction();
         }
+        if matches!(self.state, State::Empty)
+            && (!settings.prediction_enabled || !settings.next_word_prediction_enabled)
+        {
+            self.prediction = None;
+        }
         if matches!(self.state, State::Empty) && !self.mode_enabled(self.mode) {
             self.mode = Mode::Hiragana;
         }
+    }
+
+    /// Dismisses an unselected zero-query prediction panel (e.g. on an unmapped
+    /// shortcut such as Cmd+S). Returns `true` if a panel was dismissed.
+    pub fn dismiss_zero_query(&mut self) -> bool {
+        if matches!(self.state, State::Empty)
+            && self
+                .prediction
+                .as_ref()
+                .is_some_and(|p| p.selected.is_none())
+        {
+            self.prediction = None;
+            self.prev_learnable = None;
+            return true;
+        }
+        false
     }
 
     pub fn mode(&self) -> Mode {
@@ -408,62 +452,251 @@ impl<C: Converter> Session<C> {
         };
 
         match &mut self.state {
-            State::Empty => match key {
-                Key::Space if !self.settings.space_halfwidth => {
-                    self.respond(true, Some("\u{3000}".to_string()))
+            State::Empty => self.handle_empty(key),
+            State::Composing(_) => self.handle_composing(key),
+            State::Converting(_) => self.handle_converting(key),
+        }
+    }
+
+    fn handle_empty(&mut self, key: Key) -> Response {
+        let selected = self.prediction.as_ref().and_then(|p| p.selected);
+        if let Some(i) = selected {
+            return match key {
+                Key::Tab | Key::Down | Key::Space => {
+                    if let Some(pred) = &mut self.prediction {
+                        pred.selected = Some((i + 1) % pred.items.len());
+                    }
+                    self.respond(true, None)
+                }
+                Key::Up => {
+                    if let Some(pred) = &mut self.prediction {
+                        pred.selected = if i == 0 { None } else { Some(i - 1) };
+                    }
+                    self.respond(true, None)
+                }
+                Key::Escape => {
+                    if let Some(pred) = &mut self.prediction {
+                        pred.selected = None;
+                    }
+                    self.respond(true, None)
+                }
+                Key::Backspace => {
+                    self.prediction = None;
+                    self.respond(true, None)
+                }
+                Key::Enter => {
+                    let Some(cand) = self
+                        .prediction
+                        .as_ref()
+                        .and_then(|p| p.items.get(i))
+                        .cloned()
+                    else {
+                        return self.respond(true, None);
+                    };
+                    self.prediction = None;
+                    self.record_commit_bigram(&cand.surface);
+                    self.update_next_word_prediction(&cand.surface);
+                    self.respond(true, Some(cand.surface))
                 }
                 Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                    let Some(cand) = self
+                        .prediction
+                        .as_ref()
+                        .and_then(|p| p.items.get(i))
+                        .cloned()
+                    else {
+                        return self.respond(true, None);
+                    };
+                    self.prediction = None;
+                    self.record_commit_bigram(&cand.surface);
+                    let mut composer = Composer::with_config(self.settings.romaji());
+                    composer.push(c);
+                    self.state = State::Composing(composer);
+                    self.update_prediction();
+                    self.respond(true, Some(cand.surface))
+                }
+                // Left/Right/PageUp/PageDown etc. protect the marked text.
+                _ => self.respond(true, None),
+            };
+        }
+
+        if self.prediction.is_some() {
+            // An unselected zero-query panel: only Tab and Escape are ours.
+            return match key {
+                Key::Tab => {
+                    if let Some(pred) = &mut self.prediction {
+                        pred.selected = Some(0);
+                    }
+                    self.respond(true, None)
+                }
+                Key::Escape => {
+                    self.prediction = None;
+                    self.respond(true, None)
+                }
+                Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                    self.prediction = None;
                     let mut composer = Composer::with_config(self.settings.romaji());
                     composer.push(c);
                     self.state = State::Composing(composer);
                     self.update_prediction();
                     self.respond(true, None)
                 }
-                _ => self.respond(false, None),
-            },
-            State::Composing(_) => self.handle_composing(key),
-            State::Converting(_) => self.handle_converting(key),
+                Key::Space if !self.settings.space_halfwidth => {
+                    self.prediction = None;
+                    self.prev_learnable = None;
+                    self.respond(true, Some("\u{3000}".to_string()))
+                }
+                // Everything else belongs to the editor: drop the panel and
+                // pass the key through.
+                _ => {
+                    self.prediction = None;
+                    self.prev_learnable = None;
+                    self.respond(false, None)
+                }
+            };
+        }
+
+        // No prediction: keep the pre-existing empty behaviour, but an edit or
+        // navigation key breaks the bigram chain.
+        match key {
+            Key::Space if !self.settings.space_halfwidth => {
+                self.prev_learnable = None;
+                self.respond(true, Some("\u{3000}".to_string()))
+            }
+            Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
+                let mut composer = Composer::with_config(self.settings.romaji());
+                composer.push(c);
+                self.state = State::Composing(composer);
+                self.update_prediction();
+                self.respond(true, None)
+            }
+            Key::Enter
+            | Key::Backspace
+            | Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Space => {
+                self.prev_learnable = None;
+                self.respond(false, None)
+            }
+            _ => self.respond(false, None),
         }
     }
 
     /// Commits whatever is pending (the client lost focus). Learns converted candidates.
     pub fn commit_all(&mut self) -> Option<String> {
+        let commit = if matches!(self.state, State::Converting(_)) {
+            self.finish_converting()
+        } else {
+            match std::mem::replace(&mut self.state, State::Empty) {
+                State::Empty => {
+                    let committed = self
+                        .prediction
+                        .as_ref()
+                        .and_then(|p| p.selected.and_then(|i| p.items.get(i)))
+                        .map(|c| c.surface.clone());
+                    if let Some(surface) = &committed {
+                        self.record_commit_bigram(surface);
+                    }
+                    committed
+                }
+                State::Composing(mut composer) => {
+                    let committed = self.format_composing(&composer.finish());
+                    self.record_commit_bigram(&committed);
+                    Some(committed)
+                }
+                State::Converting(_) => unreachable!(),
+            }
+        };
+        // Losing focus or switching modes must not leave a zero-query panel up.
         self.prediction = None;
-        match std::mem::replace(&mut self.state, State::Empty) {
-            State::Empty => None,
-            State::Composing(mut composer) => Some(self.format_composing(&composer.finish())),
-            State::Converting(converting) => {
-                let mut committed = String::new();
-                for seg in &converting.segments {
-                    if let Some(cand) = seg.candidates.get(seg.selected) {
-                        committed.push_str(&cand.surface);
-                        if self.should_learn() {
-                            self.converter.learn(cand);
-                        }
-                    }
+        self.prev_learnable = None;
+        commit
+    }
+
+    /// Commits the converting state, learning the segments and the bigram, and
+    /// returns the committed text.
+    fn finish_converting(&mut self) -> Option<String> {
+        if !matches!(self.state, State::Converting(_)) {
+            return None;
+        }
+        let State::Converting(converting) = std::mem::replace(&mut self.state, State::Empty) else {
+            unreachable!();
+        };
+        let mut committed = String::new();
+        for seg in &converting.segments {
+            if let Some(cand) = seg.candidates.get(seg.selected) {
+                committed.push_str(&cand.surface);
+                if self.should_learn() {
+                    self.converter.learn(cand);
                 }
-                if self.should_learn() && converting.resized {
-                    let final_lengths: Vec<usize> = converting
-                        .segments
-                        .iter()
-                        .map(|s| s.reading.chars().count())
-                        .collect();
-                    if final_lengths != converting.initial_lengths {
-                        let full_reading: String = converting
-                            .segments
-                            .iter()
-                            .map(|s| s.reading.as_str())
-                            .collect();
-                        self.converter.learn_boundaries(
-                            &full_reading,
-                            &converting.initial_lengths,
-                            &final_lengths,
-                        );
-                    }
-                }
-                Some(committed)
             }
         }
+        if self.should_learn() && converting.resized {
+            let final_lengths: Vec<usize> = converting
+                .segments
+                .iter()
+                .map(|s| s.reading.chars().count())
+                .collect();
+            if final_lengths != converting.initial_lengths {
+                let full_reading: String = converting
+                    .segments
+                    .iter()
+                    .map(|s| s.reading.as_str())
+                    .collect();
+                self.converter.learn_boundaries(
+                    &full_reading,
+                    &converting.initial_lengths,
+                    &final_lengths,
+                );
+            }
+        }
+        self.state = State::Empty;
+        self.prediction = None;
+        self.record_commit_bigram(&committed);
+        Some(committed)
+    }
+
+    /// Records the committed surface as a bigram with its predecessor and makes
+    /// it the predecessor for the next commit. Punctuation breaks the chain.
+    fn record_commit_bigram(&mut self, committed: &str) {
+        if !self.should_learn() {
+            self.prev_learnable = None;
+            return;
+        }
+        if ime_core::history::is_bigram_surface(committed) {
+            if let Some(prev) = self.prev_learnable.as_deref() {
+                self.converter.learn_next_word(prev, committed);
+            }
+            self.prev_learnable = Some(committed.to_string());
+        } else {
+            self.prev_learnable = None;
+        }
+    }
+
+    /// Refreshes the zero-query panel for the word that follows `committed`.
+    fn update_next_word_prediction(&mut self, committed: &str) {
+        if self.mode != Mode::Hiragana
+            || !self.settings.prediction_enabled
+            || !self.settings.next_word_prediction_enabled
+        {
+            self.prediction = None;
+            return;
+        }
+        let items = self
+            .converter
+            .predict_next(committed, self.settings.prediction_count);
+        self.prediction = if items.is_empty() {
+            None
+        } else {
+            Some(PredictionView {
+                items,
+                selected: None,
+            })
+        };
     }
 
     /// The user clicked candidate `index` of the focused segment in the window.
@@ -492,7 +725,10 @@ impl<C: Converter> Session<C> {
             conv.focus += 1;
             Some(self.respond(true, None))
         } else {
-            let commit = self.commit_all();
+            let commit = self.finish_converting();
+            if let Some(committed) = &commit {
+                self.update_next_word_prediction(committed);
+            }
             Some(self.respond(true, commit))
         }
     }
@@ -563,6 +799,8 @@ impl<C: Converter> Session<C> {
                     }
                     self.state = State::Empty;
                     self.prediction = None;
+                    self.record_commit_bigram(&cand.surface);
+                    self.update_next_word_prediction(&cand.surface);
                     self.respond(true, Some(cand.surface))
                 } else {
                     let State::Composing(mut composer) =
@@ -572,6 +810,8 @@ impl<C: Converter> Session<C> {
                     };
                     let committed = self.format_composing(&composer.finish());
                     self.prediction = None;
+                    self.record_commit_bigram(&committed);
+                    self.update_next_word_prediction(&committed);
                     self.respond(true, Some(committed))
                 }
             }
@@ -794,7 +1034,10 @@ impl<C: Converter> Session<C> {
                     .unwrap_or_else(|| self.respond(true, None))
             }
             Key::Enter => {
-                let commit = self.commit_all();
+                let commit = self.finish_converting();
+                if let Some(committed) = &commit {
+                    self.update_next_word_prediction(committed);
+                }
                 self.respond(true, commit)
             }
             Key::Escape | Key::Backspace => {
@@ -814,7 +1057,9 @@ impl<C: Converter> Session<C> {
                 self.respond(true, None)
             }
             Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
-                let commit = self.commit_all();
+                // Auto-commit the conversion and start composing the next char;
+                // no next-word panel because the input continues.
+                let commit = self.finish_converting();
                 let mut composer = Composer::with_config(self.settings.romaji());
                 composer.push(c);
                 self.state = State::Composing(composer);
@@ -914,10 +1159,8 @@ impl<C: Converter> Session<C> {
         self.prediction = None;
         let conversion = self.converter.convert(&reading);
         let segments = Self::segs_from(conversion, &reading);
-        let initial_lengths: Vec<usize> = segments
-            .iter()
-            .map(|s| s.reading.chars().count())
-            .collect();
+        let initial_lengths: Vec<usize> =
+            segments.iter().map(|s| s.reading.chars().count()).collect();
         self.state = State::Converting(Converting {
             segments,
             focus: 0,
@@ -931,7 +1174,22 @@ impl<C: Converter> Session<C> {
 
     fn preedit(&self) -> Preedit {
         match &self.state {
-            State::Empty => Preedit::default(),
+            State::Empty => {
+                if let Some(cand) = self
+                    .prediction
+                    .as_ref()
+                    .and_then(|p| p.selected.and_then(|i| p.items.get(i)))
+                {
+                    Preedit {
+                        parts: vec![PreeditPart {
+                            text: cand.surface.clone(),
+                            style: SegmentStyle::Focused,
+                        }],
+                    }
+                } else {
+                    Preedit::default()
+                }
+            }
             State::Composing(composer) => {
                 if let Some(cand) = self
                     .prediction
@@ -990,7 +1248,7 @@ impl<C: Converter> Session<C> {
     }
 
     fn respond(&self, handled: bool, commit: Option<String>) -> Response {
-        let predictions = if matches!(self.state, State::Composing(_)) {
+        let predictions = if matches!(self.state, State::Composing(_) | State::Empty) {
             self.prediction.clone()
         } else {
             None

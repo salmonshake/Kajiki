@@ -12,9 +12,11 @@ pub(crate) type BoundaryEdit = (String, Vec<usize>, Vec<usize>);
 pub(crate) struct Fake {
     table: HashMap<String, Conversion>,
     pred: HashMap<String, Vec<String>>,
+    next_pred: HashMap<String, Vec<String>>,
     typos: HashMap<String, Vec<Candidate>>,
     typo_calls: Cell<usize>,
     pub(crate) learned: RefCell<Vec<String>>,
+    pub(crate) learned_bigrams: RefCell<Vec<(String, String)>>,
     pub(crate) boundary_edits: RefCell<Vec<BoundaryEdit>>,
 }
 
@@ -27,12 +29,7 @@ impl Converter for Fake {
         self.learned.borrow_mut().push(c.surface.clone());
     }
 
-    fn learn_boundaries(
-        &self,
-        reading: &str,
-        initial_lengths: &[usize],
-        final_lengths: &[usize],
-    ) {
+    fn learn_boundaries(&self, reading: &str, initial_lengths: &[usize], final_lengths: &[usize]) {
         self.boundary_edits.borrow_mut().push((
             reading.to_string(),
             initial_lengths.to_vec(),
@@ -51,6 +48,25 @@ impl Converter for Fake {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn predict_next(&self, prev_surface: &str, limit: usize) -> Vec<Candidate> {
+        self.next_pred
+            .get(prev_surface)
+            .map(|surfaces| {
+                surfaces
+                    .iter()
+                    .take(limit)
+                    .map(|s| Candidate::new(s, prev_surface, 0, CandidateSource::Conversion))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
+        self.learned_bigrams
+            .borrow_mut()
+            .push((prev_surface.to_string(), next_surface.to_string()));
     }
 
     fn correct_typos(
@@ -137,9 +153,11 @@ pub(crate) fn fake() -> Fake {
     Fake {
         table,
         pred,
+        next_pred: HashMap::new(),
         typos: HashMap::new(),
         typo_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
+        learned_bigrams: RefCell::new(Vec::new()),
         boundary_edits: RefCell::new(Vec::new()),
     }
 }
@@ -1119,9 +1137,11 @@ fn fake_with_count(count: usize) -> Fake {
     Fake {
         table,
         pred: HashMap::new(),
+        next_pred: HashMap::new(),
         typos: HashMap::new(),
         typo_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
+        learned_bigrams: RefCell::new(Vec::new()),
         boundary_edits: RefCell::new(Vec::new()),
     }
 }
@@ -1749,4 +1769,269 @@ fn set_settings_preserves_secret_mode() {
     assert_eq!(resp.commit, Some("記者に乗る".to_string()));
     assert!(s.converter.learned.borrow().is_empty());
     assert!(s.secret_mode());
+}
+
+fn next_word_fake(nexts: &[&str]) -> Fake {
+    let mut c = fake();
+    c.next_pred.insert(
+        "よろしく".to_string(),
+        nexts.iter().map(|s| s.to_string()).collect(),
+    );
+    c
+}
+
+/// Commits "よろしく" so the zero-query panel for `nexts` is open and unselected.
+fn committed_word_session(nexts: &[&str]) -> Session<Fake> {
+    let mut s = Session::new(next_word_fake(nexts));
+    type_str(&mut s, "yoroshiku");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit.as_deref(), Some("よろしく"));
+    assert!(resp.predictions.is_some());
+    s
+}
+
+#[test]
+fn next_word_appears_after_commit_and_tab_enter_commits() {
+    let mut c = fake();
+    c.next_pred
+        .insert("よろしく".to_string(), vec!["お願いします".to_string()]);
+    c.next_pred
+        .insert("お願いします".to_string(), vec!["ございます".to_string()]);
+    let mut s = Session::new(c);
+    type_str(&mut s, "yoroshiku");
+
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("よろしく".to_string()));
+    let pred = resp.predictions.as_ref().expect("zero-query panel appears");
+    assert_eq!(pred.selected, None);
+    assert_eq!(pred.items[0].surface, "お願いします");
+    assert!(resp.preedit.is_empty());
+
+    let resp = s.handle(Key::Tab);
+    assert!(resp.handled);
+    let pred = resp.predictions.as_ref().expect("panel stays");
+    assert_eq!(pred.selected, Some(0));
+    assert_eq!(
+        resp.preedit.parts,
+        vec![PreeditPart {
+            text: "お願いします".to_string(),
+            style: SegmentStyle::Focused,
+        }]
+    );
+
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("お願いします".to_string()));
+    assert_eq!(
+        *s.converter.learned_bigrams.borrow(),
+        vec![("よろしく".to_string(), "お願いします".to_string())]
+    );
+    let pred = resp.predictions.as_ref().expect("chained prediction");
+    assert_eq!(pred.selected, None);
+    assert_eq!(pred.items[0].surface, "ございます");
+    assert!(resp.preedit.is_empty());
+}
+
+#[test]
+fn unselected_next_word_passes_through_editor_keys() {
+    for key in [
+        Key::Enter,
+        Key::Down,
+        Key::Up,
+        Key::Left,
+        Key::Right,
+        Key::Backspace,
+        Key::Space,
+    ] {
+        let mut s = committed_word_session(&["お願いします"]);
+        let resp = s.handle(key);
+        assert!(!resp.handled, "{key:?} should pass through");
+        assert!(resp.predictions.is_none(), "{key:?} should drop the panel");
+    }
+}
+
+#[test]
+fn unselected_next_word_escape_and_typing() {
+    let mut s = committed_word_session(&["お願いします"]);
+    let resp = s.handle(Key::Escape);
+    assert!(resp.handled);
+    assert!(resp.predictions.is_none());
+    assert!(resp.preedit.is_empty());
+
+    let mut s = committed_word_session(&["お願いします"]);
+    let resp = s.handle(Key::Char('a'));
+    assert!(resp.handled);
+    assert!(resp.predictions.is_none());
+    assert_eq!(resp.preedit.text(), "あ");
+}
+
+#[test]
+fn selected_next_word_navigation_backspace_escape_char_and_commit_all() {
+    let mut s = committed_word_session(&["お願いします", "どうぞ"]);
+    let resp = s.handle(Key::Tab);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, Some(0));
+    let resp = s.handle(Key::Down);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, Some(1));
+    let resp = s.handle(Key::Space);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, Some(0));
+
+    // Up at the first item returns to the unselected panel.
+    let resp = s.handle(Key::Up);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, None);
+    assert!(resp.preedit.is_empty());
+
+    // Escape from a selection also returns to the unselected panel.
+    let resp = s.handle(Key::Tab);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, Some(0));
+    let resp = s.handle(Key::Escape);
+    assert!(resp.handled);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, None);
+
+    // Backspace dismisses the selection but commits nothing.
+    let resp = s.handle(Key::Tab);
+    assert_eq!(resp.predictions.as_ref().unwrap().selected, Some(0));
+    let resp = s.handle(Key::Backspace);
+    assert!(resp.handled);
+    assert_eq!(resp.commit, None);
+    assert!(resp.predictions.is_none());
+    assert!(resp.preedit.is_empty());
+
+    // Char commits the selection and starts the next input.
+    let mut s = committed_word_session(&["お願いします", "どうぞ"]);
+    s.handle(Key::Tab);
+    let resp = s.handle(Key::Char('a'));
+    assert!(resp.handled);
+    assert_eq!(resp.commit, Some("お願いします".to_string()));
+    assert_eq!(resp.preedit.text(), "あ");
+
+    // commit_all commits a selected prediction...
+    let mut s = committed_word_session(&["お願いします", "どうぞ"]);
+    s.handle(Key::Tab);
+    assert_eq!(s.commit_all(), Some("お願いします".to_string()));
+
+    // ...and returns None while the panel is unselected.
+    let mut s = committed_word_session(&["お願いします"]);
+    assert_eq!(s.commit_all(), None);
+}
+
+#[test]
+fn next_word_respects_settings_and_master_switch() {
+    // The next-word switch alone disables the panel.
+    let mut c = fake();
+    c.next_pred
+        .insert("よろしく".to_string(), vec!["お願いします".to_string()]);
+    let mut s = Session::with_settings(
+        c,
+        Settings {
+            next_word_prediction_enabled: false,
+            ..Settings::default()
+        },
+    );
+    type_str(&mut s, "yoroshiku");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("よろしく".to_string()));
+    assert!(resp.predictions.is_none());
+
+    // The master switch wins even with next-word predictions enabled.
+    let mut c = fake();
+    c.next_pred
+        .insert("よろしく".to_string(), vec!["お願いします".to_string()]);
+    let mut s = Session::with_settings(
+        c,
+        Settings {
+            prediction_enabled: false,
+            next_word_prediction_enabled: true,
+            ..Settings::default()
+        },
+    );
+    type_str(&mut s, "yoroshiku");
+    let resp = s.handle(Key::Enter);
+    assert!(resp.predictions.is_none());
+
+    // prediction_count caps the items.
+    let mut c = fake();
+    c.next_pred.insert(
+        "よろしく".to_string(),
+        (0..6).map(|i| format!("次{i}")).collect(),
+    );
+    let mut s = Session::with_settings(
+        c,
+        Settings {
+            prediction_count: 3,
+            ..Settings::default()
+        },
+    );
+    type_str(&mut s, "yoroshiku");
+    let resp = s.handle(Key::Enter);
+    let pred = resp.predictions.expect("zero-query panel appears");
+    assert_eq!(pred.items.len(), 3);
+
+    // Turning the switch off clears an open panel immediately.
+    let mut s = committed_word_session(&["お願いします"]);
+    s.set_settings(Settings {
+        next_word_prediction_enabled: false,
+        ..Settings::default()
+    });
+    let resp = s.handle(Key::Tab);
+    assert!(resp.predictions.is_none());
+}
+
+#[test]
+fn secret_mode_does_not_leak_prev_word_into_bigram() {
+    let mut s = Session::new(fake());
+    s.set_secret_mode(true);
+    type_str(&mut s, "himitsu");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("ひみつ".to_string()));
+
+    s.set_secret_mode(false);
+    type_str(&mut s, "tsugi");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("つぎ".to_string()));
+    assert!(s.converter.learned_bigrams.borrow().is_empty());
+}
+
+#[test]
+fn punctuation_commit_breaks_bigram_chain() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "yoroshiku");
+    s.handle(Key::Enter);
+
+    type_str(&mut s, ".");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("。".to_string()));
+
+    type_str(&mut s, "tsugi");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("つぎ".to_string()));
+    assert!(s.converter.learned_bigrams.borrow().is_empty());
+}
+
+#[test]
+fn dismiss_zero_query_only_clears_unselected_empty_prediction() {
+    // Nothing to dismiss on a plain empty state.
+    let mut s = Session::new(fake());
+    assert!(!s.dismiss_zero_query());
+
+    // An unselected zero-query panel is dismissed.
+    let mut s = committed_word_session(&["お願いします"]);
+    assert!(s.dismiss_zero_query());
+    assert!(!s.dismiss_zero_query());
+    let resp = s.handle(Key::Tab);
+    assert!(!resp.handled);
+    assert!(resp.predictions.is_none());
+
+    // A selected panel is left alone.
+    let mut s = committed_word_session(&["お願いします", "どうぞ"]);
+    s.handle(Key::Tab);
+    assert!(!s.dismiss_zero_query());
+    let resp = s.handle(Key::Tab);
+    assert_eq!(resp.predictions.unwrap().selected, Some(1));
+
+    // Composing text is not touched.
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    assert!(s.handle(Key::Tab).predictions.is_some());
+    assert!(!s.dismiss_zero_query());
+    let resp = s.handle(Key::Tab);
+    assert_eq!(resp.predictions.unwrap().selected, Some(1));
 }
