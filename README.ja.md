@@ -138,6 +138,11 @@ Kajiki は Mozc なしには生まれませんでした。Mozc をオープン�
 辞書の材料をお借りしている、SudachiDict のワークスアプリケーションズ、UniDic と NEologd のプロジェクト、
 Tatoeba と Wikipedia の投稿者のみなさんにも感謝します。
 
+## 不具合の報告・貢献・セキュリティ
+
+Issue やプルリクエストを歓迎します。セキュリティの問題は、公開の Issue ではなく
+[SECURITY.md](SECURITY.md) の方法で非公開でお知らせください。変更点は [CHANGELOG.md](CHANGELOG.md) にあります。
+
 ## ライセンス
 
 コードは [BSD 3-Clause License](LICENSE) です。
