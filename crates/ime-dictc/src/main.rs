@@ -15,6 +15,7 @@ use ime_dict::pos::parse_id_def;
 use ime_dict::boundary::parse_boundary_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
 use ime_dict::symbols::{parse_emoji_tsv, parse_emoticon_tsv, parse_symbol_tsv};
+use ime_dict::zero_query::{ZeroQueryKind, parse_zero_query_def};
 use ime_dict::{Dictionary, DictionaryBuilder, RawEntry, RawSymbolEntry};
 use rayon::prelude::*;
 
@@ -55,6 +56,12 @@ struct BuildArgs {
     /// qwerty.tsv (typing language model). Defaults to <mozc-dir>/../typing/qwerty.tsv when present.
     #[arg(long)]
     typing: Option<PathBuf>,
+    /// zero_query.def. Defaults to <mozc-dir>/../zero_query/zero_query.def when present.
+    #[arg(long)]
+    zero_query: Option<PathBuf>,
+    /// zero_query_number.def. Defaults to <mozc-dir>/../zero_query/zero_query_number.def when present.
+    #[arg(long)]
+    zero_query_number: Option<PathBuf>,
     /// Skip Mozc's extra data (aux_dictionary.tsv, dictionary_filter.tsv,
     /// ../dictionary_manual/*.tsv, collocation.txt) found next to --mozc-dir.
     #[arg(long)]
@@ -96,6 +103,8 @@ fn main() -> Result<()> {
                 symbol,
                 emoticon,
                 typing,
+                zero_query,
+                zero_query_number,
                 no_extras,
                 cost_deltas,
                 conn_deltas,
@@ -112,6 +121,8 @@ fn main() -> Result<()> {
                 symbol,
                 emoticon,
                 typing,
+                zero_query,
+                zero_query_number,
                 no_extras,
                 &cost_deltas,
                 &conn_deltas,
@@ -169,6 +180,8 @@ fn build(
     symbol: Option<PathBuf>,
     emoticon: Option<PathBuf>,
     typing: Option<PathBuf>,
+    zero_query: Option<PathBuf>,
+    zero_query_number: Option<PathBuf>,
     no_extras: bool,
     cost_deltas: &[PathBuf],
     conn_deltas: &[PathBuf],
@@ -324,12 +337,26 @@ fn build(
             builder.set_typing_model(model);
         }
     }
+    // Mozc's zero-query tables follow the same explicit/auto rules.
+    let zero_query_path = zero_query.or_else(|| extra("../zero_query/zero_query.def"));
+    if let Some(path) = zero_query_path.filter(|p| p.exists()) {
+        let entries = parse_zero_query_def(&read(&path)?, ZeroQueryKind::General);
+        eprintln!("{}: {} zero-query entries", path.display(), entries.len());
+        builder.add_zero_query(entries);
+    }
+    let zero_query_number_path =
+        zero_query_number.or_else(|| extra("../zero_query/zero_query_number.def"));
+    if let Some(path) = zero_query_number_path.filter(|p| p.exists()) {
+        let entries = parse_zero_query_def(&read(&path)?, ZeroQueryKind::Number);
+        eprintln!("{}: {} zero-query entries", path.display(), entries.len());
+        builder.add_zero_query(entries);
+    }
     let bytes = builder.build()?;
     std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
 
     let dict = Dictionary::open(output)?;
     eprintln!(
-        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams, {} symbols, {} typing) in {:.2?}",
+        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams, {} symbols, {} typing, {} zero-query) in {:.2?}",
         output.display(),
         bytes.len() as f64 / (1024.0 * 1024.0),
         dict.entry_count(),
@@ -337,6 +364,7 @@ fn build(
         dict.lex_bigram_count(),
         dict.symbol_count(),
         dict.typing_model_count(),
+        dict.zero_query_count(),
         start.elapsed()
     );
     Ok(())
@@ -449,6 +477,7 @@ fn info(path: &Path) -> Result<()> {
     println!("lex_bigrams: {}", dict.lex_bigram_count());
     println!("symbols:    {}", dict.symbol_count());
     println!("typing:     {}", dict.typing_model_count());
+    println!("zero_query: {}", dict.zero_query_count());
     Ok(())
 }
 
@@ -482,6 +511,7 @@ fn lookup(path: &Path, reading: &str) -> Result<()> {
 mod tests {
     use super::build;
     use ime_dict::Dictionary;
+    use ime_dict::zero_query::ZeroQueryKind;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -521,7 +551,23 @@ mod tests {
         path
     }
 
-    fn build_test_dict(mozc_dir: &Path, typing: Option<PathBuf>, no_extras: bool, output: &Path) {
+    fn write_zero_query_defs(dir: &Path) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let general = dir.join("zero_query.def");
+        std::fs::write(&general, "きょう\t今日,京\n").unwrap();
+        let number = dir.join("zero_query_number.def");
+        std::fs::write(&number, "default\t個\n1\t月\n").unwrap();
+        (general, number)
+    }
+
+    fn build_test_dict(
+        mozc_dir: &Path,
+        typing: Option<PathBuf>,
+        zero_query: Option<PathBuf>,
+        zero_query_number: Option<PathBuf>,
+        no_extras: bool,
+        output: &Path,
+    ) {
         build(
             Some(mozc_dir),
             Vec::new(),
@@ -532,6 +578,8 @@ mod tests {
             None,
             None,
             typing,
+            zero_query,
+            zero_query_number,
             no_extras,
             &[],
             &[],
@@ -547,7 +595,7 @@ mod tests {
         let qwerty = write_qwerty(&root.path().join("typing"));
         let output = root.path().join("dict.bin");
 
-        build_test_dict(&test_data(), Some(qwerty), true, &output);
+        build_test_dict(&test_data(), Some(qwerty), None, None, true, &output);
 
         let dict = Dictionary::open(&output).unwrap();
         assert!(dict.has_typing_model());
@@ -571,16 +619,84 @@ mod tests {
         write_qwerty(&root.path().join("typing"));
 
         let without = root.path().join("without.bin");
-        build_test_dict(&mozc_dir, None, true, &without);
+        build_test_dict(&mozc_dir, None, None, None, true, &without);
         let dict = Dictionary::open(&without).unwrap();
         assert!(!dict.has_typing_model());
         assert_eq!(dict.typing_model_count(), 0);
         assert_eq!(dict.typing_lookup(b"ka"), None);
 
         let with = root.path().join("with.bin");
-        build_test_dict(&mozc_dir, None, false, &with);
+        build_test_dict(&mozc_dir, None, None, None, false, &with);
         let dict = Dictionary::open(&with).unwrap();
         assert!(dict.has_typing_model());
         assert_eq!(dict.typing_lookup(b"ka"), Some(1000));
+    }
+
+    #[test]
+    fn build_with_explicit_zero_query() {
+        let root = TempDir::new("explicit-zero-query");
+        let (general, number) = write_zero_query_defs(&root.path().join("zero_query"));
+        let output = root.path().join("dict.bin");
+
+        build_test_dict(
+            &test_data(),
+            None,
+            Some(general),
+            Some(number),
+            true,
+            &output,
+        );
+
+        let dict = Dictionary::open(&output).unwrap();
+        assert!(dict.has_zero_query());
+        assert_eq!(dict.zero_query_count(), 4);
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::General, "きょう"),
+            vec!["今日", "京"]
+        );
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::Number, "default"),
+            vec!["個"]
+        );
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::Number, "1"),
+            vec!["月"]
+        );
+    }
+
+    #[test]
+    fn no_extras_disables_zero_query_autodiscovery() {
+        let root = TempDir::new("no-extras-zero-query");
+        let mozc_dir = root.path().join("mozc");
+        std::fs::create_dir_all(&mozc_dir).unwrap();
+        for name in [
+            "dictionary00.txt",
+            "dictionary01.txt",
+            "connection_single_column.txt",
+            "id.def",
+        ] {
+            std::fs::copy(test_data().join(name), mozc_dir.join(name)).unwrap();
+        }
+        write_zero_query_defs(&root.path().join("zero_query"));
+
+        let without = root.path().join("without.bin");
+        build_test_dict(&mozc_dir, None, None, None, true, &without);
+        let dict = Dictionary::open(&without).unwrap();
+        assert!(!dict.has_zero_query());
+        assert_eq!(dict.zero_query_count(), 0);
+
+        let with = root.path().join("with.bin");
+        build_test_dict(&mozc_dir, None, None, None, false, &with);
+        let dict = Dictionary::open(&with).unwrap();
+        assert!(dict.has_zero_query());
+        assert_eq!(dict.zero_query_count(), 4);
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::General, "きょう"),
+            vec!["今日", "京"]
+        );
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::Number, "default"),
+            vec!["個"]
+        );
     }
 }
