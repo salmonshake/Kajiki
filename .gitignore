@@ -6,3 +6,7 @@
 /data/corpus/
 /settings-app/.build/
 /data/sudachi/
+
+# Local AI worker settings
+/.gemini-worker.conf
+/.dsh-worker.conf
