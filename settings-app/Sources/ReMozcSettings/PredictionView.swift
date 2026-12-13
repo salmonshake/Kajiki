@@ -4,7 +4,6 @@ import SwiftUI
 struct PredictionView: View {
     let viewModel: SettingsViewModel
 
-    @State private var typoCorrection = false
 
     var body: some View {
         Form {
@@ -51,19 +50,14 @@ struct PredictionView: View {
                 .disabled(!viewModel.settings.predictionEnabled)
                 .accessibilityHint(viewModel.text(.predictionCountHelp))
 
-                LabeledContent {
-                    HStack(spacing: Theme.spaceSM) {
-                        ComingSoonBadge(text: viewModel.text(.comingSoonBadge))
-                        Toggle("", isOn: $typoCorrection)
-                            .labelsHidden()
-                            .disabled(true)
-                    }
-                } label: {
+                Toggle(isOn: viewModel.binding(\.typoCorrectionEnabled)) {
                     SettingRowLabel(
                         title: viewModel.text(.typoCorrectionLabel),
                         subtitle: viewModel.text(.typoCorrectionHelp)
                     )
                 }
+                .disabled(!viewModel.settings.predictionEnabled)
+                .accessibilityHint(viewModel.text(.typoCorrectionHelp))
             }
 
             Section(viewModel.text(.predictionSectionCandidateWindow)) {

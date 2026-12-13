@@ -105,6 +105,7 @@ public struct Settings: Codable, Sendable, Equatable {
     public var inputModes: InputModes
     public var learningEnabled: Bool
     public var emojiCandidatesEnabled: Bool
+    public var typoCorrectionEnabled: Bool
     public var resetHistorySeq: UInt64
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
@@ -123,6 +124,7 @@ public struct Settings: Codable, Sendable, Equatable {
         case inputModes = "input_modes"
         case learningEnabled = "learning_enabled"
         case emojiCandidatesEnabled = "emoji_candidates_enabled"
+        case typoCorrectionEnabled = "typo_correction_enabled"
         case resetHistorySeq = "reset_history_seq"
     }
 
@@ -142,6 +144,7 @@ public struct Settings: Codable, Sendable, Equatable {
         inputModes: InputModes = InputModes(),
         learningEnabled: Bool = true,
         emojiCandidatesEnabled: Bool = true,
+        typoCorrectionEnabled: Bool = true,
         resetHistorySeq: UInt64 = 0
     ) {
         self.version = version
@@ -159,6 +162,7 @@ public struct Settings: Codable, Sendable, Equatable {
         self.inputModes = inputModes
         self.learningEnabled = learningEnabled
         self.emojiCandidatesEnabled = emojiCandidatesEnabled
+        self.typoCorrectionEnabled = typoCorrectionEnabled
         self.resetHistorySeq = resetHistorySeq
     }
 
@@ -180,6 +184,7 @@ public struct Settings: Codable, Sendable, Equatable {
         self.inputModes = try container.decodeIfPresent(InputModes.self, forKey: .inputModes) ?? defaults.inputModes
         self.learningEnabled = try container.decodeIfPresent(Bool.self, forKey: .learningEnabled) ?? defaults.learningEnabled
         self.emojiCandidatesEnabled = try container.decodeIfPresent(Bool.self, forKey: .emojiCandidatesEnabled) ?? defaults.emojiCandidatesEnabled
+        self.typoCorrectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .typoCorrectionEnabled) ?? defaults.typoCorrectionEnabled
         self.resetHistorySeq = try container.decodeIfPresent(UInt64.self, forKey: .resetHistorySeq) ?? defaults.resetHistorySeq
     }
 

@@ -22,7 +22,7 @@ cargo test --workspace
 
 # Mozc の OSS 辞書を取得してコンパイル（data/mozc/ は .gitignore 済み）
 git clone --depth 1 --filter=blob:none --sparse https://github.com/google/mozc data/mozc/repo
-git -C data/mozc/repo sparse-checkout set src/data/dictionary_oss src/data/rules src/data/emoji src/data/symbol src/data/emoticon
+git -C data/mozc/repo sparse-checkout set src/data/dictionary_oss src/data/rules src/data/emoji src/data/symbol src/data/emoticon src/data/typing
 cargo run --release -p ime-dictc -- build --mozc-dir data/mozc/repo/src/data/dictionary_oss \
     --cost-deltas data/tuning/word_deltas.tsv --conn-deltas data/tuning/conn_deltas.tsv \
     --lex-bigrams data/tuning/lex_bigrams.tsv -o data/mozc/remozc.dic

@@ -32,6 +32,15 @@ do {
     expect(s.candidateLayout == .list, "default candidateLayout")
     expect(s.uiLanguage == .system, "default uiLanguage")
     expect(s.inputModes == InputModes(), "default inputModes")
+    expect(s.typoCorrectionEnabled == true, "default typoCorrectionEnabled")
+    do {
+        var t = Settings()
+        t.typoCorrectionEnabled = false
+        let data = try! SettingsCore.encodeDocument(SettingsDocument(settings: t))
+        let text = String(decoding: data, as: UTF8.self)
+        expect(text.contains("\"typo_correction_enabled\" : false"), "typo_correction_enabled is written")
+        expect(SettingsCore.decodeDocument(from: data).settings.typoCorrectionEnabled == false, "typo_correction_enabled round-trips")
+    }
     expect(s.learningEnabled == true, "default learningEnabled")
     expect(s.emojiCandidatesEnabled == true, "default emojiCandidatesEnabled")
     expect(s.resetHistorySeq == 0, "default resetHistorySeq")
