@@ -468,6 +468,14 @@ impl UserHistory {
         matches
     }
 
+    /// Collects all distinct readings currently stored in `entries`.
+    pub fn collect_readings(&self) -> rustc_hash::FxHashSet<String> {
+        self.entries
+            .keys()
+            .filter_map(|k| k.split_once('\t').map(|(r, _)| r.to_string()))
+            .collect()
+    }
+
     /// JSON で保存する。親ディレクトリが無ければ作る。path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に書いてから rename する。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write as _;

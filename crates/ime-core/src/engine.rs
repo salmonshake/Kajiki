@@ -395,6 +395,10 @@ pub struct Engine {
     dict: Arc<Dictionary>,
     lattice_opts: LatticeOptions,
     history: RwLock<UserHistory>,
+    /// Over-approximation of the readings stored in `history`, for O(1) checks
+    /// on the conversion hot path. It may contain stale readings after prunes;
+    /// false positives only fall back to the full path, never change a result.
+    history_readings: RwLock<FxHashSet<String>>,
     /// What went wrong loading the history, if anything (the engine still starts).
     history_warning: Option<String>,
     /// Validated user dictionary entries used by conversion and prediction.
@@ -489,6 +493,7 @@ impl Engine {
             })
             .collect();
         let connector = Connector::new(&dict, config.particle_omission_bonus);
+        let history_readings = RwLock::new(history.collect_readings());
         Ok(Engine {
             engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             connector,
@@ -500,6 +505,7 @@ impl Engine {
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
+            history_readings,
             history_warning,
             user_dict: RwLock::new(Arc::new(user_dict)),
             has_user_dict,
@@ -744,6 +750,346 @@ impl Engine {
                 Err(_) => self.convert_sequential(reading, &mut ConvertScratch::default()),
             })
         }
+    }
+
+    /// Returns only the best candidate for `reading`, or `None` when the
+    /// reading is empty. Always equal to
+    /// `self.convert(reading).candidates.into_iter().next()`.
+    ///
+    /// Runs sequentially and skips N-best/rewriter work that cannot change the
+    /// first candidate.
+    pub fn convert_best(&self, reading: &str) -> Option<Candidate> {
+        if reading.is_empty() {
+            return None;
+        }
+        CONVERT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut scratch) => self.convert_best_sequential(reading, &mut scratch),
+            // Re-entered on this thread: use a fresh scratch.
+            Err(_) => self.convert_best_sequential(reading, &mut ConvertScratch::default()),
+        })
+    }
+
+    fn convert_best_sequential(
+        &self,
+        reading: &str,
+        scratch: &mut ConvertScratch,
+    ) -> Option<Candidate> {
+        let fullwidth_digits = self.fullwidth_digits();
+        let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+        let user_dict = self.active_user_dict();
+        scratch.kana2_cache.prepare(self.engine_id);
+        scratch.lattice.build_with_user_dict(
+            &self.dict,
+            reading,
+            &self.lattice_opts,
+            &mut scratch.kana2_cache,
+            self.config.nbest_paths,
+            user_dict.as_deref(),
+        );
+        scratch.surf_cache.reset(
+            scratch.lattice.node_count(),
+            scratch.lattice.homophone_count(),
+        );
+        let mut conn = FastConn::new(&self.dict, &self.connector);
+        let whole = Span {
+            begin: 0,
+            end: scratch.lattice.len(),
+            left_rid: 0,
+            right_lid: 0,
+        };
+
+        let use_lex = self.dict.has_lex_bigrams() && scratch.lattice.len() >= 4;
+        let mut lex_active = false;
+        let mut best_cost = 0i32;
+
+        if use_lex {
+            scratch
+                .viterbi
+                .compute_forward(&scratch.lattice, whole, &mut conn);
+            if let Some(best_p1) = scratch.viterbi.compute_backward_pruned(
+                &scratch.lattice,
+                whole,
+                &mut conn,
+                PRUNE_MARGIN,
+            ) {
+                lex_active = scratch.lex_search.run(
+                    self.dict.as_ref(),
+                    &scratch.lattice,
+                    reading,
+                    whole,
+                    &scratch.viterbi,
+                    best_p1,
+                    &mut conn,
+                    &self.lex_tags,
+                    &mut scratch.surf_cache,
+                    self.dict.as_ref(),
+                );
+            }
+            if lex_active {
+                match scratch.lex_search.next_path_into(&mut scratch.best_nodes) {
+                    Some(cost) => best_cost = cost,
+                    None => lex_active = false,
+                }
+            }
+        }
+
+        if !lex_active {
+            if !use_lex {
+                scratch
+                    .viterbi
+                    .compute_forward(&scratch.lattice, whole, &mut conn);
+            }
+            scratch
+                .viterbi
+                .init_astar(&scratch.lattice, whole, &mut conn);
+            let Some(cost) = scratch.viterbi.next_path_into(
+                &scratch.lattice,
+                whole,
+                &mut conn,
+                &mut scratch.best_nodes,
+            ) else {
+                let mut candidates = rewriter::script_candidates(reading);
+                history.rerank(&mut candidates);
+                return candidates.into_iter().next();
+            };
+            best_cost = cost;
+        }
+
+        self.segment_spans_into(&scratch.lattice, &scratch.best_nodes, &mut scratch.spans);
+        let forced_boundaries = self.apply_boundary_history(
+            &history,
+            reading,
+            &scratch.lattice,
+            &scratch.best_nodes,
+            &mut scratch.spans,
+        );
+        if forced_boundaries {
+            drop(history);
+            return self
+                .convert_sequential(reading, scratch)
+                .candidates
+                .into_iter()
+                .next();
+        }
+
+        let has_history = !history.is_empty();
+        let history_readings = if has_history {
+            Some(
+                self.history_readings
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
+        } else {
+            None
+        };
+        let has_hist_reading = |r: &str| {
+            has_history
+                && history_readings
+                    .as_ref()
+                    .is_some_and(|readings| readings.contains(r))
+        };
+
+        let mut bufs = AssembleBuffers {
+            path_nodes: &mut scratch.path_nodes,
+            node_surf_ends: &mut scratch.node_surf_ends,
+            surface_buf: &mut scratch.surface_buf,
+            lookup_buf: &mut scratch.lookup_buf,
+            seen: &mut scratch.seen,
+            surf_cache: &mut scratch.surf_cache,
+            knum: &mut scratch.knum,
+            cached_today: Some(&mut scratch.cached_today),
+        };
+
+        if scratch.spans.len() == 1 {
+            if has_hist_reading(reading) {
+                // History can rerank the whole sentence, so use the full path.
+                drop(history_readings);
+                drop(history);
+                return self
+                    .convert_sequential(reading, scratch)
+                    .candidates
+                    .into_iter()
+                    .next();
+            }
+            let ctx = AssembleCtx {
+                lattice: &scratch.lattice,
+                reading,
+                span: whole,
+                limit: 1,
+                whole_segment_lookup: true,
+                history: &history,
+                fullwidth_digits,
+            };
+            bufs.seen.clear();
+            let mut seen_count = 0usize;
+            let mut out: Vec<Candidate> = Vec::with_capacity(1);
+            self.push_assembled_path(
+                &ctx,
+                &scratch.best_nodes,
+                best_cost,
+                &mut bufs,
+                &mut seen_count,
+                &mut out,
+            );
+            return out.into_iter().next();
+        }
+
+        // Multi-segment conversion: the sentence top is still the best path,
+        // unless the whole sentence has history (then reranking can move it).
+        let sent_has_hist = has_hist_reading(reading);
+        let mut candidates = if sent_has_hist {
+            let sent_ctx = AssembleCtx {
+                lattice: &scratch.lattice,
+                reading,
+                span: whole,
+                limit: self.config.sentence_candidates,
+                whole_segment_lookup: false,
+                history: &history,
+                fullwidth_digits,
+            };
+            let mut stream = SubsequentPathStream {
+                lattice: &scratch.lattice,
+                span: whole,
+                viterbi: &mut scratch.viterbi,
+                conn: &mut conn,
+                lex: if lex_active {
+                    Some(&mut scratch.lex_search)
+                } else {
+                    None
+                },
+                pass1_initialized: !lex_active,
+            };
+            self.assemble_stream(
+                &sent_ctx,
+                &mut stream,
+                Some((&scratch.best_nodes, best_cost)),
+                &mut bufs,
+            )
+        } else {
+            let sent_ctx = AssembleCtx {
+                lattice: &scratch.lattice,
+                reading,
+                span: whole,
+                limit: 1,
+                whole_segment_lookup: false,
+                history: &history,
+                fullwidth_digits,
+            };
+            bufs.seen.clear();
+            let mut seen_count = 0usize;
+            let mut out: Vec<Candidate> = Vec::with_capacity(1);
+            self.push_assembled_path(
+                &sent_ctx,
+                &scratch.best_nodes,
+                best_cost,
+                &mut bufs,
+                &mut seen_count,
+                &mut out,
+            );
+            out
+        };
+
+        let seg_contexts = if lex_active {
+            Some(extract_segment_contexts(
+                &self.dict,
+                &scratch.lattice,
+                reading,
+                &scratch.best_nodes,
+                &scratch.spans,
+                &self.lex_tags,
+                bufs.surf_cache,
+            ))
+        } else {
+            None
+        };
+
+        let mut segments = Vec::with_capacity(scratch.spans.len());
+        for (seg_idx, &span) in scratch.spans.iter().enumerate() {
+            if seg_idx == 0 && span.begin == 0 && span.left_rid == 0 {
+                scratch
+                    .viterbi
+                    .init_astar(&scratch.lattice, span, &mut conn);
+            } else {
+                scratch
+                    .viterbi
+                    .compute_forward(&scratch.lattice, span, &mut conn);
+                scratch
+                    .viterbi
+                    .init_astar(&scratch.lattice, span, &mut conn);
+            }
+            let span_reading = scratch
+                .lattice
+                .reading_slice(reading, span.begin, span.end)
+                .to_string();
+            let seg_has_hist = has_hist_reading(&span_reading);
+            // Without history, collocation only looks at the first 12
+            // candidates, so collecting more would be wasted work.
+            let seg_limit = if seg_has_hist {
+                self.config.segment_candidates
+            } else {
+                collocation::MAX_CANDIDATES
+            };
+            let seg_ctx = AssembleCtx {
+                lattice: &scratch.lattice,
+                reading,
+                span,
+                limit: seg_limit,
+                whole_segment_lookup: true,
+                history: &history,
+                fullwidth_digits,
+            };
+            let mut seg_cands = if let Some(contexts) = &seg_contexts {
+                self.collect_segment_lex_paths(
+                    &seg_ctx,
+                    &scratch.best_nodes,
+                    &contexts[seg_idx],
+                    &mut scratch.viterbi,
+                    &mut conn,
+                    &mut scratch.seg_paths,
+                    &mut bufs,
+                )
+            } else {
+                let mut stream = SubsequentPathStream {
+                    lattice: &scratch.lattice,
+                    span,
+                    viterbi: &mut scratch.viterbi,
+                    conn: &mut conn,
+                    lex: None,
+                    pass1_initialized: true,
+                };
+                self.collect_stream_paths(&seg_ctx, &mut stream, None, &mut bufs)
+            };
+            if seg_has_hist || seg_cands.is_empty() {
+                self.finish_assemble(&seg_ctx, &span_reading, &mut bufs, &mut seg_cands);
+            } else if seg_cands.len() < collocation::MAX_CANDIDATES {
+                let elig_max = seg_cands[0]
+                    .cost
+                    .saturating_add(collocation::MAX_COST_DIFF);
+                self.finish_assemble_eligible(
+                    &seg_ctx,
+                    &span_reading,
+                    &mut bufs,
+                    &mut seg_cands,
+                    elig_max,
+                );
+            }
+            segments.push(Segment {
+                begin: span.begin,
+                end: span.end,
+                reading: span_reading,
+                candidates: seg_cands,
+            });
+        }
+
+        self.finish_conversion(
+            reading,
+            &mut candidates,
+            &mut segments,
+            &history,
+            &mut scratch.collocation,
+            false,
+        );
+        candidates.into_iter().next()
     }
 
     fn convert_sequential(&self, reading: &str, scratch: &mut ConvertScratch) -> Conversion {
@@ -1711,6 +2057,12 @@ impl Engine {
         if !history.reset_if_newer(seq) {
             return Ok(false);
         }
+        // Keep the history write lock while clearing the index, so a concurrent
+        // `learn` cannot insert a reading that this clear then drops.
+        self.history_readings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         if let Some(path) = &self.config.history_path {
             // Keep the write lock while saving: a concurrent `save_history` takes
             // the read lock and could otherwise clobber the cleared file with the
@@ -1722,10 +2074,24 @@ impl Engine {
 
     /// Records a committed candidate (sentence or segment) and its words.
     pub fn learn(&self, candidate: &Candidate) {
-        self.history
+        {
+            let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
+            history.record_candidate(candidate);
+        }
+        // Update the reading index only after releasing the history lock, so the
+        // two locks are never held at the same time in this direction.
+        let mut readings = self
+            .history_readings
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_candidate(candidate);
+            .unwrap_or_else(PoisonError::into_inner);
+        if !candidate.reading.is_empty() {
+            readings.insert(candidate.reading.clone());
+        }
+        for (reading, _) in &candidate.words {
+            if !reading.is_empty() {
+                readings.insert(reading.clone());
+            }
+        }
     }
 
     /// Records a user segment-boundary edit (`initial_lengths` -> `final_lengths`,
@@ -2640,16 +3006,45 @@ impl Engine {
         bufs: &mut AssembleBuffers<'_>,
         out: &mut Vec<Candidate>,
     ) {
+        self.finish_assemble_inner(ctx, span_reading, bufs, out, None);
+    }
+
+    /// Like `finish_assemble`, but only runs the rewriter sections that can
+    /// produce a candidate `collocation::eligible` would look at (`cost <=
+    /// elig_max`). Used by the best-only path for segments without history.
+    fn finish_assemble_eligible(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        span_reading: &str,
+        bufs: &mut AssembleBuffers<'_>,
+        out: &mut Vec<Candidate>,
+        elig_max: i32,
+    ) {
+        self.finish_assemble_inner(ctx, span_reading, bufs, out, Some(elig_max));
+    }
+
+    fn finish_assemble_inner(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        span_reading: &str,
+        bufs: &mut AssembleBuffers<'_>,
+        out: &mut Vec<Candidate>,
+        elig_max: Option<i32>,
+    ) {
         // 1. Number rewrites for top 3 candidates.
-        let top_n = out.len().min(3);
-        for c in number_rewrites(&out[..top_n], span_reading) {
-            if bufs.seen.insert_secondary(&c.surface) {
-                out.push(c);
+        if elig_max.is_none_or(|max| max >= rewriter::NUMBER_COST) {
+            let top_n = out.len().min(3);
+            for c in number_rewrites(&out[..top_n], span_reading) {
+                if bufs.seen.insert_secondary(&c.surface) {
+                    out.push(c);
+                }
             }
         }
 
         // 2. Date rewrites (only for the 9 date readings).
-        if rewriter::is_date_reading(span_reading) {
+        if elig_max.is_none_or(|max| max >= rewriter::DATE_COST)
+            && rewriter::is_date_reading(span_reading)
+        {
             let today = self.today_cached(bufs.cached_today.as_deref_mut());
             for c in rewriter::date_candidates(span_reading, today) {
                 if bufs.seen.insert_secondary(&c.surface) {
@@ -2659,7 +3054,7 @@ impl Engine {
         }
 
         // 3. Script rewrites without allocating already-seen candidates.
-        if !span_reading.is_empty() {
+        if elig_max.is_none_or(|max| max >= rewriter::SCRIPT_COST) && !span_reading.is_empty() {
             if span_reading.bytes().any(|b| b.is_ascii_alphanumeric()) {
                 for c in rewriter::script_candidates(span_reading) {
                     if bufs.seen.insert_secondary(&c.surface) {
@@ -2727,34 +3122,75 @@ impl Engine {
                 self.dict.lookup_group(span_reading)
             };
             if let Some(first) = group_first {
-                let mut prev_tail = u32::MAX;
-                self.dict.for_each_group_stored(first, |cost, tail| {
-                    let raw_tail = tail & 0x7FFF_FFFF;
-                    if raw_tail == prev_tail {
-                        return;
-                    }
-                    prev_tail = raw_tail;
-                    bufs.lookup_buf.clear();
-                    self.dict
-                        .push_entry_surface(span_reading, tail, bufs.lookup_buf);
-                    if bufs.seen.insert_secondary(bufs.lookup_buf) {
-                        let surface = bufs.lookup_buf.clone();
-                        let content = surface.clone();
-                        let w_surf = surface.clone();
-                        out.push(Candidate {
-                            surface,
-                            reading: span_reading.to_string(),
-                            cost: LOOKUP_COST + i32::from(cost),
-                            source: CandidateSource::Conversion,
-                            words: vec![(span_reading.to_string(), w_surf)],
-                            content,
-                            lid: 0,
-                            rid: 0,
-                        });
-                    }
-                });
+                if let Some(elig_max) = elig_max {
+                    // Entry costs are non-decreasing within a group, so once an
+                    // entry exceeds the eligibility bound no later stored entry
+                    // can be eligible either.
+                    let mut prev_tail = u32::MAX;
+                    self.dict.for_each_group_entry_while(first, |e| {
+                        if LOOKUP_COST.saturating_add(i32::from(e.cost)) > elig_max {
+                            return false;
+                        }
+                        if !e.is_stored() {
+                            return true;
+                        }
+                        let raw_tail = e.tail & 0x7FFF_FFFF;
+                        if raw_tail == prev_tail {
+                            return true;
+                        }
+                        prev_tail = raw_tail;
+                        bufs.lookup_buf.clear();
+                        self.dict
+                            .push_entry_surface(span_reading, e.tail, bufs.lookup_buf);
+                        if bufs.seen.insert_secondary(bufs.lookup_buf) {
+                            let surface = bufs.lookup_buf.clone();
+                            let content = surface.clone();
+                            let w_surf = surface.clone();
+                            out.push(Candidate {
+                                surface,
+                                reading: span_reading.to_string(),
+                                cost: LOOKUP_COST + i32::from(e.cost),
+                                source: CandidateSource::Conversion,
+                                words: vec![(span_reading.to_string(), w_surf)],
+                                content,
+                                lid: 0,
+                                rid: 0,
+                            });
+                        }
+                        true
+                    });
+                } else {
+                    let mut prev_tail = u32::MAX;
+                    self.dict.for_each_group_stored(first, |cost, tail| {
+                        let raw_tail = tail & 0x7FFF_FFFF;
+                        if raw_tail == prev_tail {
+                            return;
+                        }
+                        prev_tail = raw_tail;
+                        bufs.lookup_buf.clear();
+                        self.dict
+                            .push_entry_surface(span_reading, tail, bufs.lookup_buf);
+                        if bufs.seen.insert_secondary(bufs.lookup_buf) {
+                            let surface = bufs.lookup_buf.clone();
+                            let content = surface.clone();
+                            let w_surf = surface.clone();
+                            out.push(Candidate {
+                                surface,
+                                reading: span_reading.to_string(),
+                                cost: LOOKUP_COST + i32::from(cost),
+                                source: CandidateSource::Conversion,
+                                words: vec![(span_reading.to_string(), w_surf)],
+                                content,
+                                lid: 0,
+                                rid: 0,
+                            });
+                        }
+                    });
+                }
             }
-            self.append_symbol_candidates(span_reading, bufs.seen, out);
+            if elig_max.is_none_or(|max| max >= SYMBOL_COST) {
+                self.append_symbol_candidates(span_reading, bufs.seen, out);
+            }
         }
         ctx.history.rerank(out);
     }
@@ -2767,6 +3203,19 @@ impl Engine {
         bufs: &mut AssembleBuffers<'_>,
     ) -> Vec<Candidate> {
         let span_reading = ctx.lattice.reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        let mut out = self.collect_stream_paths(ctx, stream, first_path, bufs);
+        self.finish_assemble(ctx, span_reading, bufs, &mut out);
+        out
+    }
+
+    /// The path-collection half of `assemble_stream`, without `finish_assemble`.
+    fn collect_stream_paths<C: ConnCost>(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        stream: &mut SubsequentPathStream<'_, C>,
+        first_path: Option<(&[u32], i32)>,
+        bufs: &mut AssembleBuffers<'_>,
+    ) -> Vec<Candidate> {
         bufs.seen.clear();
         let mut seen_count = 0usize;
         let mut out: Vec<Candidate> = Vec::with_capacity(ctx.limit + 8);
@@ -2777,7 +3226,6 @@ impl Engine {
             let done =
                 self.push_assembled_path(ctx, nodes, cost, bufs, &mut seen_count, &mut out);
             if done {
-                self.finish_assemble(ctx, span_reading, bufs, &mut out);
                 return out;
             }
         }
@@ -2796,14 +3244,13 @@ impl Engine {
             }
         }
 
-        self.finish_assemble(ctx, span_reading, bufs, &mut out);
         out
     }
 
-    /// Collects one segment's Pass-1 and best-Pass-2 paths, scores them with
-    /// `segment_lex_bonus`, and assembles them in context order.
+    /// Collects one segment's Pass-1 and best-Pass-2 paths in context order,
+    /// without `finish_assemble`.
     #[allow(clippy::too_many_arguments)]
-    fn assemble_segment_lex<C: ConnCost>(
+    fn collect_segment_lex_paths<C: ConnCost>(
         &self,
         ctx: &AssembleCtx<'_>,
         best_nodes: &[u32],
@@ -2853,7 +3300,6 @@ impl Engine {
 
         paths.paths.sort_by_key(|p| (p.cost, !p.is_best, p.order));
 
-        let span_reading = lattice.reading_slice(ctx.reading, span.begin, span.end);
         bufs.seen.clear();
         let mut seen_count = 0usize;
         let mut out: Vec<Candidate> = Vec::with_capacity(ctx.limit + 8);
@@ -2870,6 +3316,27 @@ impl Engine {
                 &mut out,
             );
         }
+        out
+    }
+
+    /// Collects one segment's Pass-1 and best-Pass-2 paths, scores them with
+    /// `segment_lex_bonus`, and assembles them in context order.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_segment_lex<C: ConnCost>(
+        &self,
+        ctx: &AssembleCtx<'_>,
+        best_nodes: &[u32],
+        context: &SegmentLexContext,
+        viterbi: &mut ViterbiScratch,
+        conn: &mut C,
+        paths: &mut SegPathScratch,
+        bufs: &mut AssembleBuffers<'_>,
+    ) -> Vec<Candidate> {
+        let span_reading =
+            ctx.lattice
+                .reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        let mut out =
+            self.collect_segment_lex_paths(ctx, best_nodes, context, viterbi, conn, paths, bufs);
         self.finish_assemble(ctx, span_reading, bufs, &mut out);
         out
     }
@@ -3330,6 +3797,157 @@ mod tests {
         assert!(e.convert("").candidates.is_empty());
         let conv = e.convert("ぬぬ");
         assert_eq!(conv.candidates[0].surface, "ぬぬ");
+    }
+
+    #[test]
+    fn convert_best_matches_convert_for_basic_inputs() {
+        let e = engine();
+        for reading in [
+            "",
+            "き",
+            "きょう",
+            "100en",
+            "ひゃくえん",
+            "きょうはいいてんきです",
+            "きょうはぬぬです",
+        ] {
+            assert_eq!(
+                e.convert_best(reading),
+                e.convert(reading).candidates.into_iter().next(),
+                "{reading:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_best_matches_convert_after_learning() {
+        let e = engine();
+
+        // Single-segment learning.
+        let kyou = e.convert("きょう");
+        let kyou_cand = kyou.segments[0]
+            .candidates
+            .iter()
+            .find(|c| c.surface == "京")
+            .expect("京")
+            .clone();
+        e.learn(&kyou_cand);
+        assert_eq!(
+            e.convert_best("きょう"),
+            e.convert("きょう").candidates.into_iter().next()
+        );
+        assert_eq!(e.convert_best("きょう").expect("best").surface, "京");
+
+        // Learning inside a segment (no entry for the whole sentence).
+        let reading = "きょうはいいてんきです";
+        let seg_cand = e.convert(reading).segments[0]
+            .candidates
+            .iter()
+            .find(|c| c.surface == "強は")
+            .expect("強は")
+            .clone();
+        e.learn(&seg_cand);
+        assert_eq!(
+            e.convert_best(reading),
+            e.convert(reading).candidates.into_iter().next()
+        );
+        assert_eq!(
+            e.convert_best(reading).expect("best").surface,
+            "強はいい天気です"
+        );
+
+        // Whole-sentence learning.
+        let sent_cand = e.convert(reading).candidates[0].clone();
+        e.learn(&sent_cand);
+        assert_eq!(
+            e.convert_best(reading),
+            e.convert(reading).candidates.into_iter().next()
+        );
+    }
+
+    #[test]
+    fn convert_best_matches_convert_with_forced_boundaries() {
+        let e = engine();
+        let reading = "きょうはいいてんきです";
+        e.learn_boundaries(reading, &[4, 2, 5], &[3, 3, 5]);
+        assert_eq!(
+            e.convert_best(reading),
+            e.convert(reading).candidates.into_iter().next()
+        );
+
+        // A merge back to a single segment exercises the full-path fallback.
+        e.learn_boundaries(reading, &[3, 3, 5], &[11]);
+        assert_eq!(
+            e.convert_best(reading),
+            e.convert(reading).candidates.into_iter().next()
+        );
+    }
+
+    #[test]
+    fn convert_best_matches_convert_after_history_reset() {
+        let e = engine();
+        e.learn(&Candidate::new("教", "きょう", 0, CandidateSource::Conversion));
+        assert!(e.apply_history_reset(1).expect("reset"));
+        assert_eq!(
+            e.convert_best("きょう"),
+            e.convert("きょう").candidates.into_iter().next()
+        );
+    }
+
+    #[test]
+    fn convert_best_matches_convert_broadly() {
+        let readings = [
+            "あ",
+            "き",
+            "きょう",
+            "きょうは",
+            "てんき",
+            "にほん",
+            "あした",
+            "ひとり",
+            "いちえん",
+            "100en",
+            "ひゃくえん",
+            "きょうはいいてんきです",
+            "きょうはぬぬです",
+            "きかいがとまる",
+            "かぜをひく",
+            "こっちにこい",
+            "きのうここではきものをぬいだ",
+            "きしゃをみる",
+            "とうきょうにいく",
+            "すしをたべる",
+            "がっこうへいく",
+            "きょうはあめです",
+            "きょうはいいてんきですきょうはいいてんきですきょうはいいてんきですきょうはいいてんきですきょうはいいてんきですきょうはいいてんきです",
+        ];
+        let check = |e: &Engine, step: &str| {
+            for reading in readings {
+                assert_eq!(
+                    e.convert_best(reading),
+                    e.convert(reading).candidates.into_iter().next(),
+                    "{step}: {reading:?}"
+                );
+            }
+        };
+
+        let e = engine();
+        check(&e, "no history");
+        for reading in readings {
+            let conv = e.convert(reading);
+            if let Some(top) = conv.candidates.first() {
+                e.learn(top);
+            }
+            for segment in &conv.segments {
+                if let Some(top) = segment.candidates.first() {
+                    e.learn(top);
+                }
+            }
+        }
+        check(&e, "after learning");
+
+        assert!(e.apply_history_reset(1).expect("reset"));
+        check(&e, "after reset");
     }
 
     #[test]
