@@ -46,17 +46,20 @@ fn private_dir(dir: &std::path::Path) {
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 }
 
-/// Appends one line to ~/Library/Logs/ReMozc/bridge.log (user-only). Never
-/// pass typed text here.
-/// Diagnostic event log, on only while ~/Library/Logs/ReMozc/debug exists
-/// (checked at startup). Callers pass event names and counts, never text.
-pub(crate) fn debug_log(message: &str) {
+/// Whether the diagnostic event log is on: only while
+/// ~/Library/Logs/ReMozc/debug exists (checked once at startup).
+pub(crate) fn debug_log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         std::env::var_os("HOME")
             .is_some_and(|home| PathBuf::from(home).join("Library/Logs/ReMozc/debug").exists())
-    });
-    if on {
+    })
+}
+
+/// Appends one line to ~/Library/Logs/ReMozc/bridge.log (user-only). Never
+/// pass typed text here: callers pass event names and counts.
+pub(crate) fn debug_log(message: &str) {
+    if debug_log_enabled() {
         log_line(&format!("debug: {message}"));
     }
 }
@@ -280,7 +283,14 @@ fn main() {
     };
     // Load the dictionary and build the panel now rather than on the first key.
     settings::init();
-    let _ = engine();
+    if let Some(eng) = engine() {
+        // Build the main thread's conversion scratch and typing table now.
+        eng.warm_up();
+        // Fault the dictionary's mmap pages in without blocking startup.
+        let _ = std::thread::Builder::new()
+            .name("warm-dict".into())
+            .spawn(move || eng.prefault_dictionary());
+    }
     let _settings_observer = settings::install_observer();
     controller::warm_up(mtm);
 

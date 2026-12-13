@@ -4,7 +4,7 @@
 //! Colors are system colors, so light/dark mode and the accent color follow
 //! the system by themselves.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use ime_core::{CandidateFontSize, CandidateLayout};
 use objc2::rc::Retained;
@@ -42,9 +42,102 @@ pub enum Content {
     Hud { symbol: &'static str },
 }
 
+/// A page's layout depends on these, but not on which item is selected
+/// within the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageLayoutKey {
+    Candidates {
+        page_first: usize,
+        page_items: Vec<Item>,
+        show_footer: bool,
+        locale: Locale,
+        font_size: CandidateFontSize,
+        layout: CandidateLayout,
+    },
+    Prediction { items: Vec<Item>, locale: Locale, font_size: CandidateFontSize },
+    Hud,
+}
+
+impl PageLayoutKey {
+    fn from_content(content: &Content) -> Self {
+        match content {
+            Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
+                let page = layout::page_for(*candidate_layout, items.len(), *selected);
+                PageLayoutKey::Candidates {
+                    page_first: page.first,
+                    page_items: items[page.first..page.first + page.len].to_vec(),
+                    show_footer: layout::show_footer_for(*candidate_layout, items.len()),
+                    locale: *locale,
+                    font_size: *font_size,
+                    layout: *candidate_layout,
+                }
+            }
+            Content::Prediction { items, locale, font_size, .. } => PageLayoutKey::Prediction {
+                items: items.clone(),
+                locale: *locale,
+                font_size: *font_size,
+            },
+            Content::Hud { .. } => PageLayoutKey::Hud,
+        }
+    }
+}
+
+type TextAttributes = Retained<NSDictionary<NSAttributedStringKey, AnyObject>>;
+type PageLayout = ((f64, f64), Option<layout::GridGeometry>);
+type CachedPageLayout = (PageLayoutKey, PageLayout);
+
+/// AppKit attributes for one text appearance, built once per font size.
+///
+/// The system colors stay dynamic (AppKit resolves them when drawing), so a
+/// light/dark mode switch keeps working without rebuilding the cache.
+struct StyleCache {
+    font_size: CandidateFontSize,
+    text_normal: TextAttributes,
+    text_selected: TextAttributes,
+    index_normal: TextAttributes,
+    index_selected: TextAttributes,
+    small_normal: TextAttributes,
+    small_selected: TextAttributes,
+    small_secondary: TextAttributes,
+    paragraph: Retained<NSMutableParagraphStyle>,
+    numbers: [Retained<NSString>; 9],
+}
+
+impl StyleCache {
+    fn new(font_size: CandidateFontSize) -> Self {
+        let metrics = layout::Metrics::for_size(font_size);
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let text = text_font(metrics);
+        let index = index_font(metrics);
+        let small = small_font(metrics);
+        StyleCache {
+            font_size,
+            text_normal: attributes(&text, &NSColor::labelColor(), &paragraph),
+            text_selected: attributes(&text, &NSColor::alternateSelectedControlTextColor(), &paragraph),
+            index_normal: attributes(&index, &NSColor::secondaryLabelColor(), &paragraph),
+            index_selected: attributes(
+                &index,
+                &NSColor::alternateSelectedControlTextColor(),
+                &paragraph,
+            ),
+            small_normal: attributes(&small, &NSColor::labelColor(), &paragraph),
+            small_selected: attributes(
+                &small,
+                &NSColor::alternateSelectedControlTextColor(),
+                &paragraph,
+            ),
+            small_secondary: attributes(&small, &NSColor::secondaryLabelColor(), &paragraph),
+            paragraph,
+            numbers: std::array::from_fn(|i| NSString::from_str(&(i + 1).to_string())),
+        }
+    }
+}
+
 pub struct ViewIvars {
     content: RefCell<Option<Content>>,
-    grid_geom: std::cell::Cell<Option<layout::GridGeometry>>,
+    grid_geom: Cell<Option<layout::GridGeometry>>,
+    style_cache: RefCell<Option<StyleCache>>,
 }
 
 define_class!(
@@ -130,10 +223,21 @@ impl PanelView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             content: RefCell::new(None),
-            grid_geom: std::cell::Cell::new(None),
+            grid_geom: Cell::new(None),
+            style_cache: RefCell::new(None),
         });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// Runs `f` with the style cache for `font_size`, rebuilding it only when
+    /// the size changed.
+    fn with_style_cache<R>(&self, font_size: CandidateFontSize, f: impl FnOnce(&StyleCache) -> R) -> R {
+        let mut cache = self.ivars().style_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|c| c.font_size != font_size) {
+            *cache = Some(StyleCache::new(font_size));
+        }
+        f(cache.as_ref().expect("the style cache was just filled"))
     }
 
     fn draw(&self) {
@@ -143,20 +247,29 @@ impl PanelView {
         match content {
             Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
                 let metrics = layout::Metrics::for_size(*font_size);
-                match candidate_layout {
-                    CandidateLayout::List => draw_candidates(bounds, items, *selected, *locale, metrics),
+                self.with_style_cache(*font_size, |styles| match candidate_layout {
+                    CandidateLayout::List => {
+                        draw_candidates(bounds, items, *selected, *locale, metrics, styles);
+                    }
                     CandidateLayout::Grid => {
                         if let Some(geom) = self.ivars().grid_geom.get() {
-                            draw_candidates_grid(bounds, items, *selected, *locale, metrics, geom);
+                            draw_candidates_grid(bounds, items, *selected, *locale, metrics, geom, styles);
                         }
                     }
-                }
+                });
             }
             Content::Prediction { items, selected, locale, font_size } => {
                 let metrics = layout::Metrics::for_size(*font_size);
-                draw_prediction(bounds, items, *selected, *locale, metrics);
+                self.with_style_cache(*font_size, |styles| {
+                    draw_prediction(bounds, items, *selected, *locale, metrics, styles);
+                });
             }
-            Content::Hud { symbol } => draw_hud(bounds, symbol),
+            Content::Hud { symbol } => {
+                // The HUD font is fixed; any cache supplies the paragraph style.
+                self.with_style_cache(CandidateFontSize::Medium, |styles| {
+                    draw_hud(bounds, symbol, styles);
+                });
+            }
         }
         // Hairline border inside the rounded panel edge.
         let edge = inset(bounds, 0.5);
@@ -188,17 +301,30 @@ fn small_font(m: layout::Metrics) -> Retained<NSFont> {
     NSFont::systemFontOfSize(m.font_small)
 }
 
-/// `text` in `font` and `color`; cut with "…" when drawn into a narrower rect.
-fn styled(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
-    let paragraph = NSMutableParagraphStyle::new();
-    paragraph.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+/// Attributes for `font` and `color`, truncated with "…" in a narrower rect.
+fn attributes(font: &NSFont, color: &NSColor, paragraph: &NSMutableParagraphStyle) -> TextAttributes {
     // SAFETY: these are AppKit's attribute-key constants.
     let keys: [&NSAttributedStringKey; 3] =
         unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
-    let values: [&AnyObject; 3] = [font, color, &paragraph];
-    let attributes = NSDictionary::from_slices(&keys, &values);
+    let values: [&AnyObject; 3] = [font, color, paragraph];
+    NSDictionary::from_slices(&keys, &values)
+}
+
+/// `text` with `attrs`; cut with "…" when drawn into a narrower rect.
+fn styled_with_attrs(
+    text: &str,
+    attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+) -> Retained<NSAttributedString> {
+    styled_ns(&NSString::from_str(text), attrs)
+}
+
+/// `text` with `attrs`, without converting an already built `NSString`.
+fn styled_ns(
+    text: &NSString,
+    attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+) -> Retained<NSAttributedString> {
     // SAFETY: the attribute values have the types AppKit expects for these keys.
-    unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), &attributes) }
+    unsafe { NSAttributedString::new_with_attributes(text, attrs) }
 }
 
 /// Draws `s` vertically centered in the row band starting at `top`, from `x`,
@@ -211,9 +337,16 @@ fn draw_in_row(s: &NSAttributedString, x: f64, top: f64, band: f64, width: f64) 
 /// Draws `s` right-aligned to `right`, at most `max_width` wide; returns the
 /// width used.
 fn draw_right(s: &NSAttributedString, right: f64, top: f64, band: f64, max_width: f64) -> f64 {
-    let width = s.size().width.min(max_width);
-    draw_in_row(s, right - width, top, band, width);
+    let size = s.size();
+    let width = size.width.min(max_width);
+    draw_in_row_sized(s, size, right - width, top, band, width);
     width
+}
+
+/// Draws `s` with an already measured `size`, vertically centered in the row
+/// band starting at `top`, from `x`, at most `width` wide.
+fn draw_in_row_sized(s: &NSAttributedString, size: NSSize, x: f64, top: f64, band: f64, width: f64) {
+    s.drawInRect(rect(x, top + (band - size.height) / 2.0, width, size.height));
 }
 
 fn fill_row(r: NSRect) {
@@ -233,24 +366,25 @@ fn draw_candidates(
     selected: usize,
     locale: Locale,
     metrics: layout::Metrics,
+    styles: &StyleCache,
 ) {
     use layout::{ANNOTATION_GAP, INDEX_GAP, PADDING, ROW_PADDING_X};
     let width = bounds.size.width;
     let page = layout::page(items.len(), selected);
-    let (text_font, index_font, small_font) = (text_font(metrics), index_font(metrics), small_font(metrics));
     for row in 0..page.len {
         let item = &items[page.first + row];
         let top = PADDING + row as f64 * metrics.row_height;
         let is_selected = row == page.selected_row;
-        let (fg, dim) = if is_selected {
+        let (text_attrs, small_attrs) = if is_selected {
             fill_row(rect(PADDING, top, width - 2.0 * PADDING, metrics.row_height));
-            (NSColor::alternateSelectedControlTextColor(), NSColor::alternateSelectedControlTextColor())
+            (&styles.text_selected, &styles.small_selected)
         } else {
-            (NSColor::labelColor(), NSColor::secondaryLabelColor())
+            (&styles.text_normal, &styles.small_secondary)
         };
         let index_right = PADDING + ROW_PADDING_X + metrics.index_width;
+        let index_attrs = if is_selected { &styles.index_selected } else { &styles.index_normal };
         draw_right(
-            &styled(&(row + 1).to_string(), &index_font, &dim),
+            &styled_ns(&styles.numbers[row], index_attrs),
             index_right,
             top,
             metrics.row_height,
@@ -258,26 +392,32 @@ fn draw_candidates(
         );
         let mut text_right = width - PADDING - ROW_PADDING_X;
         if let Some(annotation) = item.annotation {
-            let label = styled(annotation.label(locale), &small_font, &dim);
+            let label = styled_with_attrs(annotation.label(locale), small_attrs);
             text_right -=
                 draw_right(&label, text_right, top, metrics.row_height, metrics.annotation_max_width) + ANNOTATION_GAP;
         }
         let x = index_right + INDEX_GAP;
-        draw_in_row(&styled(&item.text, &text_font, &fg), x, top, metrics.row_height, text_right - x);
+        draw_in_row(
+            &styled_with_attrs(&item.text, text_attrs),
+            x,
+            top,
+            metrics.row_height,
+            text_right - x,
+        );
     }
     if layout::show_footer(items.len()) {
         let top = PADDING + page.len as f64 * metrics.row_height + PADDING / 2.0;
         divider(top, width);
-        let tertiary = NSColor::secondaryLabelColor();
         let x = PADDING + ROW_PADDING_X;
         draw_in_row(
-            &styled(layout::footer_hint(locale), &small_font, &tertiary),
+            &styled_with_attrs(layout::footer_hint(locale), &styles.small_secondary),
             x,
             top,
             metrics.footer_height,
             width / 2.0,
         );
-        let position = styled(&layout::position_label(items.len(), selected), &small_font, &tertiary);
+        let position =
+            styled_with_attrs(&layout::position_label(items.len(), selected), &styles.small_secondary);
         draw_right(&position, width - x, top, metrics.footer_height, width / 2.0);
     }
 }
@@ -289,27 +429,27 @@ fn draw_candidates_grid(
     locale: Locale,
     metrics: layout::Metrics,
     geom: layout::GridGeometry,
+    styles: &StyleCache,
 ) {
     use layout::{ANNOTATION_GAP, GRID_CELL_PADDING_X, GRID_COLS, GRID_COL_GAP, PADDING, ROW_PADDING_X};
     let width = bounds.size.width;
     let page = layout::page_for(CandidateLayout::Grid, items.len(), selected);
-    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
     for idx in 0..page.len {
         let item = &items[page.first + idx];
         let row = idx / GRID_COLS;
         let col = idx % GRID_COLS;
         let cell_x = PADDING + col as f64 * (geom.cell_width + GRID_COL_GAP);
         let cell_y = PADDING + row as f64 * metrics.row_height;
-        let (fg, dim) = if idx == page.selected_row {
+        let (text_attrs, small_attrs) = if idx == page.selected_row {
             fill_row(rect(cell_x, cell_y, geom.cell_width, metrics.row_height));
-            (NSColor::alternateSelectedControlTextColor(), NSColor::alternateSelectedControlTextColor())
+            (&styles.text_selected, &styles.small_selected)
         } else {
-            (NSColor::labelColor(), NSColor::secondaryLabelColor())
+            (&styles.text_normal, &styles.small_secondary)
         };
         let text_x = cell_x + GRID_CELL_PADDING_X;
         let mut text_right = cell_x + geom.cell_width - GRID_CELL_PADDING_X;
         if let Some(annotation) = item.annotation {
-            let label = styled(annotation.label(locale), &small_font, &dim);
+            let label = styled_with_attrs(annotation.label(locale), small_attrs);
             text_right -= draw_right(
                 &label,
                 text_right,
@@ -318,21 +458,30 @@ fn draw_candidates_grid(
                 metrics.grid_annotation_max_width,
             ) + ANNOTATION_GAP / 2.0;
         }
-        draw_in_row(&styled(&item.text, &text_font, &fg), text_x, cell_y, metrics.row_height, text_right - text_x);
+        draw_in_row(
+            &styled_with_attrs(&item.text, text_attrs),
+            text_x,
+            cell_y,
+            metrics.row_height,
+            text_right - text_x,
+        );
     }
     if layout::show_footer_for(CandidateLayout::Grid, items.len()) {
         let top = PADDING + geom.rows as f64 * metrics.row_height + PADDING / 2.0;
         divider(top, width);
-        let tertiary = NSColor::secondaryLabelColor();
         let x = PADDING + ROW_PADDING_X;
         draw_in_row(
-            &styled(layout::footer_hint_for(CandidateLayout::Grid, locale), &small_font, &tertiary),
+            &styled_with_attrs(
+                layout::footer_hint_for(CandidateLayout::Grid, locale),
+                &styles.small_secondary,
+            ),
             x,
             top,
             metrics.footer_height,
             width / 2.0,
         );
-        let position = styled(&layout::position_label(items.len(), selected), &small_font, &tertiary);
+        let position =
+            styled_with_attrs(&layout::position_label(items.len(), selected), &styles.small_secondary);
         draw_right(&position, width - x, top, metrics.footer_height, width / 2.0);
     }
 }
@@ -343,44 +492,53 @@ fn draw_prediction(
     selected: Option<usize>,
     locale: Locale,
     metrics: layout::Metrics,
+    styles: &StyleCache,
 ) {
     use layout::{ANNOTATION_GAP, HEADER_GAP, PADDING, ROW_PADDING_X};
     let width = bounds.size.width;
-    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
     let x = PADDING + ROW_PADDING_X;
-    let secondary = NSColor::secondaryLabelColor();
     draw_in_row(
-        &styled(layout::prediction_title(locale), &small_font, &secondary),
+        &styled_with_attrs(layout::prediction_title(locale), &styles.small_secondary),
         x,
         PADDING,
         metrics.header_height,
         width / 2.0,
     );
-    let hint = styled(layout::prediction_hint(locale, selected.is_some()), &small_font, &NSColor::secondaryLabelColor());
+    let hint = styled_with_attrs(
+        layout::prediction_hint(locale, selected.is_some()),
+        &styles.small_secondary,
+    );
     draw_right(&hint, width - x, PADDING, metrics.header_height, width / 2.0);
     divider(PADDING + metrics.header_height + 1.0, width);
     for (row, item) in items.iter().enumerate() {
         let top = PADDING + metrics.header_height + HEADER_GAP + row as f64 * metrics.row_height;
-        let (fg, dim) = if selected == Some(row) {
+        let (text_attrs, small_attrs) = if selected == Some(row) {
             fill_row(rect(PADDING, top, width - 2.0 * PADDING, metrics.row_height));
-            (NSColor::alternateSelectedControlTextColor(), NSColor::alternateSelectedControlTextColor())
+            (&styles.text_selected, &styles.small_selected)
         } else {
-            (NSColor::labelColor(), NSColor::secondaryLabelColor())
+            (&styles.text_normal, &styles.small_secondary)
         };
         let mut text_right = width - x;
         if let Some(annotation) = item.annotation {
-            let label = styled(annotation.label(locale), &small_font, &dim);
+            let label = styled_with_attrs(annotation.label(locale), small_attrs);
             text_right -=
                 draw_right(&label, text_right, top, metrics.row_height, metrics.annotation_max_width) + ANNOTATION_GAP;
         }
-        draw_in_row(&styled(&item.text, &text_font, &fg), x, top, metrics.row_height, text_right - x);
+        draw_in_row(
+            &styled_with_attrs(&item.text, text_attrs),
+            x,
+            top,
+            metrics.row_height,
+            text_right - x,
+        );
     }
 }
 
-fn draw_hud(bounds: NSRect, symbol: &str) {
+fn draw_hud(bounds: NSRect, symbol: &str, styles: &StyleCache) {
     // NSFontWeightSemibold.
     let font = NSFont::systemFontOfSize_weight(layout::FONT_HUD, 0.3);
-    let s = styled(symbol, &font, &NSColor::labelColor());
+    let attrs = attributes(&font, &NSColor::labelColor(), &styles.paragraph);
+    let s = styled_with_attrs(symbol, &attrs);
     let size = s.size();
     s.drawAtPoint(NSPoint::new(
         (bounds.size.width - size.width) / 2.0,
@@ -389,46 +547,47 @@ fn draw_hud(bounds: NSRect, symbol: &str) {
 }
 
 /// Width each row of `items` needs (for sizing the panel).
-fn row_widths(items: &[Item], locale: Locale, metrics: layout::Metrics) -> Vec<f64> {
-    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
-    let color = NSColor::labelColor();
+fn row_widths(items: &[Item], locale: Locale, metrics: layout::Metrics, styles: &StyleCache) -> Vec<f64> {
     items
         .iter()
         .map(|item| {
-            let text = styled(&item.text, &text_font, &color).size().width;
-            let annotation = item.annotation.map(|a| styled(a.label(locale), &small_font, &color).size().width);
+            let text = styled_with_attrs(&item.text, &styles.text_normal).size().width;
+            let annotation = item
+                .annotation
+                .map(|a| styled_with_attrs(a.label(locale), &styles.small_normal).size().width);
             metrics.row_width(text, annotation)
         })
         .collect()
 }
 
 /// Width each grid page's cells need (for sizing the panel).
-fn grid_widths(items: &[Item], locale: Locale, metrics: layout::Metrics) -> Vec<f64> {
-    let (text_font, small_font) = (text_font(metrics), small_font(metrics));
-    let color = NSColor::labelColor();
+fn grid_widths(items: &[Item], locale: Locale, metrics: layout::Metrics, styles: &StyleCache) -> Vec<f64> {
     items
         .iter()
         .map(|item| {
-            let text = styled(&item.text, &text_font, &color).size().width;
-            let annotation = item.annotation.map(|a| styled(a.label(locale), &small_font, &color).size().width);
+            let text = styled_with_attrs(&item.text, &styles.text_normal).size().width;
+            let annotation = item
+                .annotation
+                .map(|a| styled_with_attrs(a.label(locale), &styles.small_normal).size().width);
             metrics.grid_cell_width(text, annotation)
         })
         .collect()
 }
 
-fn content_layout(content: &Content) -> ((f64, f64), Option<layout::GridGeometry>) {
+fn content_layout(content: &Content, styles: &StyleCache) -> ((f64, f64), Option<layout::GridGeometry>) {
     match content {
         Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
             let metrics = layout::Metrics::for_size(*font_size);
             match candidate_layout {
                 CandidateLayout::List => {
                     let page = layout::page(items.len(), *selected);
-                    let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics);
+                    let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics, styles);
                     (metrics.candidate_size(&widths, layout::show_footer(items.len())), None)
                 }
                 CandidateLayout::Grid => {
                     let page = layout::page_for(CandidateLayout::Grid, items.len(), *selected);
-                    let widths = grid_widths(&items[page.first..page.first + page.len], *locale, metrics);
+                    let widths =
+                        grid_widths(&items[page.first..page.first + page.len], *locale, metrics, styles);
                     let geom =
                         metrics.grid_layout(&widths, layout::show_footer_for(CandidateLayout::Grid, items.len()));
                     ((geom.width, geom.height), Some(geom))
@@ -437,7 +596,7 @@ fn content_layout(content: &Content) -> ((f64, f64), Option<layout::GridGeometry
         }
         Content::Prediction { items, locale, font_size, .. } => {
             let metrics = layout::Metrics::for_size(*font_size);
-            (metrics.prediction_size(&row_widths(items, *locale, metrics)), None)
+            (metrics.prediction_size(&row_widths(items, *locale, metrics, styles)), None)
         }
         Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
     }
@@ -456,6 +615,10 @@ pub struct Panel {
     mtm: MainThreadMarker,
     window: Retained<NSPanel>,
     view: Retained<PanelView>,
+    visible: Cell<bool>,
+    last_anchor: Cell<Option<Rect>>,
+    last_frame: Cell<Option<Rect>>,
+    last_page_layout: RefCell<Option<CachedPageLayout>>,
 }
 
 impl Panel {
@@ -506,21 +669,73 @@ impl Panel {
         view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
         background.addSubview(&view);
         window.setContentView(Some(&background));
-        Panel { mtm, window, view }
+        Panel {
+            mtm,
+            window,
+            view,
+            visible: Cell::new(false),
+            last_anchor: Cell::new(None),
+            last_frame: Cell::new(None),
+            last_page_layout: RefCell::new(None),
+        }
     }
 
     /// Shows `content` next to `anchor` (AppKit screen coordinates).
     pub fn show(&self, content: Content, anchor: Rect) {
-        let ((width, height), grid_geom) = content_layout(&content);
+        let is_hud = matches!(content, Content::Hud { .. });
+        // The view's content is the truth for "is a panel on screen": the HUD
+        // timer hides it without going through this struct.
+        let showing = self.view.ivars().content.borrow().is_some();
+        if !is_hud
+            && self.visible.get()
+            && showing
+            && self.last_anchor.get() == Some(anchor)
+            && self.view.ivars().content.borrow().as_ref() == Some(&content)
+        {
+            return;
+        }
+        let page_key = PageLayoutKey::from_content(&content);
+        let cached_layout = {
+            let cached = self.last_page_layout.borrow();
+            match cached.as_ref() {
+                Some((key, layout)) if key == &page_key => Some(*layout),
+                _ => None,
+            }
+        };
+        let ((width, height), grid_geom) = match cached_layout {
+            Some(layout) => layout,
+            None => {
+                let layout = match &content {
+                    Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
+                    Content::Candidates { font_size, .. } | Content::Prediction { font_size, .. } => {
+                        self.view.with_style_cache(*font_size, |styles| content_layout(&content, styles))
+                    }
+                };
+                *self.last_page_layout.borrow_mut() = Some((page_key, layout));
+                layout
+            }
+        };
         let visible = layout::screen_for(&screens(self.mtm), anchor).unwrap_or(anchor);
         let (x, y) = layout::place(anchor, width, height, visible);
-        let is_hud = matches!(content, Content::Hud { .. });
+        let new_frame = Rect::new(x, y, width, height);
+        let frame_changed = self.last_frame.get() != Some(new_frame);
+        let size_changed = self.last_frame.get().is_none_or(|f| f.width != width || f.height != height);
+        let was_visible = showing;
         self.view.ivars().grid_geom.set(grid_geom);
         *self.view.ivars().content.borrow_mut() = Some(content);
-        self.window.setFrame_display(rect(x, y, width, height), false);
+        if frame_changed || !was_visible {
+            self.window.setFrame_display(rect(x, y, width, height), false);
+        }
         self.view.setNeedsDisplay(true);
-        self.window.invalidateShadow();
-        self.window.orderFrontRegardless();
+        if size_changed || !was_visible {
+            self.window.invalidateShadow();
+        }
+        if !was_visible || is_hud {
+            self.window.orderFrontRegardless();
+        }
+        self.visible.set(true);
+        self.last_anchor.set(Some(anchor));
+        self.last_frame.set(Some(new_frame));
         // SAFETY: `hideHud:` is defined on PanelView and takes one object.
         unsafe {
             NSObject_cancel_hide(&self.view);
@@ -536,6 +751,9 @@ impl Panel {
         self.window.orderOut(None);
         self.view.ivars().grid_geom.set(None);
         *self.view.ivars().content.borrow_mut() = None;
+        self.visible.set(false);
+        self.last_anchor.set(None);
+        self.last_frame.set(None);
     }
 }
 
@@ -554,5 +772,96 @@ unsafe fn NSObject_cancel_hide(view: &PanelView) {
             selector: sel!(hideHud:),
             object: std::ptr::null::<AnyObject>()
         ];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(text: &str) -> Item {
+        Item { text: text.to_string(), annotation: None }
+    }
+
+    fn items(count: usize) -> Vec<Item> {
+        (0..count).map(|i| item(&format!("候補{i}"))).collect()
+    }
+
+    fn candidates(
+        items: Vec<Item>,
+        selected: usize,
+        font_size: CandidateFontSize,
+        layout: CandidateLayout,
+    ) -> Content {
+        Content::Candidates { items, selected, locale: Locale::Ja, font_size, layout }
+    }
+
+    fn prediction(items: Vec<Item>, selected: Option<usize>) -> Content {
+        Content::Prediction {
+            items,
+            selected,
+            locale: Locale::En,
+            font_size: CandidateFontSize::Medium,
+        }
+    }
+
+    #[test]
+    fn page_layout_key_ignores_selection_within_a_list_page() {
+        let items = items(20);
+        let first =
+            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::List));
+        let last =
+            PageLayoutKey::from_content(&candidates(items, 8, CandidateFontSize::Medium, CandidateLayout::List));
+        assert_eq!(first, last);
+    }
+
+    #[test]
+    fn page_layout_key_ignores_selection_within_a_grid_page() {
+        let items = items(40);
+        let first =
+            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::Grid));
+        let last =
+            PageLayoutKey::from_content(&candidates(items, 35, CandidateFontSize::Medium, CandidateLayout::Grid));
+        assert_eq!(first, last);
+    }
+
+    #[test]
+    fn page_layout_key_changes_when_the_page_changes() {
+        let items = items(20);
+        let first =
+            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::List));
+        let next =
+            PageLayoutKey::from_content(&candidates(items, 9, CandidateFontSize::Medium, CandidateLayout::List));
+        assert_ne!(first, next);
+    }
+
+    #[test]
+    fn page_layout_key_changes_with_font_layout_and_items() {
+        let items = items(20);
+        let base =
+            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::List));
+        let font =
+            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Large, CandidateLayout::List));
+        assert_ne!(base, font);
+        let grid =
+            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::Grid));
+        assert_ne!(base, grid);
+        let mut changed = items;
+        changed[0] = item("別の候補");
+        let changed = PageLayoutKey::from_content(&candidates(
+            changed,
+            0,
+            CandidateFontSize::Medium,
+            CandidateLayout::List,
+        ));
+        assert_ne!(base, changed);
+    }
+
+    #[test]
+    fn page_layout_key_ignores_prediction_selection() {
+        let items = items(5);
+        let unselected = PageLayoutKey::from_content(&prediction(items.clone(), None));
+        let selected = PageLayoutKey::from_content(&prediction(items, Some(2)));
+        assert_eq!(unselected, selected);
     }
 }

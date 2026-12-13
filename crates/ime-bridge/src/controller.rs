@@ -169,7 +169,7 @@ define_class!(
                 let Some(session) = session.as_mut() else { return Bool::NO };
                 session.handle(key)
             };
-            if let Some(engine) = engine() {
+            if crate::debug_log_enabled() && let Some(engine) = engine() {
                 crate::debug_log(&format!(
                     "key {:?}: handled={} commit={} preedit_parts={} predictions={} candidates={} boundaries={} bigram_keys={}",
                     debug_key_kind(key),
@@ -358,15 +358,22 @@ impl Controller {
             // right after a commit some clients report a stale or off-screen
             // rectangle for the selection.
             let r = caret_rect(client, 0);
+            let debug = crate::debug_log_enabled();
+            if !debug && is_valid_anchor(r) {
+                self.ivars().last_anchor.set(Some(r));
+                return Some(r);
+            }
             let sel = caret_rect_at_selection(client);
-            crate::debug_log(&format!(
-                "next-word panel rects: caret=({:.0},{:.0},{:.0},{:.0}) selection={:?}",
-                r.x,
-                r.y,
-                r.width,
-                r.height,
-                sel.map(|s| (s.x.round(), s.y.round(), s.width.round(), s.height.round()))
-            ));
+            if debug {
+                crate::debug_log(&format!(
+                    "next-word panel rects: caret=({:.0},{:.0},{:.0},{:.0}) selection={:?}",
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    sel.map(|s| (s.x.round(), s.y.round(), s.width.round(), s.height.round()))
+                ));
+            }
             if is_valid_anchor(r) {
                 crate::debug_log("next-word panel anchor: caret");
                 self.ivars().last_anchor.set(Some(r));
@@ -685,4 +692,3 @@ mod tests {
     }
 
 }
-
