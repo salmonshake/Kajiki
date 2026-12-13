@@ -150,9 +150,9 @@ do {
     expect(SettingsCore.nextResetHistorySeq(current: 3, directory: dir) == 11, "history seq larger")
     expect(SettingsCore.nextResetHistorySeq(current: 20, directory: dir) == 21, "current seq larger")
 
-    func makeBinaryHistory(resetSeq: UInt64) -> Data {
+    func makeBinaryHistory(resetSeq: UInt64, version: UInt8 = 1) -> Data {
         var data = Data("RMZCHIST".utf8)
-        data.append(contentsOf: [1, 0, 0, 0])
+        data.append(contentsOf: [version, 0, 0, 0])
         for index in 0..<8 {
             data.append(UInt8((resetSeq >> UInt64(index * 8)) & 0xFF))
         }
@@ -167,6 +167,17 @@ do {
     expect(
         SettingsCore.nextResetHistorySeq(current: 50, directory: dir) == 51,
         "binary current seq larger"
+    )
+
+    try! makeBinaryHistory(resetSeq: 77, version: 2).write(to: historyURL)
+    expect(
+        SettingsCore.nextResetHistorySeq(current: 10, directory: dir) == 78,
+        "encrypted history seq is read from the clear header"
+    )
+    try! makeBinaryHistory(resetSeq: 77, version: 3).write(to: historyURL)
+    expect(
+        SettingsCore.nextResetHistorySeq(current: 10, directory: dir) == 11,
+        "unknown history version falls back to 0"
     )
 
     var badMagic = makeBinaryHistory(resetSeq: 42)

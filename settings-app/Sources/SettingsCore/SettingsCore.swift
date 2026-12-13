@@ -154,7 +154,9 @@ public enum SettingsCore {
         for index in 0..<historyBinaryVersionLength {
             version |= UInt32(bytes[historyBinaryMagicLength + index]) << UInt32(index * 8)
         }
-        guard version == 1 else {
+        // 1: plain snapshot; 2: encrypted snapshot (reset_seq stays in the clear
+        // at the same offset so it can be read without the key).
+        guard version == 1 || version == 2 else {
             return nil
         }
         var seq: UInt64 = 0
