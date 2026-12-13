@@ -15,6 +15,57 @@ public enum SettingsCore {
         return appSupport.appendingPathComponent("ReMozc", isDirectory: true)
     }
 
+    /// Creates `dir` (user-only) if missing. An existing one must be a real
+    /// directory owned by this user; its permissions are tightened to 0700.
+    static func ensurePrivateDirectory(_ dir: URL, fileManager: FileManager) throws {
+        var info = stat()
+        if lstat(dir.path, &info) != 0 {
+            guard errno == ENOENT else { throw posixError() }
+            try fileManager.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            return
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
+            throw POSIXError(.EPERM)
+        }
+        if (info.st_mode & 0o077) != 0, chmod(dir.path, 0o700) != 0 {
+            throw posixError()
+        }
+    }
+
+    /// Writes `data` to a new file at `url`, readable by the user only, and
+    /// flushes it. A stale file (or link) at `url` is removed first, and the
+    /// new file is created exclusively without following links, so a planted
+    /// symlink cannot redirect the write.
+    static func writePrivately(_ data: Data, to url: URL) throws {
+        if unlink(url.path) != 0, errno != ENOENT {
+            throw posixError()
+        }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        defer { close(fd) }
+        try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            guard let base = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let n = write(fd, base + offset, buffer.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw posixError()
+                }
+                offset += n
+            }
+        }
+        if fsync(fd) != 0 { throw posixError() }
+    }
+
+    static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
     public static func load(from directory: URL? = nil, fileManager: FileManager = .default) -> SettingsDocument {
         let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
         let fileURL = dir.appendingPathComponent(settingsFileName)
@@ -56,17 +107,11 @@ public enum SettingsCore {
         notify: (() -> Void)? = nil
     ) throws {
         let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
-        if !fileManager.fileExists(atPath: dir.path) {
-            try fileManager.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        }
+        try ensurePrivateDirectory(dir, fileManager: fileManager)
         let data = try encodeDocument(document)
         let tmpURL = dir.appendingPathComponent(settingsTempFileName)
         let targetURL = dir.appendingPathComponent(settingsFileName)
-        try data.write(to: tmpURL, options: [])
+        try writePrivately(data, to: tmpURL)
         if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
             let err = POSIXErrorCode(rawValue: errno) ?? .EIO
             throw POSIXError(err)
@@ -197,18 +242,11 @@ public enum SettingsCore {
         notify: (() -> Void)? = nil
     ) throws {
         let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
-        if !fileManager.fileExists(atPath: dir.path) {
-            try fileManager.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        }
+        try ensurePrivateDirectory(dir, fileManager: fileManager)
         let data = try encodeUserDictionaryDocument(document)
         let tmpURL = dir.appendingPathComponent(userDictionaryTempFileName)
         let targetURL = dir.appendingPathComponent(userDictionaryFileName)
-        try data.write(to: tmpURL, options: [])
-        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
+        try writePrivately(data, to: tmpURL)
         if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
             let err = POSIXErrorCode(rawValue: errno) ?? .EIO
             throw POSIXError(err)

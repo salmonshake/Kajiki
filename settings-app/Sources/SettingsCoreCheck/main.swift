@@ -81,6 +81,9 @@ do {
     let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
     expect(perms == 0o700, "directory permissions 0700")
 
+    let fileAttrs = try! FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("settings.json").path)
+    expect((fileAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600, "settings file permissions 0600")
+
     let loaded = SettingsCore.load(from: dir)
     expect(loaded.settings == custom, "roundtrip settings match")
     expect(loaded.unknownFields.isEmpty, "no unknown fields")
@@ -312,4 +315,23 @@ do {
     expect(imported.dictionary.entries.contains(UserDictEntry(reading: "じゅうしょ", word: "大阪府", pos: .abbreviation)), "same reading different word imported")
 }
 
-print("SettingsCoreCheck: all 13 check groups passed")
+
+// Secure writes: a planted symlink at the temp path is not followed, and a
+// loose existing directory is tightened to 0700.
+do {
+    let dir = makeTempDir("secure-write")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    chmod(dir.path, 0o755)
+    let victim = dir.appendingPathComponent("victim.txt")
+    try! Data("keep".utf8).write(to: victim)
+    try! FileManager.default.createSymbolicLink(
+        at: dir.appendingPathComponent(SettingsCore.settingsTempFileName), withDestinationURL: victim)
+    try! SettingsCore.save(SettingsDocument(), to: dir) {}
+    expect((try? String(contentsOf: victim, encoding: .utf8)) == "keep", "symlinked temp file is not followed")
+    let attrs = try! FileManager.default.attributesOfItem(atPath: dir.path)
+    expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o700, "existing directory tightened to 0700")
+    let fileAttrs = try! FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("settings.json").path)
+    expect(fileAttrs[.type] as? FileAttributeType == .typeRegular, "settings file is a regular file")
+}
+
+print("SettingsCoreCheck: all 14 check groups passed")
