@@ -19,7 +19,7 @@ struct PredictionView: View {
                 LabeledContent {
                     Stepper(
                         value: viewModel.binding(\.predictionMinChars),
-                        in: RemozcSettings.minPredictionMinChars...RemozcSettings.maxPredictionMinChars
+                        in: KajikiSettings.minPredictionMinChars...KajikiSettings.maxPredictionMinChars
                     ) {
                         Text("\(viewModel.settings.predictionMinChars) \(viewModel.text(.predictionMinCharsUnit))")
                             .monospacedDigit()
@@ -36,7 +36,7 @@ struct PredictionView: View {
                 LabeledContent {
                     Stepper(
                         value: viewModel.binding(\.predictionCount),
-                        in: RemozcSettings.minPredictionCount...RemozcSettings.maxPredictionCount
+                        in: KajikiSettings.minPredictionCount...KajikiSettings.maxPredictionCount
                     ) {
                         Text("\(viewModel.settings.predictionCount) \(viewModel.text(.predictionCountUnit))")
                             .monospacedDigit()

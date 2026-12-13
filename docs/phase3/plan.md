@@ -11,7 +11,7 @@
 | 2 | ime-session: 型と「入力中」まで | gemini-worker | tasks/s1-session-compose.md | `cargo test -p ime-session` |
 | 3 | ime-session: 「変換中」（候補の選択・文節の移動・確定・取り消し） | gemini-worker | tasks/s2-session-convert.md | 同上 |
 | 4 | ime-session: 文節の伸縮と入力モード（英数/かなキー） | gemini-worker | tasks/s3-session-resize-mode.md | 同上 |
-| 5 | UI ヘルパー `remozc-candidates`（ソケット受信スレッド、メインスレッドへの受け渡し、パネルの移動） | 指揮役（並行処理・FFI） | — | デモ用の送信側から候補が出て動く |
+| 5 | UI ヘルパー `kajiki-candidates`（ソケット受信スレッド、メインスレッドへの受け渡し、パネルの移動） | 指揮役（並行処理・FFI） | — | デモ用の送信側から候補が出て動く |
 | 6 | ime-bridge（objc2 の IMK コントローラ、キー変換、未確定文字列の属性、UI ヘルパーの起動） | 指揮役（FFI） | — | バンドルを起動して `IMKServer` ができる |
 | 7 | `scripts/bundle.sh`（.app の組み立て・ad-hoc 署名） | 指揮役（ビルド設定） | — | `codesign -v` が通る |
 | 8 | インストールと実機での入力確認 | ユーザーの了承のうえで指揮役。入力ソースへの追加はユーザー | — | TextEdit で「きしゃ」→「記者」が確定できる |

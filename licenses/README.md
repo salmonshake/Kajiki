@@ -1,7 +1,7 @@
-# Third-party data in ReMozc
+# Third-party data in Kajiki
 
-The dictionary `remozc.dic` is compiled from the following data. Their notices
-are reproduced in this folder (copied into `ReMozc.app/Contents/Resources/Licenses`).
+The dictionary `kajiki.dic` is compiled from the following data. Their notices
+are reproduced in this folder (copied into `Kajiki.app/Contents/Resources/Licenses`).
 
 | Data | Used for | License | Notice |
 |---|---|---|---|

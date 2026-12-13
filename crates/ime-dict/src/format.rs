@@ -1,4 +1,4 @@
-//! Binary dictionary format (`remozc.dic`, v5).
+//! Binary dictionary format (`kajiki.dic`, v5).
 //!
 //! Layout (all integers little-endian):
 //! - header: magic (8) | version u32 | section_count u32

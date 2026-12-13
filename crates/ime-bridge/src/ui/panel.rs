@@ -169,7 +169,7 @@ pub struct ViewIvars {
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "ReMozcPanelView"]
+    #[name = "KajikiPanelView"]
     #[ivars = ViewIvars]
     pub struct PanelView;
 

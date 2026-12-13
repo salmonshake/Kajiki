@@ -1,6 +1,6 @@
 //! Converts romaji or kana with a compiled dictionary.
 //!
-//! cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouhaiitenkidesu
+//! cargo run --release -p ime-core --example convert -- data/mozc/kajiki.dic kyouhaiitenkidesu
 
 use std::time::Instant;
 

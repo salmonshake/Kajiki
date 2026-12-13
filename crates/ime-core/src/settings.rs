@@ -120,7 +120,7 @@ pub enum CandidateLayout {
     Grid,
 }
 
-/// Language of ReMozc's own UI (candidate annotations, headers, menu items).
+/// Language of Kajiki's own UI (candidate annotations, headers, menu items).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UiLanguage {
@@ -191,7 +191,7 @@ pub struct Settings {
     pub candidate_font_size: CandidateFontSize,
     /// Candidate window layout.
     pub candidate_layout: CandidateLayout,
-    /// Language of ReMozc's own UI.
+    /// Language of Kajiki's own UI.
     pub ui_language: UiLanguage,
     /// Optional input modes that can be switched to.
     pub input_modes: InputModes,

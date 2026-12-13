@@ -600,7 +600,7 @@ impl Engine {
         self.pool.get_or_init(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(self.config.threads.max(1))
-                .thread_name(|i| format!("remozc-engine-{i}"))
+                .thread_name(|i| format!("kajiki-engine-{i}"))
                 .build()
                 .expect("failed to build rayon thread pool")
         })
@@ -3671,7 +3671,7 @@ mod tests {
     fn unique_temp_dir(name: &str) -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         std::env::temp_dir().join(format!(
-            "remozc-engine-{}-{name}-{}",
+            "kajiki-engine-{}-{name}-{}",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))
@@ -3880,7 +3880,7 @@ mod tests {
 
     #[test]
     fn history_reset_applies_once_and_clears_memory_and_file() {
-        let dir = std::env::temp_dir().join(format!("remozc-engine-reset-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kajiki-engine-reset-{}", std::process::id()));
         let path = dir.join("history.json");
         let config = EngineConfig {
             history_path: Some(path.clone()),
@@ -4018,7 +4018,7 @@ mod tests {
 
     #[test]
     fn history_persists() {
-        let dir = std::env::temp_dir().join(format!("remozc-engine-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kajiki-engine-test-{}", std::process::id()));
         let path = dir.join("history.json");
         let config = EngineConfig {
             history_path: Some(path.clone()),

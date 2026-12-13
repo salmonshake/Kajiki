@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetches the dictionary sources (pinned versions) and compiles
-# data/mozc/remozc.dic.
+# data/mozc/kajiki.dic.
 #
 #   scripts/build-dictionary.sh
 #
@@ -22,7 +22,7 @@ SUDACHI_CORE_SHA256=e9ac06222f0ce401a0fef9b129e61e93d59e3ff395a1b037f498962ee5b8
 
 MOZC_DIR=data/mozc/repo
 SUDACHI_DIR=data/sudachi/$SUDACHI_VERSION
-OUT=data/mozc/remozc.dic
+OUT=data/mozc/kajiki.dic
 
 # 1. Mozc's data at the pinned commit.
 if [ ! -d "$MOZC_DIR/.git" ]; then

@@ -1,7 +1,7 @@
-# ReMozc 設定ウインドウ 設計仕様書
+# Kajiki 設定ウインドウ 設計仕様書
 
 ## 概要
-ReMozc（日本語入力メソッド）に同梱する、macOS 14 以降向け SwiftUI 製の設定アプリです。日本語を毎日入力する Mac ユーザーが、入力メニューの「ReMozc の設定…」から開いて 1〜2 項目を素早く変更して閉じる用途を想定しています。macOS 純正「システム設定 › キーボード › 入力ソース › 日本語」と同等の項目を、SwiftUI 標準部品（`NavigationSplitView` と `Form(.grouped)`）で静かかつ分かりやすく構成し、変更はその場で即時保存・反映されます。
+Kajiki（日本語入力メソッド）に同梱する、macOS 14 以降向け SwiftUI 製の設定アプリです。日本語を毎日入力する Mac ユーザーが、入力メニューの「Kajiki の設定…」から開いて 1〜2 項目を素早く変更して閉じる用途を想定しています。macOS 純正「システム設定 › キーボード › 入力ソース › 日本語」と同等の項目を、SwiftUI 標準部品（`NavigationSplitView` と `Form(.grouped)`）で静かかつ分かりやすく構成し、変更はその場で即時保存・反映されます。
 
 ## 情報設計
 
@@ -16,7 +16,7 @@ ReMozc（日本語入力メソッド）に同梱する、macOS 14 以降向け S
 | 画面 ID | 画面名 | 種別 | 役割 | モックアップ |
 | :--- | :--- | :--- | :--- | :--- |
 | `settings-general` | 設定ウインドウ（一般） | メイン（初期画面） | 表示言語の設定 | [settings-general.html](mockups/settings-general.html) |
-| `settings-general-unregistered` | 設定ウインドウ（一般・入力ソース未追加時） | メイン状態差分 | ReMozc がシステム入力ソースに未追加のときの案内バナー表示 | [settings-general-unregistered.html](mockups/settings-general-unregistered.html) |
+| `settings-general-unregistered` | 設定ウインドウ（一般・入力ソース未追加時） | メイン状態差分 | Kajiki がシステム入力ソースに未追加のときの案内バナー表示 | [settings-general-unregistered.html](mockups/settings-general-unregistered.html) |
 | `settings-general-en` | 設定ウインドウ（一般・英語表示） | 英語版見本 | 表示言語を English にしたときの「一般」画面 | [settings-general-en.html](mockups/settings-general-en.html) |
 | `settings-input` | 設定ウインドウ（入力） | メイン | 文字・記号、入力モードの設定 | [settings-input.html](mockups/settings-input.html) |
 | `settings-input-en` | 設定ウインドウ（入力・英語表示） | 英語版見本 | 表示言語を English にしたときの「入力」画面 | [settings-input-en.html](mockups/settings-input-en.html) |
@@ -28,7 +28,7 @@ ReMozc（日本語入力メソッド）に同梱する、macOS 14 以降向け S
 
 ```mermaid
 flowchart LR
-  Menu["入力メニュー: ReMozc の設定…"] --> General["settings-general (一般)"]
+  Menu["入力メニュー: Kajiki の設定…"] --> General["settings-general (一般)"]
   General <-->|"サイドバー切替 (1クリック)"| Input["settings-input (入力)"]
   General <-->|"サイドバー切替 (1クリック)"| Prediction["settings-prediction (予測と候補)"]
   General <-->|"サイドバー切替 (1クリック)"| Dict["settings-dictionary (学習と辞書)"]
@@ -44,13 +44,13 @@ flowchart LR
 ## ユーザーフロー
 
 ### 1. 基本の設定変更（例: 句読点やスペース設定の変更）
-1. 入力メニューの「ReMozc の設定…」からウインドウを開く（初期表示は「入力」）。
+1. 入力メニューの「Kajiki の設定…」からウインドウを開く（初期表示は「入力」）。
 2. 必要に応じて左サイドバーで「予測と候補」「学習と辞書」を選ぶ。
 3. `Picker` / `Toggle` / `Stepper` を操作した瞬間に設定ファイルへ即時保存し、入力メソッド本体へ反映する（「適用」ボタンは設けない）。
 4. **迷いやすい点への対処**: 「適用」ボタンが無いため、ウインドウ右上に控えめな文言「変更は自動で保存されます」を常時表示し、閉じてよいことがすぐ分かるようにする。
 
-### 2. ReMozc が入力ソースに未追加のときの案内
-1. アプリ起動時（またはアクティブ化時）に `TISCopyInputSourceForProperties` 等で ReMozc の有効化状態を確認する。
+### 2. Kajiki が入力ソースに未追加のときの案内
+1. アプリ起動時（またはアクティブ化時）に `TISCopyInputSourceForProperties` 等で Kajiki の有効化状態を確認する。
 2. 未追加の場合、メインペイン最上部に警告バナーを表示し、「入力ソースを開く…」ボタンを提供する。
 3. **迷いやすい点への対処**: 未追加でも設定変更自体は可能とし、「ここでの設定変更はあらかじめ保存されます」と明記してユーザーが落胆しないようにする。
 
@@ -69,17 +69,17 @@ flowchart LR
 
 ### 全画面共通要素
 - **ウインドウサイズ**: デフォルト `720 × 520 pt`（最小 `640 × 440 pt`）。
-- **左サイドバー**: 幅 `196 pt`。アプリアイコン＋「ReMozc」タイトル、4 つのカテゴリ項目（「一般」「入力」「予測と候補」「学習と辞書」）。
+- **左サイドバー**: 幅 `196 pt`。アプリアイコン＋「Kajiki」タイトル、4 つのカテゴリ項目（「一般」「入力」「予測と候補」「学習と辞書」）。
   - 状態: 通常 / ホバー（`--color-surface` 背景）/ 選択中（`--color-primary` 背景＋`--color-on-primary` 文字）/ フォーカス（2px `--color-focus` 枠）。
 - **メインペインヘッダー**: 左に現在カテゴリ名（17px Semibold）、右に「変更は自動で保存されます」（11px `--color-text-muted`）。
 - **英語表示時のレイアウト耐性**: 英語ラベルは日本語より長くなるため、ラベル側（`.row-label-group`）を伸縮可能（`flex: 1 1 0%; min-width: 0`）とし、右側コントロール（`Picker` / `Toggle` / `Segmented`）を `flex-shrink: 0` で固定幅維持することで行崩れを防ぎます。チェックボックス群は折り返し（`flex-wrap: wrap`）を許可します。
 
 ### 0. 設定ウインドウ — 一般（`settings-general` / `settings-general-unregistered` / `settings-general-en`）
-- **構成**: `Form(.grouped)` に 1 セクション（「言語」）。ReMozc がシステム入力ソースに未追加の場合は、最上部に案内バナーを配置します。
+- **構成**: `Form(.grouped)` に 1 セクション（「言語」）。Kajiki がシステム入力ソースに未追加の場合は、最上部に案内バナーを配置します。
 - **表示言語の変更時挙動**: `Picker`（`システムに合わせる`（既定）／`日本語`／`English`）を変更した瞬間に設定ウインドウ自身の表示言語も即時切り替わります（再起動不要）。
 - **バナー（未追加時のみ）**:
-  - タイトル: 「ReMozc が入力ソースに追加されていません」
-  - 本文: 「システム設定 › キーボード › 入力ソース から ReMozc を追加すると日本語入力に使えます。ここでの設定変更はあらかじめ保存されます。」
+  - タイトル: 「Kajiki が入力ソースに追加されていません」
+  - 本文: 「システム設定 › キーボード › 入力ソース から Kajiki を追加すると日本語入力に使えます。ここでの設定変更はあらかじめ保存されます。」
   - ボタン: 「入力ソースを開く…」（`x-apple.systempreferences:com.apple.Keyboard-Settings.extension` を開く）
 
 | セクション | 項目名 | 部品 | 選択肢・範囲・既定値 | 補足文言（1行） | 第1段の状態 |
@@ -145,15 +145,15 @@ flowchart LR
 #### 共通・カテゴリ・ステータス
 | 種別 | 日本語 | English |
 | :--- | :--- | :--- |
-| ウインドウタイトル | ReMozc 設定 | ReMozc Settings |
+| ウインドウタイトル | Kajiki 設定 | Kajiki Settings |
 | カテゴリ 1 | 一般 | General |
 | カテゴリ 2 | 入力 | Input |
 | カテゴリ 3 | 予測と候補 | Predictions &amp; Candidates |
 | カテゴリ 4 | 学習と辞書 | Learning &amp; Dictionary |
 | 自動保存ステータス | 変更は自動で保存されます | Changes are saved automatically |
 | 準備中バッジ | 準備中 | Coming Soon |
-| 未追加バナータイトル | ReMozc が入力ソースに追加されていません | ReMozc is not added to Input Sources |
-| 未追加バナー本文 | システム設定 › キーボード › 入力ソース から ReMozc を追加すると日本語入力に使えます。ここでの設定変更はあらかじめ保存されます。 | Add ReMozc in System Settings › Keyboard › Input Sources to use Japanese input. Changes made here are saved in advance. |
+| 未追加バナータイトル | Kajiki が入力ソースに追加されていません | Kajiki is not added to Input Sources |
+| 未追加バナー本文 | システム設定 › キーボード › 入力ソース から Kajiki を追加すると日本語入力に使えます。ここでの設定変更はあらかじめ保存されます。 | Add Kajiki in System Settings › Keyboard › Input Sources to use Japanese input. Changes made here are saved in advance. |
 | 未追加バナーボタン | 入力ソースを開く… | Open Input Sources… |
 
 #### 一般（General）
@@ -317,7 +317,7 @@ flowchart LR
 ## 変更履歴
 - **2026-12-13 (`feedback-2.md` 対応)**:
   - サイドバー一番上に「一般」カテゴリを新設し、「表示言語」Picker（システムに合わせる／日本語／English）を追加。変更時は設定ウインドウの文言も即時切り替わる仕様を明記。
-  - ReMozc が入力ソースに未追加のときの案内バナーを「一般」画面（[settings-general-unregistered.html](mockups/settings-general-unregistered.html)）へ移動。
+  - Kajiki が入力ソースに未追加のときの案内バナーを「一般」画面（[settings-general-unregistered.html](mockups/settings-general-unregistered.html)）へ移動。
   - 英語版モックアップ 2 枚（[settings-general-en.html](mockups/settings-general-en.html)、[settings-input-en.html](mockups/settings-input-en.html)）を追加し、長い英語ラベルでも行崩れしないレイアウトを確認・反映。
   - `design.md` に全項目の日英対訳表（項目名・補足・選択肢）を追加。
 

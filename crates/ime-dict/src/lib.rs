@@ -1,4 +1,4 @@
-//! ReMozc binary dictionary: Mozc source parsers, builder, and mmap reader.
+//! Kajiki binary dictionary: Mozc source parsers, builder, and mmap reader.
 
 pub(crate) mod bits;
 pub mod boundary;

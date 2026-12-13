@@ -8,13 +8,13 @@ public enum SettingsCore {
     public static let userDictionaryTempFileName = "user_dictionary.json.tmp"
     public static let historyFileName = "history.json"
     /// The input method this settings app belongs to: the everyday build or
-    /// the development build ("ReMozc Dev"). `scripts/build-settings-app.sh`
+    /// the development build ("Kajiki Dev"). `scripts/build-settings-app.sh`
     /// writes both values into Info.plist; without them (the checks, a bare
     /// `swift run`) the everyday build's are used.
-    public static let inputMethodID = infoString("ReMozcInputMethodID", default: "dev.remozc.inputmethod.ReMozc") {
-        $0.hasPrefix("dev.remozc.inputmethod.ReMozc") && !$0.contains("/")
+    public static let inputMethodID = infoString("KajikiInputMethodID", default: "io.github.salmonshake.inputmethod.Kajiki") {
+        $0.hasPrefix("io.github.salmonshake.inputmethod.Kajiki") && !$0.contains("/")
     }
-    public static let dataName = infoString("ReMozcDataName", default: "ReMozc") {
+    public static let dataName = infoString("KajikiDataName", default: "Kajiki") {
         !$0.isEmpty && $0.count <= 64 && $0 != "." && $0 != ".."
             && !$0.contains("/") && !$0.contains(":") && !$0.contains("\0")
     }

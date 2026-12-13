@@ -1,6 +1,6 @@
 //! Scores the engine on Mozc's `evaluation.tsv` and reports latency.
 //!
-//! cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
+//! cargo run --release -p ime-core --example evaluate -- data/mozc/kajiki.dic \
 //!     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv [--verbose] \
 //!     [--dump <path>] [--baseline <path>] [--diff] [--losses-only]
 //!
@@ -411,7 +411,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "{:<22} {:>6} {:>12} {:>12} {:>10} {:>10}",
-        "command", "cases", "ReMozc", "Mozc OSS", "only ours", "only Mozc"
+        "command", "cases", "Kajiki", "Mozc OSS", "only ours", "only Mozc"
     );
     let mut all = Tally::default();
     for (kind, t) in &tallies {

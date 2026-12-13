@@ -1,4 +1,4 @@
-//! `ime-dictc`: compiles Mozc dictionary sources into a ReMozc binary dictionary.
+//! `ime-dictc`: compiles Mozc dictionary sources into a Kajiki binary dictionary.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use ime_dict::{Dictionary, DictionaryBuilder, RawEntry, RawSymbolEntry};
 use rayon::prelude::*;
 
 #[derive(Parser)]
-#[command(about = "Compile Mozc dictionary data into a ReMozc binary dictionary")]
+#[command(about = "Compile Mozc dictionary data into a Kajiki binary dictionary")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

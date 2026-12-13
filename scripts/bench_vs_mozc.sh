@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Compares ReMozc with the current Mozc OSS on the same conversion cases.
+# Compares Kajiki with the current Mozc OSS on the same conversion cases.
 #
-# Prerequisites (see README): Mozc checked out at data/mozc/repo, ReMozc's dictionary at
-# data/mozc/remozc.dic, and Mozc's runner built with
+# Prerequisites (see README): Mozc checked out at data/mozc/repo, Kajiki's dictionary at
+# data/mozc/kajiki.dic, and Mozc's runner built with
 #   (cd data/mozc/repo/src && bazelisk build -c opt --macos_minimum_os=12.0 \
 #      --host_macos_minimum_os=12.0 //converter:quality_regression_main \
 #      //data_manager/oss:mozc_dataset_for_oss)
@@ -39,12 +39,12 @@ measure() {
 echo -n "Mozc OSS: "
 measure "$MOZC_BIN" --test_files="$WORK/mozc_n.tsv" --data_file="$MOZC_DATA" \
   --data_type=oss --engine_type=desktop --output=/dev/null
-echo -n "ReMozc:   "
-measure "$OURS" data/mozc/remozc.dic "$WORK/ours_n.tsv"
+echo -n "Kajiki:   "
+measure "$OURS" data/mozc/kajiki.dic "$WORK/ours_n.tsv"
 
 echo
 echo "accuracy (one pass):"
 "$MOZC_BIN" --test_files="$WORK/mozc.tsv" --data_file="$MOZC_DATA" --data_type=oss \
   --engine_type=desktop --output="$WORK/mozc_out.tsv" 2>/dev/null
 echo "Mozc OSS: $(grep -c '^OK:' "$WORK/mozc_out.tsv") / $(wc -l < "$WORK/mozc_out.tsv") OK"
-"$OURS" data/mozc/remozc.dic "$EVAL" | grep -E '^all conversion'
+"$OURS" data/mozc/kajiki.dic "$EVAL" | grep -E '^all conversion'

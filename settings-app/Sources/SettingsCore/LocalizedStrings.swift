@@ -128,15 +128,15 @@ public enum LocalizedStrings {
     }
 
     public static let ja: [StringKey: String] = [
-        .windowTitle: "ReMozc 設定",
+        .windowTitle: "Kajiki 設定",
         .categoryGeneral: "一般",
         .categoryInput: "入力",
         .categoryPrediction: "予測と候補",
         .categoryDictionary: "学習と辞書",
         .autoSaveStatus: "変更は自動で保存されます",
         .comingSoonBadge: "準備中",
-        .unregisteredBannerTitle: "ReMozc が入力ソースに追加されていません",
-        .unregisteredBannerBody: "システム設定 › キーボード › 入力ソース から ReMozc を追加すると日本語入力に使えます。ここでの設定変更はあらかじめ保存されます。",
+        .unregisteredBannerTitle: "Kajiki が入力ソースに追加されていません",
+        .unregisteredBannerBody: "システム設定 › キーボード › 入力ソース から Kajiki を追加すると日本語入力に使えます。ここでの設定変更はあらかじめ保存されます。",
         .unregisteredBannerButton: "入力ソースを開く…",
 
         .generalSectionLanguage: "言語",
@@ -247,15 +247,15 @@ public enum LocalizedStrings {
     ]
 
     public static let en: [StringKey: String] = [
-        .windowTitle: "ReMozc Settings",
+        .windowTitle: "Kajiki Settings",
         .categoryGeneral: "General",
         .categoryInput: "Input",
         .categoryPrediction: "Predictions & Candidates",
         .categoryDictionary: "Learning & Dictionary",
         .autoSaveStatus: "Changes are saved automatically",
         .comingSoonBadge: "Coming Soon",
-        .unregisteredBannerTitle: "ReMozc is not added to Input Sources",
-        .unregisteredBannerBody: "Add ReMozc in System Settings › Keyboard › Input Sources to use Japanese input. Changes made here are saved in advance.",
+        .unregisteredBannerTitle: "Kajiki is not added to Input Sources",
+        .unregisteredBannerBody: "Add Kajiki in System Settings › Keyboard › Input Sources to use Japanese input. Changes made here are saved in advance.",
         .unregisteredBannerButton: "Open Input Sources…",
 
         .generalSectionLanguage: "Language",

@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Builds ReMozc.app (the input method) with the dictionary and signs it ad
+# Builds Kajiki.app (the input method) with the dictionary and signs it ad
 # hoc. Does not install; see scripts/install.sh.
 #
-#   scripts/bundle.sh            # -> target/dist/ReMozc.app (or $CARGO_TARGET_DIR/dist)
-#   scripts/bundle.sh --dev      # -> target/dist/ReMozc Dev.app: the development build,
+#   scripts/bundle.sh            # -> target/dist/Kajiki.app (or $CARGO_TARGET_DIR/dist)
+#   scripts/bundle.sh --dev      # -> target/dist/Kajiki Dev.app: the development build,
 #                                #    a separate input source with its own learning
 #                                #    history, settings, logs and keychain key
 #
-# Needs data/mozc/remozc.dic (see README).
+# Needs data/mozc/kajiki.dic (see README).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET=${CARGO_TARGET_DIR:-target}
-DIC=${REMOZC_DIC:-data/mozc/remozc.dic}
+DIC=${KAJIKI_DIC:-data/mozc/kajiki.dic}
 if [ "${1:-}" = "--dev" ]; then
-  NAME="ReMozc Dev"
-  BUNDLE_ID=dev.remozc.inputmethod.ReMozcDev
+  NAME="Kajiki Dev"
+  BUNDLE_ID=io.github.salmonshake.inputmethod.KajikiDev
   SETTINGS_FLAG=--dev
 else
-  NAME="ReMozc"
-  BUNDLE_ID=dev.remozc.inputmethod.ReMozc
+  NAME="Kajiki"
+  BUNDLE_ID=io.github.salmonshake.inputmethod.Kajiki
   SETTINGS_FLAG=
 fi
 APP="$TARGET/dist/$NAME.app"
@@ -32,7 +32,7 @@ cargo build --release -p ime-bridge
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$TARGET/release/ime-bridge" "$APP/Contents/MacOS/"
-cp "$DIC" "$APP/Contents/Resources/remozc.dic"
+cp "$DIC" "$APP/Contents/Resources/kajiki.dic"
 # The dictionary carries statistics from Tatoeba (CC-BY 2.0 FR) and Wikipedia
 # (CC BY-SA 4.0): ship the attribution.
 cp data/tuning/ATTRIBUTION.md "$APP/Contents/Resources/ATTRIBUTION.md"
@@ -46,10 +46,10 @@ swift scripts/make-icon.swift "$APP/Contents/Resources/full_katakana.tiff" "ア"
 swift scripts/make-icon.swift "$APP/Contents/Resources/half_katakana.tiff" "ｱ"
 swift scripts/make-icon.swift "$APP/Contents/Resources/full_ascii.tiff" "Ａ"
 swift scripts/make-icon.swift "$APP/Contents/Resources/direct.tiff" "A"
-# The settings application, opened from the input menu ("ReMozc の設定…").
+# The settings application, opened from the input menu ("Kajiki の設定…").
 scripts/build-settings-app.sh $SETTINGS_FLAG
 # Same file name in both builds (the input method opens it by this name).
-cp -R "$TARGET/dist/$NAME 設定.app" "$APP/Contents/Resources/ReMozc 設定.app"
+cp -R "$TARGET/dist/$NAME 設定.app" "$APP/Contents/Resources/Kajiki 設定.app"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -61,7 +61,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleName</key><string>$NAME</string>
   <key>CFBundleDisplayName</key><string>$NAME</string>
-  <key>ReMozcDataName</key><string>$NAME</string>
+  <key>KajikiDataName</key><string>$NAME</string>
   <key>CFBundleExecutable</key><string>ime-bridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -71,7 +71,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>InputMethodConnectionName</key><string>${BUNDLE_ID}_Connection</string>
-  <key>InputMethodServerControllerClass</key><string>ReMozcInputController</string>
+  <key>InputMethodServerControllerClass</key><string>KajikiInputController</string>
   <key>TISIntendedLanguage</key><string>ja</string>
   <key>tsInputMethodIconFileKey</key><string>icon.tiff</string>
   <key>tsInputMethodCharacterRepertoireKey</key>

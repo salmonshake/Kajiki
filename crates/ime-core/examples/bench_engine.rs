@@ -119,7 +119,7 @@ impl TempHistory {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "remozc-bench-engine-{}-{nanos}.json",
+            "kajiki-bench-engine-{}-{nanos}.json",
             std::process::id()
         ));
         Self { path }

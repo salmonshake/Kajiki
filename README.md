@@ -1,13 +1,21 @@
-# ReMozc
+# Kajiki
 
 [日本語](README.ja.md)
 
-A Japanese input method for macOS, written in Rust. It is built on the
-dictionary data of [Mozc](https://github.com/google/mozc) (the open-source
-core of Google Japanese Input), with a new conversion engine, user interface
-and macOS integration.
+A Japanese input method for macOS, written in Rust, with speed as its main
+goal.
 
-ReMozc is an independent personal project and is not affiliated with or
+Kajiki was inspired by [Mozc](https://github.com/google/mozc), the
+open-source core of Google Japanese Input, and is built on it: the system
+dictionary, the parts of speech and connection costs, the segmentation rules,
+the emoji and symbol data, the typing model and the regression test set all
+come from Mozc. The conversion engine, the dictionary format, the user
+interface and the macOS integration are new, written from scratch in Rust.
+
+The name: Mozc is read *mozuku*, a seaweed. Kajiki (カジキ) is the sailfish,
+said to be the fastest fish in the sea. (It was called ReMozc before 0.2.0.)
+
+Kajiki is an independent personal project and is not affiliated with or
 endorsed by Google.
 
 ## Features
@@ -22,23 +30,49 @@ endorsed by Google.
 - Romaji typo correction that knows which keys are next to each other
 - Emoji, symbols and emoticons as candidates
 - User dictionary, list or grid candidate window, Japanese or English UI
-- A settings app (ReMozc 設定)
+- A settings app (Kajiki 設定)
 
-On Mozc's own regression set and on held-out Tatoeba sentences, ReMozc
-converts more sentences correctly than the current Mozc OSS engine, about
-5–6 times faster and with less memory. Details (in Japanese):
+## Compared with Mozc
+
+Both engines convert the same readings (whole-sentence first candidate, no
+learning), Mozc OSS built from source with `-c opt`, on Apple Silicon.
+Reproduce with `scripts/compare_mozc.py`; the full report (in Japanese) is
 [docs/mozc-comparison.md](docs/mozc-comparison.md).
+
+| Sentences converted correctly | Mozc OSS | Kajiki |
+|---|---:|---:|
+| Mozc's regression set (614, Mozc's own pass rule) | 76.2% | **81.8%** |
+| Long sentences (60, 38 chars on average) | 73.3% | **85.0%** |
+| Everyday sentences (100) | 75.0% | **91.0%** |
+| Tatoeba test (500, never used for tuning) | 66.2% | **74.0%** |
+| Recent words and names (25) | 18 | **21** |
+
+| Speed and size | Mozc OSS | Kajiki |
+|---|---:|---:|
+| One conversion, long sentence | 1.73 ms | **0.27 ms** |
+| One conversion, Tatoeba sentence | 777 µs | **145 µs** |
+| Instructions per conversion | 7.5–10.5× more | — |
+| Peak resident memory | 36.5 MB | **22.8 MB** |
+| Start and convert one word | 11.2 ms | **5.6 ms** |
+| Dictionary / data file | 18.9 MB | **15.0 MB** |
+
+Read the accuracy numbers with care: the long, everyday and regression sets
+were looked at while developing Kajiki, and Kajiki's costs were tuned on
+other Tatoeba sentences, so its spelling preferences lean toward Tatoeba's.
+This compares the conversion engines only, not the whole input method
+experience (Google Japanese Input, Mozc's commercial sibling, was not
+measured).
 
 ## Privacy
 
-- ReMozc never uses the network.
+- Kajiki never uses the network.
 - What it learns stays on your Mac, in
-  `~/Library/Application Support/ReMozc/`, encrypted (AES-256 with HMAC-SHA256)
+  `~/Library/Application Support/Kajiki/`, encrypted (AES-256 with HMAC-SHA256)
   with a key kept in your login keychain.
 - Text that looks secret is never learned: runs of 4 or more digits (card
   numbers, PINs, phone numbers), e-mail addresses, URLs and password-like
   strings. Secret Mode (in the input menu) stops learning altogether.
-- Logs (`~/Library/Logs/ReMozc/`) never contain what you type.
+- Logs (`~/Library/Logs/Kajiki/`) never contain what you type.
 
 ## Requirements
 
@@ -50,51 +84,51 @@ converts more sentences correctly than the current Mozc OSS engine, about
 ## Build and install
 
 ```sh
-git clone https://github.com/salmonshake/ReMozc.git
-cd ReMozc
+git clone https://github.com/salmonshake/Kajiki.git
+cd Kajiki
 
 # 1. Fetch the dictionary sources (pinned versions, about 220 MB) and compile
-#    data/mozc/remozc.dic
+#    data/mozc/kajiki.dic
 scripts/build-dictionary.sh
 
-# 2. Build ReMozc.app (the input method, with the settings app inside)
+# 2. Build Kajiki.app (the input method, with the settings app inside)
 scripts/bundle.sh
 
 # 3. Install it into ~/Library/Input Methods
 scripts/install.sh
 ```
 
-Then quit System Settings (⌘Q) if it is open, open it again, and add ReMozc
+Then quit System Settings (⌘Q) if it is open, open it again, and add Kajiki
 under Keyboard → Input Sources → Edit… → + → Japanese. macOS only lets you
 add input sources there.
 
 The app is signed ad hoc, which is enough for a build made on your own Mac.
 Each rebuilt version is a new binary to macOS, so after an update macOS asks
-once whether ReMozc may use its key in the keychain: choose “Always Allow”.
-(If you refuse, ReMozc still works but does not save what it learns in that
+once whether Kajiki may use its key in the keychain: choose “Always Allow”.
+(If you refuse, Kajiki still works but does not save what it learns in that
 session; nothing is lost.)
 
-To update, pull and run the three steps again. To remove ReMozc:
+To update, pull and run the three steps again. To remove Kajiki:
 
 ```sh
 scripts/install.sh --remove
 ```
 
 and remove it from Input Sources in System Settings. Your learning history
-stays in `~/Library/Application Support/ReMozc/` until you delete it (or use
+stays in `~/Library/Application Support/Kajiki/` until you delete it (or use
 “Reset learning data” in the settings app).
 
 ## Development
 
 ```sh
 cargo test --workspace     # uses the small test dictionary in data/test
-cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouhaiitenkidesu
-cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
+cargo run --release -p ime-core --example convert -- data/mozc/kajiki.dic kyouhaiitenkidesu
+cargo run --release -p ime-core --example evaluate -- data/mozc/kajiki.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
 ```
 
-To try changes without touching the ReMozc you use every day, build and
-install the development build. It is a separate input source, “ReMozc Dev”,
+To try changes without touching the Kajiki you use every day, build and
+install the development build. It is a separate input source, “Kajiki Dev”,
 with its own learning history, settings, logs and keychain key:
 
 ```sh
@@ -108,20 +142,30 @@ scripts/install.sh --dev           # scripts/install.sh --dev --remove to remove
 | `crates/ime-dictc` | dictionary compiler |
 | `crates/ime-core` | romaji to kana, lattice, Viterbi and N-best search, segmentation, rewriters, learning |
 | `crates/ime-session` | the input state machine (composing, converting, segments, candidates, modes) |
-| `crates/ime-bridge` | the InputMethodKit server (ReMozc.app) and the candidate panels |
+| `crates/ime-bridge` | the InputMethodKit server (Kajiki.app) and the candidate panels |
 | `settings-app` | the SwiftUI settings app |
 
 The design notes are in [docs/design.md](docs/design.md) (Japanese).
 Comparing with Mozc OSS needs Mozc's own build (see
 `scripts/compare_mozc.py`).
 
+## Acknowledgements
+
+Kajiki would not exist without Mozc. Many thanks to the Mozc developers at
+Google and to everyone who has contributed to Mozc and its dictionary for
+releasing their work as open source.
+
+Thanks also to Works Applications for SudachiDict, to the UniDic and
+NEologd projects, to the Tatoeba contributors and to the Wikipedia
+contributors, whose data the dictionary is built from.
+
 ## License
 
 The code is under the [BSD 3-Clause License](LICENSE).
 
-The dictionary `remozc.dic` is compiled from third-party data, and the app
+The dictionary `kajiki.dic` is compiled from third-party data, and the app
 carries their notices (`licenses/`, copied into
-`ReMozc.app/Contents/Resources/Licenses`):
+`Kajiki.app/Contents/Resources/Licenses`):
 
 - Mozc OSS dictionary data: BSD 3-Clause and the terms in Mozc's LICENSE
   (not included in this repository; fetched by `scripts/build-dictionary.sh`)

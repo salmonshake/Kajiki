@@ -11,7 +11,7 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
 
 func makeTempDir(_ name: String) -> URL {
     let url = FileManager.default.temporaryDirectory
-        .appendingPathComponent("remozc-settings-check-\(name)-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("kajiki-settings-check-\(name)-\(UUID().uuidString)", isDirectory: true)
     try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
 }
@@ -347,13 +347,13 @@ do {
 
 // Without Info.plist keys the everyday build's folder and notification are used.
 do {
-    expect(SettingsCore.dataName == "ReMozc", "default data folder name")
-    expect(SettingsCore.inputMethodID == "dev.remozc.inputmethod.ReMozc", "default input method id")
+    expect(SettingsCore.dataName == "Kajiki", "default data folder name")
+    expect(SettingsCore.inputMethodID == "io.github.salmonshake.inputmethod.Kajiki", "default input method id")
     expect(
-        SettingsCore.settingsChangedNotification.rawValue == "dev.remozc.inputmethod.ReMozc.SettingsChanged",
+        SettingsCore.settingsChangedNotification.rawValue == "io.github.salmonshake.inputmethod.Kajiki.SettingsChanged",
         "default notification name"
     )
-    expect(SettingsCore.defaultDirectoryURL().lastPathComponent == "ReMozc", "default directory")
+    expect(SettingsCore.defaultDirectoryURL().lastPathComponent == "Kajiki", "default directory")
 }
 
 print("SettingsCoreCheck: all 15 check groups passed")

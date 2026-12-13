@@ -7,8 +7,8 @@
 //! and Security come with macOS: no extra crates.
 //!
 //! The keychain item trusts the binary that created it. With ad-hoc signing a
-//! rebuilt ReMozc is a different binary, so macOS asks once after each update
-//! whether ReMozc may use the key.
+//! rebuilt Kajiki is a different binary, so macOS asks once after each update
+//! whether Kajiki may use the key.
 
 use std::ffi::c_void;
 use std::io;
@@ -206,7 +206,7 @@ fn copy_key(service: &str) -> Result<[u8; KEY_LEN], OSStatus> {
 fn add_key(service: &str, key: &[u8; KEY_LEN]) -> OSStatus {
     let service = cf_string(service);
     let account = cf_string(ACCOUNT);
-    // Shown in Keychain Access, e.g. "ReMozc learning history key".
+    // Shown in Keychain Access, e.g. "Kajiki learning history key".
     let label = cf_string(&format!(
         "{} learning history key",
         crate::variant::current().data_name
@@ -242,8 +242,34 @@ fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 /// be used (refused, locked keychain, damaged item); the existing key is never
 /// replaced then, so the history stays readable later.
 pub fn keychain_cipher() -> Result<KeychainCipher, OSStatus> {
+    let variant = crate::variant::current();
     // `<bundle id>.history-key`: the development build has its own key.
-    keychain_cipher_for(&crate::variant::current().history_key_service())
+    let service = variant.history_key_service();
+    if variant.is_everyday() {
+        // The history was encrypted with ReMozc's key before the rename: when
+        // Kajiki has no key yet, take that one over (same bytes, new item).
+        // If ReMozc's key exists but cannot be read now (refused, locked), stop
+        // here rather than make a new key that could not open the history.
+        match copy_key(&service) {
+            Err(ERR_SEC_ITEM_NOT_FOUND) => {
+                match copy_key(crate::variant::LEGACY_HISTORY_KEY_SERVICE) {
+                    Ok(key) => {
+                        return match add_key(&service, &key) {
+                            ERR_SEC_SUCCESS | ERR_SEC_DUPLICATE_ITEM => {
+                                keychain_cipher_for(&service)
+                            }
+                            status => Err(status),
+                        };
+                    }
+                    Err(ERR_SEC_ITEM_NOT_FOUND) => {}
+                    Err(status) => return Err(status),
+                }
+            }
+            Ok(key) => return Ok(KeychainCipher { key }),
+            Err(status) => return Err(status),
+        }
+    }
+    keychain_cipher_for(&service)
 }
 
 fn keychain_cipher_for(service: &str) -> Result<KeychainCipher, OSStatus> {
@@ -472,7 +498,7 @@ mod tests {
     #[test]
     #[ignore]
     fn keychain_round_trip() {
-        const TEST_SERVICE: &str = "dev.remozc.inputmethod.ReMozc.test-key";
+        const TEST_SERVICE: &str = "io.github.salmonshake.inputmethod.Kajiki.test-key";
         let _ = delete_item(TEST_SERVICE);
         let first = keychain_cipher_for(TEST_SERVICE);
         let second = keychain_cipher_for(TEST_SERVICE);

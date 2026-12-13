@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Installs the ReMozc.app built by scripts/bundle.sh into ~/Library/Input Methods
+# Installs the Kajiki.app built by scripts/bundle.sh into ~/Library/Input Methods
 # and registers it, so it appears under System Settings > Keyboard > Input
 # Sources (add it there yourself). Run again to update; the old process is
 # stopped and macOS starts the new one on the next key.
 #
-#   scripts/install.sh                  # install ReMozc (the everyday build)
+#   scripts/install.sh                  # install Kajiki (the everyday build)
 #   scripts/install.sh --remove         # stop and remove it
-#   scripts/install.sh --dev [--remove] # the same for ReMozc Dev (scripts/bundle.sh --dev)
+#   scripts/install.sh --dev [--remove] # the same for Kajiki Dev (scripts/bundle.sh --dev)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NAME="ReMozc"
+NAME="Kajiki"
 if [ "${1:-}" = "--dev" ]; then
-  NAME="ReMozc Dev"
+  NAME="Kajiki Dev"
   shift
 fi
 APP="${CARGO_TARGET_DIR:-target}/dist/$NAME.app"
@@ -29,7 +29,7 @@ if [ "${1:-}" = "--remove" ]; then
   exit 0
 fi
 
-[ -d "$APP" ] || { echo "build it first: scripts/bundle.sh$([ "$NAME" = "ReMozc" ] || echo ' --dev')" >&2; exit 1; }
+[ -d "$APP" ] || { echo "build it first: scripts/bundle.sh$([ "$NAME" = "Kajiki" ] || echo ' --dev')" >&2; exit 1; }
 mkdir -p "$HOME/Library/Input Methods"
 rm -rf "$DEST"
 cp -R "$APP" "$DEST"

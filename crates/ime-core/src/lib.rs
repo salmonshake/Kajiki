@@ -1,4 +1,4 @@
-//! ReMozc conversion engine.
+//! Kajiki conversion engine.
 //!
 //! Pipeline: romaji → kana ([`romaji`]) → lattice ([`lattice`], built in parallel) →
 //! Viterbi / A* N-best ([`viterbi`]) → bunsetsu segments and rewriters ([`rewriter`]),

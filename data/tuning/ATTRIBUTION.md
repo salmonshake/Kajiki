@@ -8,7 +8,7 @@ The statistical tuning tables in this directory (`word_deltas.tsv`, `conn_deltas
   - `jpn_transcriptions.tsv.bz2` (snapshot 2026-12-05, ~4.3 MB)
 - **License**: **CC-BY 2.0 FR** ([Creative Commons Attribution 2.0 France](https://creativecommons.org/licenses/by/2.0/fr/))
   - Attribution required when distributing dictionaries compiled with these tables.
-  - No ShareAlike (SA) restriction; compatible with ReMozc's BSD-3-Clause license.
+  - No ShareAlike (SA) restriction; compatible with Kajiki's BSD-3-Clause license.
 
 ## Wikipedia Japanese (`jawiki`)
 
@@ -20,7 +20,7 @@ The statistical tuning tables in this directory (`word_deltas.tsv`, `conn_deltas
 - **License scope**:
   - `lex_bigrams.tsv` contains Wikipedia-derived data and is distributed under CC BY-SA 4.0 (attribution and share-alike). `word_deltas.tsv` and `conn_deltas.tsv` are trained on Tatoeba only.
   - Binary dictionaries built with `lex_bigrams.tsv` incorporate Wikipedia-derived data and must be distributed with the same CC BY-SA 4.0 attribution and share-alike terms.
-  - ReMozc's source code itself remains licensed under BSD-3-Clause.
+  - Kajiki's source code itself remains licensed under BSD-3-Clause.
   - Article text is not included in this repository; only the derived statistics are stored.
 
 ## Data Split & Leakage Prevention
@@ -38,21 +38,21 @@ The statistical tuning tables in this directory (`word_deltas.tsv`, `conn_deltas
 
 ## Reproducing the Tuned Dictionary
 
-1. Build baseline dictionary (`remozc-base.dic`) from Mozc OSS `dictionary_oss`.
+1. Build baseline dictionary (`kajiki-base.dic`) from Mozc OSS `dictionary_oss`.
 2. Train word & connection cost deltas (`word_deltas.tsv`, `conn_deltas.tsv`):
    ```bash
    cargo run --release -p ime-core --example train_costs -- \
-     remozc-base.dic train.tsv \
+     kajiki-base.dic train.tsv \
      --out-word data/tuning/word_deltas.tsv \
      --out-conn data/tuning/conn_deltas.tsv \
      --epochs 3 --step-cap 40 --conn-step-cap 15 --margin 250 \
      --max-word-delta 700 --max-conn-delta 250 \
      --min-updates 10 --min-abs-delta 60 --l2-decay 0.90
    ```
-3. Build intermediate cost-tuned dictionary (`remozc-step3.dic`) and extract content-word stem bigrams (`lex_bigrams.tsv`):
+3. Build intermediate cost-tuned dictionary (`kajiki-step3.dic`) and extract content-word stem bigrams (`lex_bigrams.tsv`):
    ```bash
    cargo run --release -p ime-core --example extract_lex_bigrams -- \
-     remozc-step3.dic train.tsv \
+     kajiki-step3.dic train.tsv \
      --out data/tuning/lex_bigrams.tsv \
      --min-count 2 --min-pmi 1.0 --k0 3.0 \
      --pmi-scale 300 --max-bonus 1600 --max-entries 39000
@@ -64,7 +64,7 @@ The statistical tuning tables in this directory (`word_deltas.tsv`, `conn_deltas
      --cost-deltas data/tuning/word_deltas.tsv \
      --conn-deltas data/tuning/conn_deltas.tsv \
      --lex-bigrams data/tuning/lex_bigrams.tsv \
-     -o data/remozc-tuned.dic
+     -o data/kajiki-tuned.dic
    ```
 
 ### Reproducing with Wikipedia (`jawiki`) data (current tables)
@@ -76,13 +76,13 @@ preferences; Wikipedia contributes only to the content-word pair table (LEXB).
 1. Build the untuned base dictionary:
    ```bash
    cargo run --release -p ime-dictc -- build \
-     --mozc-dir <mozc>/src/data/dictionary_oss -o remozc-base.dic
+     --mozc-dir <mozc>/src/data/dictionary_oss -o kajiki-base.dic
    ```
 2. Clean all 15 CirrusSearch shards, assign readings, split dev by article title, and
    exclude every evaluation set (7.42 M training sentences, 2,000 dev sentences):
    ```bash
    cargo run --release -p ime-core --example prepare_wikipedia -- \
-     remozc-base.dic jawiki_content-20261206-000*.json.bz2 \
+     kajiki-base.dic jawiki_content-20261206-000*.json.bz2 \
      --out-train wiki_train.tsv --out-dev wiki_dev.tsv \
      --exclude <mozc>/src/data/dictionary_oss/evaluation.tsv \
      --exclude data/eval/everyday_modern.tsv --exclude data/eval/long_sentences.tsv \
@@ -92,20 +92,20 @@ preferences; Wikipedia contributes only to the content-word pair table (LEXB).
 3. Train word & connection cost deltas on Tatoeba only:
    ```bash
    cargo run --release -p ime-core --example train_costs -- \
-     remozc-base.dic train.tsv \
+     kajiki-base.dic train.tsv \
      --out-word data/tuning/word_deltas.tsv --out-conn data/tuning/conn_deltas.tsv \
      --epochs 3 --step-cap 40 --conn-step-cap 15 --margin 250 \
      --max-word-delta 700 --max-conn-delta 250 \
      --min-updates 10 --min-abs-delta 60 --l2-decay 0.90 --batch-size 512
    ```
-4. Build the cost-tuned dictionary without LEXB (`remozc-step3.dic`) and extract the
+4. Build the cost-tuned dictionary without LEXB (`kajiki-step3.dic`) and extract the
    pair table from Tatoeba (weight 8) and Wikipedia (weight 1), leaving out
    noun + する pairs:
    ```bash
    cargo run --release -p ime-dictc -- build --mozc-dir <mozc>/src/data/dictionary_oss \
      --cost-deltas data/tuning/word_deltas.tsv --conn-deltas data/tuning/conn_deltas.tsv \
-     -o remozc-step3.dic
-   cargo run --release -p ime-core --example extract_lex_bigrams -- remozc-step3.dic \
+     -o kajiki-step3.dic
+   cargo run --release -p ime-core --example extract_lex_bigrams -- kajiki-step3.dic \
      --input train.tsv:8 --input wiki_train.tsv:1.0 --out data/tuning/lex_bigrams.tsv \
      --min-count 2 --min-pmi 1.0 --k0 3.0 --pmi-scale 450 --max-bonus 2400 \
      --max-entries 629000 --skip-suru

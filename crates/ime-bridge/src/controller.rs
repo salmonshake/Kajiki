@@ -119,7 +119,7 @@ pub struct Ivars {
 
 define_class!(
     #[unsafe(super(IMKInputController))]
-    #[name = "ReMozcInputController"]
+    #[name = "KajikiInputController"]
     #[ivars = Ivars]
     pub struct Controller;
 
@@ -198,7 +198,7 @@ define_class!(
 
         /// IMK calls this with the input mode's name (`com.apple.inputmethod.*`,
         /// the keys of `tsInputModeListKey` in Info.plist) when the user picks
-        /// one of ReMozc's input sources: from the menu, with fn, or with the
+        /// one of Kajiki's input sources: from the menu, with fn, or with the
         /// Ctrl+Shift shortcuts. Like Mozc, the tag is not checked.
         #[unsafe(method(setValue:forTag:client:))]
         fn set_value_for_tag_client(
@@ -476,7 +476,7 @@ impl Controller {
     }
 
     /// Writes a response to the client and panel. A mode change made inside
-    /// ReMozc (Eisu / Kana keys) also selects the matching input source, so
+    /// Kajiki (Eisu / Kana keys) also selects the matching input source, so
     /// the menu bar and fn follow it (Mozc's switchDisplayMode).
     fn apply(&self, response: &Response, client: &AnyObject) {
         self.apply_inner(response, client, true);
@@ -586,7 +586,7 @@ impl Controller {
     }
 }
 
-/// Apple's standard input mode names, used as the keys of ReMozc's
+/// Apple's standard input mode names, used as the keys of Kajiki's
 /// `tsInputModeListKey` (scripts/bundle.sh), as Mozc does.
 const MODE_HIRAGANA: &str = "com.apple.inputmethod.Japanese";
 const MODE_KATAKANA: &str = "com.apple.inputmethod.Japanese.Katakana";
@@ -628,8 +628,8 @@ fn secret_mode_menu_title(locale: Locale) -> &'static str {
 /// Title of the input menu item that opens the settings application.
 fn settings_menu_title(locale: Locale) -> &'static str {
     match locale {
-        Locale::Ja => "ReMozc の設定…",
-        Locale::En => "ReMozc Settings…",
+        Locale::Ja => "Kajiki の設定…",
+        Locale::En => "Kajiki Settings…",
     }
 }
 
@@ -764,8 +764,8 @@ mod tests {
 
     #[test]
     fn settings_menu_title_is_localized() {
-        assert_eq!(settings_menu_title(Locale::Ja), "ReMozc の設定…");
-        assert_eq!(settings_menu_title(Locale::En), "ReMozc Settings…");
+        assert_eq!(settings_menu_title(Locale::Ja), "Kajiki の設定…");
+        assert_eq!(settings_menu_title(Locale::En), "Kajiki Settings…");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# ReMozc 設計方針（仮名）
+# Kajiki 設計方針（旧名 ReMozc）
 
 macOS (Apple Silicon) 向け日本語 IME。Mozc の OSS 辞書データを使い、変換エンジン・UI・OS 統合は Rust で新しく設計する。
 LLM／AI 推論は使わない。
@@ -6,7 +6,7 @@ LLM／AI 推論は使わない。
 ## 1. 全体アーキテクチャ（1 プロセス）
 
 ```
-┌──────────────── ReMozc.app（~/Library/Input Methods/） ────────────────┐
+┌──────────────── Kajiki.app（~/Library/Input Methods/） ────────────────┐
 │  ime-bridge（実行ファイル, objc2）                                      │
 │   ├ NSApplication + IMKServer + IMKInputController サブクラス           │
 │   ├ キー → ime-session（状態機械）→ ime-core Engine（mmap した辞書）     │
@@ -26,13 +26,13 @@ LLM／AI 推論は使わない。
 | クレート | 種別 | 役割 | フェーズ |
 |---|---|---|---|
 | `crates/ime-dict` | lib | バイナリ辞書の形式定義・Mozc ソースのパース・ビルダ・mmap リーダ | 1 |
-| `crates/ime-dictc` | bin | 辞書コンパイラ CLI（Mozc の `data/dictionary_oss` → `remozc.dic`） | 1 |
+| `crates/ime-dictc` | bin | 辞書コンパイラ CLI（Mozc の `data/dictionary_oss` → `kajiki.dic`） | 1 |
 | `crates/ime-core` | lib | ローマ字→かな、ラティス、Viterbi＋N-best、文節化、リライタ、学習、Engine | 1 |
 | `crates/ime-session` | lib | 入力の状態機械（入力中・変換中・文節・候補選択）。macOS 非依存 | 3 |
 | `crates/ime-bridge` | bin | objc2 による IMKServer / IMKInputController と、候補・予測・HUD の NSPanel（`ui/`） | 3 |
 | `scripts/bundle.sh` | script | `.app` バンドル生成・ad-hoc 署名（インストールは別手順） | 3 |
 
-## 3. バイナリ辞書 `remozc.dic`（ime-dict）
+## 3. バイナリ辞書 `kajiki.dic`（ime-dict）
 
 1 ファイルを mmap し、セクションごとにゼロコピーで読む。数値はすべてリトルエンディアン。
 
@@ -90,7 +90,7 @@ Sections:
 - **コスト**: `word_cost + connection(prev.rid, lid)` の総和が最小の経路を選ぶ。学習履歴はラティスのコストに入れない（下の「学習」）。
 - **N-best**: 前向き Viterbi で各ノードから BOS までの最小コストを求め、EOS 側からの A*（優先度付きキュー）で上位 k 経路を厳密な順序で列挙する。
 - **文節**: 付属語（助詞・助動詞・非自立・接尾）は直前の文節に付き、接頭詞は直後に付く。それ以外の自立語は新しい文節を始める。
-- **学習**: 確定した（読み, 表層）と文節の組を、頻度と最終使用時刻つきで保存する（JSON、`~/Library/Application Support/ReMozc/`）。次回から、同じ読みの文・文節の候補順に反映する（学習した候補を先頭へ）。
+- **学習**: 確定した（読み, 表層）と文節の組を、頻度と最終使用時刻つきで保存する（JSON、`~/Library/Application Support/Kajiki/`）。次回から、同じ読みの文・文節の候補順に反映する（学習した候補を先頭へ）。
   ラティスの単語コストには入れない。以前は学習した語に -1000〜-4000 を足していたが、「し」「来（き）」「語（ご）」のような短い語まで強くなり、
   別の文の区切りを壊した（「勉強しました」を確定すると「せつぞくしとか → 接続しとか」）。Tatoeba 3,000 文を確定した想定で、長文 51/60 → 0/60。
   同音語の中だけで先頭にする形、品詞が同じ同音語に限る形、文節の内容語を一致させて広げる形も試したが、どれも学習していない文の精度を下げた
@@ -131,13 +131,13 @@ Sections:
 - **ime-bridge**（bin、objc2）: `IMKInputController` を `define_class!` でサブクラス化し、`initWithServer:delegate:client:` で状態を初期化、`handleEvent:client:` でキーを受ける。
   クライアント（`IMKTextInput`）の `insertText:replacementRange:`・`setMarkedText:selectionRange:replacementRange:`・`attributesForCharacterIndex:lineHeightRectangle:` は `msg_send!` で呼ぶ（objc2-input-method-kit にバインディングがない）。
   IMK の候補ウィンドウ（`IMKCandidates`）は使わない。
-- **バンドル**: `ReMozc.app/Contents/MacOS/ime-bridge`、`Contents/Resources/remozc.dic`（と表示名の `*.lproj/InfoPlist.strings`）。Info.plist に
+- **バンドル**: `Kajiki.app/Contents/MacOS/ime-bridge`、`Contents/Resources/kajiki.dic`（と表示名の `*.lproj/InfoPlist.strings`）。Info.plist に
   `InputMethodConnectionName`・`InputMethodServerControllerClass`・`ComponentInputModeDict`（`tsInputModeListKey`）・`LSBackgroundOnly`・`TISIntendedLanguage`。
   バンドル ID には `.inputmethod.` を含める。ad-hoc 署名して `~/Library/Input Methods/` に置き、システム設定の「入力ソース」で追加する。
 
 ### インストールでつまずいた点（2026-12-11、実機）
 
-- **入力ソースの一覧に出ない（1）**: ビルド用フォルダの `ReMozc.app`（同じバンドル ID）が LaunchServices に登録されていると、
+- **入力ソースの一覧に出ない（1）**: ビルド用フォルダの `Kajiki.app`（同じバンドル ID）が LaunchServices に登録されていると、
   `~/Library/Input Methods` のほうが一覧に出ない。`install.sh` は、ビルド用のコピーの登録を外し（`lsregister -u`）、
   インストール先を登録する（`lsregister -f`）。
 - **入力ソースの一覧に出ない（2）**: システム設定の「キーボード」画面は、入れた入力ソースの一覧を
@@ -171,7 +171,7 @@ Sections:
 
 ## 7a. Tatoeba の統計による補正（2026-12-12）
 
-普段使いの長めの文では ReMozc と Mozc の出力が完全に同じで、外れ（雨が古そう、機能友達、お昼ゴハン、温かい格好）は Mozc OSS の辞書と連接コストの限界だった。
+普段使いの長めの文では Kajiki と Mozc の出力が完全に同じで、外れ（雨が古そう、機能友達、お昼ゴハン、温かい格好）は Mozc OSS の辞書と連接コストの限界だった。
 Gemini 4 Neon High がユーザーと方針を決めて、次を作った（指揮役が検証して取り込み）。
 
 - **辞書を作るときのコストの補正**: Tatoeba の日本語の例文（CC-BY 2.0 FR、振り仮名つき約 17.6 万文）に強制アラインメントをかけ、
@@ -197,7 +197,7 @@ Tatoeba では組み合わせの量が足りず、LEXB を N-best の並べ替�
 Gemini 4 Neon High が設計し、DeepSeek（dsh-worker）が実装し、指揮役が学習・評価した。
 
 - **Wikipedia の本文に読みを付ける**（`prepare_wikipedia`、`ime_core::reading`）: CirrusSearch の本文ダンプ（全 15 シャード）から、
-  括弧を除き、英数字・記号を含まずひらがなで終わる文を取り出す。ReMozc の辞書を表記から逆引きしたラティスで読みを決め、
+  括弧を除き、英数字・記号を含まずひらがなで終わる文を取り出す。Kajiki の辞書を表記から逆引きしたラティスで読みを決め、
   前向き・後ろ向きの Viterbi で「別の読みになる最安経路との差」を求めて、あいまいな文や人名を含む文を落とす。
   5,667 万文 → 学習 742 万文・dev 2,000 文（記事単位で分離、評価セットは除外）。2 コア強で 13 分（bzip2 の展開が律速）。
 - **文脈込みの 2 パス探索**（`lex_search`、`ViterbiScratch::compute_backward_pruned`）: 1 パス目の前向きと枝刈り付き後ろ向きで、
@@ -229,7 +229,7 @@ Gemini 4 Neon High が設計し、DeepSeek（dsh-worker）が実装し、指揮�
 
 ### 計測結果（614 件の変換ケース、判定は Mozc の quality_regression_util と同じ規則）
 
-| 時点 | ReMozc | Mozc OSS（記録値） | 片方だけ通る（ReMozc / Mozc） |
+| 時点 | Kajiki | Mozc OSS（記録値） | 片方だけ通る（Kajiki / Mozc） |
 |---|---|---|---|
 | フェーズ 1 完了時 | 70.4% | 76.2% | 19 / 55 |
 | 未知語・数字を Mozc に合わせた後 | 72.1% | 76.2% | 21 / 46 |
@@ -256,7 +256,7 @@ Mozc OSS の値は、現行の Mozc を実際にビルドして同じケース�
 
 同じ 614 件の変換ケースを 20 回（12,280 回の変換）。Apple Silicon、Mozc は `-c opt` でビルドした `quality_regression_main`。
 
-| | Mozc OSS | ReMozc（形式 v5＋補正） |
+| | Mozc OSS | Kajiki（形式 v5＋補正） |
 |---|---|---|
 | 経過時間 | 3.2 秒（1 回あたり約 258 µs） | 0.46 秒（約 37 µs） |
 | CPU 時間 | 3.2 秒 | 0.45 秒 |
@@ -281,7 +281,7 @@ Mozc OSS の値は、現行の Mozc を実際にビルドして同じケース�
 | Tatoeba の統計による補正（語・連接のコスト、内容語の組み合わせ LEXB） | 9.84 MiB | 19 MB | 73.0 億 |
 
 最大常駐メモリの大半は mmap した辞書のページ（読み出し専用で、OS が必要に応じて捨てられる）。
-評価セットを 1 回通したときのプロセス専用メモリ（`peak memory footprint`）は ReMozc 3.1 MB（形式 v4 の時点）、Mozc 7.6 MB。
+評価セットを 1 回通したときのプロセス専用メモリ（`peak memory footprint`）は Kajiki 3.1 MB（形式 v4 の時点）、Mozc 7.6 MB。
 
 - 高速化（Gemini 4 Neon High に目標だけを渡して最適化させ、指揮役が不具合を直したもの）で、
   経過時間は 2.1 秒から 0.24 秒、実行命令数は 530 億から 47 億になった。主な中身は、
@@ -301,7 +301,7 @@ Mozc OSS の値は、現行の Mozc を実際にビルドして同じケース�
 - 上の値は辞書形式 v5、精度 78.5% の時点のもの。以前の表（1.56 秒、380 億命令）は、
   スクリプトが `CARGO_TARGET_DIR` を見ずに古いバイナリを測っていた可能性がある（修正済み）。
 - 速度と CPU 負荷は約 7.5 倍よく、データファイルも Mozc の約半分になった。ただし Mozc は絵文字・記号・予測など、
-  ReMozc にまだ無い処理もしているので、機能が揃うと差は縮む可能性がある。
+  Kajiki にまだ無い処理もしているので、機能が揃うと差は縮む可能性がある。
 
 負荷: 入力が短いと並列化の利得はなく、CPU 時間だけが増えていた（既定の 15 スレッドで 1 スレッドの約 4.7 倍）。
 エンジン専用の小さなスレッドプール（既定 4）を持ち、24 文字以上の入力だけを並列化するようにした。
@@ -320,8 +320,8 @@ Mozc に追いつく・超えるための候補（効果が大きそうな順）
 
 ## 9. 設定（settings.json）とユーザー辞書
 
-- 設定は `~/Library/Application Support/ReMozc/settings.json`。書くのは同梱の設定アプリ（`settings-app/`、SwiftUI）だけで、IME は読むだけ。
-  保存のたびに分散通知 `dev.remozc.inputmethod.ReMozc.SettingsChanged` が来て、IME は読み直す（入力ソースが有効になったときもファイルの変化を確かめる）。
+- 設定は `~/Library/Application Support/Kajiki/settings.json`。書くのは同梱の設定アプリ（`settings-app/`、SwiftUI）だけで、IME は読むだけ。
+  保存のたびに分散通知 `io.github.salmonshake.inputmethod.Kajiki.SettingsChanged` が来て、IME は読み直す（入力ソースが有効になったときもファイルの変化を確かめる）。
   キー入力のたびには世代番号を 1 回比べるだけ。キーと既定値は `ime_core::settings::Settings`。ファイルが無ければ既定値＝従来の挙動。
 - 学習のリセットは、設定アプリが `reset_history_seq` を増やし、IME が履歴を消して保存する（履歴は IME のメモリにあり、外から消すと上書きし戻されるため）。
   履歴ファイルにも適用済みの番号を残すので、IME が止まっているあいだのリセットも次の起動で 1 回だけ効く。
@@ -332,7 +332,7 @@ Mozc に追いつく・超えるための候補（効果が大きそうな順）
   IMK はそれを setValue:forTag:client: で渡してくる。fn（🌐）と ⌃⇧J / K / : / L / ; は macOS が入力ソースの切り替えとして処理する。
   英数・かなキーでのモード変更は selectInputMode: で入力ソースにも伝える。
   Info.plist は Mozc の src/mac/Info.plist にそろえる（モードごとのアイコン、最上位に TISInputSourceID を置かない、LSUIElement）。
-  - 自前のモード名で登録したら、英字モードだけ追加した状態で ReMozc がグレーになり、日本語モードを追加できなくなった。
+  - 自前のモード名で登録したら、英字モードだけ追加した状態で Kajiki がグレーになり、日本語モードを追加できなくなった。
   - 入力ソースの ID を別のモード名に使い回すと、macOS が古い対応を覚えていて、そのモードを追加できない（第 1 段の ID `….Japanese` がそうだった）。
     ひらがなモードの ID は Mozc と同じ `….base` にした。ID を変えたら、有効な入力ソースの設定（com.apple.HIToolbox）に残った古い項目を消し、ログインし直す。
   - アイコンを全モードで 1 枚にしたら、入力ソースの一覧で空白（透明）に表示された。
@@ -346,7 +346,7 @@ Mozc に追いつく・超えるための候補（効果が大きそうな順）
   打ち間違いの無い入力での余計な候補 2.0%（文では 4.0%）、1 回の補正の p99 は語で 1.4ms・文で 2.1ms。抜けが弱いのは、抜けた結果が
   辞書の語として成り立つ入力（`youha` → ようは）に手を出さないため。
 - 確定直後の予測（Mozc の zero query）: 確定した直後に、学習した「確定の並び」（A の直後に B。キー 2,000・1 キー 16 件まで）、
-  ZQRY の定型（最長の接尾辞一致。「よろしく」→「お願いします」）、数字の後の助数詞の順に出す。予測が出ているあいだ ReMozc が受け取るのは
+  ZQRY の定型（最長の接尾辞一致。「よろしく」→「お願いします」）、数字の後の助数詞の順に出す。予測が出ているあいだ Kajiki が受け取るのは
   Tab（選ぶ）と Esc（消す）と文字キーだけで、何も選んでいない Enter・矢印・Backspace はアプリに渡す（エディタの改行や移動を壊さない）。
   選んでいるときは Enter で確定、↑↓・Tab で移動。設定は `next_word_prediction_enabled`（既定オン、`prediction_enabled` に従う）。
   未確定の文字が無いと、エディタやブラウザは Tab・矢印を IME に渡す前に自分で処理するので、そうしたアプリではパネルはクリックで選ぶ。
@@ -357,7 +357,7 @@ Mozc に追いつく・超えるための候補（効果が大きそうな順）
   （4〜64 文字）の区切り方を学習履歴に覚える（5,000 件まで）。変換では文節分けのあと、覚えた区切りに合わせて文節を作り直し、その範囲で
   Viterbi をやり直す。学習が無いときは何もしない（結果は従来と同じ）。
 - 学習しないモード: 入力メニューのチェック項目。オンのあいだは候補・区切り・確定の並びのどれも記録せず、履歴も保存しない（既存の学習の利用は続ける）。
-  保存しないので ReMozc を再起動すると戻る。オンにした時点で「直前の確定」も忘れ、モード中の語が確定の並びに残らないようにしている。
+  保存しないので Kajiki を再起動すると戻る。オンにした時点で「直前の確定」も忘れ、モード中の語が確定の並びに残らないようにしている。
 
 ## 10. 最適化と点検（2026-12-13）
 

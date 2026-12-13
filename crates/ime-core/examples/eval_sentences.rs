@@ -1,7 +1,7 @@
 //! Evaluates top-1 sentence conversion accuracy, character accuracy, and latency
 //! on a TSV of `reading\texpected[\tcategory]` rows, with optional baseline diffing.
 //!
-//! cargo run --release -p ime-core --example eval_sentences -- data/mozc/remozc.dic \
+//! cargo run --release -p ime-core --example eval_sentences -- data/mozc/kajiki.dic \
 //!     data/eval/everyday_modern.tsv [--baseline <file>] [--dump <file>] [--diff] \
 //!     [--losses-only] [--no-categories]
 

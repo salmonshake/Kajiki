@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    # Apple Silicon runner; ReMozc only targets macOS on arm64. `macos-latest`
+    # Apple Silicon runner; Kajiki only targets macOS on arm64. `macos-latest`
     # rather than a pinned version, since GitHub retires old macOS images.
     runs-on: macos-latest
     steps:

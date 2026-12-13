@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Compares ReMozc with the current Mozc OSS on the same inputs.
+"""Compares Kajiki with the current Mozc OSS on the same inputs.
 
 Both engines convert the same readings (whole-sentence top-1, no user history):
 - Mozc: `quality_regression_main` built from data/mozc/repo (see bench_vs_mozc.sh).
-- ReMozc: the `evaluate` example on data/mozc/remozc.dic.
+- Kajiki: the `evaluate` example on data/mozc/kajiki.dic.
 
 Prints accuracy per set (Mozc's own regression criterion for evaluation.tsv;
 exact sentence match and character accuracy for the sentence sets), speed and
@@ -26,7 +26,7 @@ MOZC_SRC = ROOT / "data/mozc/repo/src"
 MOZC_BIN = MOZC_SRC / "bazel-bin/converter/quality_regression_main"
 MOZC_DATA = MOZC_SRC / "bazel-bin/data_manager/oss/mozc.data"
 EVAL = MOZC_SRC / "data/dictionary_oss/evaluation.tsv"
-DIC = Path(os.environ.get("COMPARE_DIC", ROOT / "data/mozc/remozc.dic"))
+DIC = Path(os.environ.get("COMPARE_DIC", ROOT / "data/mozc/kajiki.dic"))
 REPEAT = int(os.environ.get("REPEAT", "20"))
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 OURS = TARGET / "release/examples/evaluate"
@@ -152,7 +152,7 @@ def timing(cases, work, repeat):
     mozc = measure([MOZC_BIN, f"--test_files={mozc_in}", f"--data_file={MOZC_DATA}",
                     "--data_type=oss", "--engine_type=desktop", "--output=/dev/null"])
     ours = measure([OURS, DIC, ours_in])
-    return {"conversions": len(cases) * repeat, "mozc": mozc, "remozc": ours}
+    return {"conversions": len(cases) * repeat, "mozc": mozc, "kajiki": ours}
 
 
 def median_wall(cmd, runs=21):
@@ -169,7 +169,7 @@ def median_wall(cmd, runs=21):
 def best_of(n, fn):
     """Runs fn n times and keeps the run with the least wall time (less noise)."""
     runs = [fn() for _ in range(n)]
-    return min(runs, key=lambda r: r["mozc"]["wall"] + r["remozc"]["wall"])
+    return min(runs, key=lambda r: r["mozc"]["wall"] + r["kajiki"]["wall"])
 
 
 def main():
@@ -191,9 +191,9 @@ def main():
         result["sets"]["mozc_evaluation"] = {
             "cases": len(cases),
             "mozc_ok": sum(m for m, _ in pairs),
-            "remozc_ok": sum(o for _, o in pairs),
+            "kajiki_ok": sum(o for _, o in pairs),
             "only_mozc": sum(m and not o for m, o in pairs),
-            "only_remozc": sum(o and not m for m, o in pairs),
+            "only_kajiki": sum(o and not m for m, o in pairs),
             "same_output": sum(a == b for a, b in zip(mozc_out_list, ours_out_list)),
         }
         all_cases = {"mozc_evaluation": cases}
@@ -207,17 +207,17 @@ def main():
             o = sentence_scores(pairs, ours_out)
             result["sets"][name] = {
                 "cases": len(pairs),
-                "mozc_exact": m["exact"], "remozc_exact": o["exact"],
-                "mozc_char_acc": m["char_acc"], "remozc_char_acc": o["char_acc"],
+                "mozc_exact": m["exact"], "kajiki_exact": o["exact"],
+                "mozc_char_acc": m["char_acc"], "kajiki_char_acc": o["char_acc"],
                 "only_mozc": sum(mozc_out.get(r) == e != ours_out.get(r) for r, e in pairs),
-                "only_remozc": sum(ours_out.get(r) == e != mozc_out.get(r) for r, e in pairs),
+                "only_kajiki": sum(ours_out.get(r) == e != mozc_out.get(r) for r, e in pairs),
                 "same_output": sum(mozc_out.get(r) == ours_out.get(r) for r, _ in pairs),
                 "avg_reading_chars": sum(len(r) for r, _ in pairs) / len(pairs),
                 "examples_only_mozc": [
-                    {"reading": r, "expected": e, "mozc": mozc_out.get(r), "remozc": ours_out.get(r)}
+                    {"reading": r, "expected": e, "mozc": mozc_out.get(r), "kajiki": ours_out.get(r)}
                     for r, e in pairs if mozc_out.get(r) == e != ours_out.get(r)][:8],
-                "examples_only_remozc": [
-                    {"reading": r, "expected": e, "mozc": mozc_out.get(r), "remozc": ours_out.get(r)}
+                "examples_only_kajiki": [
+                    {"reading": r, "expected": e, "mozc": mozc_out.get(r), "kajiki": ours_out.get(r)}
                     for r, e in pairs if ours_out.get(r) == e != mozc_out.get(r)][:8],
             }
             all_cases[name] = cases
@@ -239,11 +239,11 @@ def main():
                         "--data_type=oss", "--engine_type=desktop", "--output=/dev/null"]
             ours_cmd = [OURS, DIC, work / "one_ours.tsv"]
             result["startup"]["mozc"]["wall"] = median_wall(mozc_cmd)
-            result["startup"]["remozc"]["wall"] = median_wall(ours_cmd)
+            result["startup"]["kajiki"]["wall"] = median_wall(ours_cmd)
 
     result["sizes"] = {
         "mozc_data_bytes": MOZC_DATA.stat().st_size,
-        "remozc_dic_bytes": DIC.stat().st_size,
+        "kajiki_dic_bytes": DIC.stat().st_size,
     }
     if len(sys.argv) > 1:
         Path(sys.argv[1]).write_text(json.dumps(result, ensure_ascii=False, indent=1))

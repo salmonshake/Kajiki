@@ -1,11 +1,11 @@
-//! ime-bridge: ReMozc's input method server (the executable of ReMozc.app).
+//! ime-bridge: Kajiki's input method server (the executable of Kajiki.app).
 //!
-//! macOS starts it when the user picks ReMozc as the input source. It creates
+//! macOS starts it when the user picks Kajiki as the input source. It creates
 //! an `IMKServer` under the connection name from Info.plist; IMK then makes one
-//! `ReMozcInputController` per text client. The conversion engine is loaded
+//! `KajikiInputController` per text client. The conversion engine is loaded
 //! once and shared. Candidates are drawn in this process with AppKit (`ui`).
 //!
-//! Environment override (debug builds only): `REMOZC_DIC` (dictionary path).
+//! Environment override (debug builds only): `KAJIKI_DIC` (dictionary path).
 
 mod controller;
 mod history_key;
@@ -60,7 +60,7 @@ pub(crate) fn debug_log_enabled() -> bool {
     })
 }
 
-/// Appends one line to ~/Library/Logs/ReMozc/bridge.log (user-only). Never
+/// Appends one line to ~/Library/Logs/Kajiki/bridge.log (user-only). Never
 /// pass typed text here: callers pass event names and counts.
 pub(crate) fn debug_log(message: &str) {
     if debug_log_enabled() {
@@ -104,11 +104,11 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) fn engine() -> Option<Arc<Engine>> {
     ENGINE
         .get_or_init(|| {
-            // REMOZC_DIC overrides the bundled dictionary in development builds only.
+            // KAJIKI_DIC overrides the bundled dictionary in development builds only.
             let override_dic = cfg!(debug_assertions)
-                .then(|| std::env::var_os("REMOZC_DIC").map(PathBuf::from))
+                .then(|| std::env::var_os("KAJIKI_DIC").map(PathBuf::from))
                 .flatten();
-            let Some(dic) = override_dic.or_else(|| resource_path("remozc.dic")) else {
+            let Some(dic) = override_dic.or_else(|| resource_path("kajiki.dic")) else {
                 log_line("no dictionary path (bundle resources not found); conversion is off");
                 return None;
             };
@@ -212,13 +212,13 @@ pub(crate) fn save_history_soon() {
     }
 }
 
-/// Opens ReMozc's settings application without blocking the input method.
+/// Opens Kajiki's settings application without blocking the input method.
 pub(crate) fn open_settings_app() {
-    // REMOZC_SETTINGS_APP overrides the bundled app in development builds only.
+    // KAJIKI_SETTINGS_APP overrides the bundled app in development builds only.
     let path = cfg!(debug_assertions)
-        .then(|| std::env::var_os("REMOZC_SETTINGS_APP").map(PathBuf::from))
+        .then(|| std::env::var_os("KAJIKI_SETTINGS_APP").map(PathBuf::from))
         .flatten()
-        .or_else(|| resource_path("ReMozc 設定.app"));
+        .or_else(|| resource_path("Kajiki 設定.app"));
     let Some(path) = path else {
         log_line("settings app path not found");
         return;
@@ -270,7 +270,7 @@ pub(crate) fn locale() -> Locale {
     }
 }
 
-/// Logs panics to ~/Library/Logs/ReMozc/bridge.log: an input method has no
+/// Logs panics to ~/Library/Logs/Kajiki/bridge.log: an input method has no
 /// terminal, and a panic inside an Objective-C callback aborts the process.
 /// Only the location and a backtrace (function names) are written: a panic
 /// message can quote the text being processed (e.g. a bad string slice).
@@ -356,7 +356,11 @@ fn demo_panel(mtm: MainThreadMarker) {
 fn main() {
     install_panic_log();
     // Read which build this is (everyday or Dev) on the main thread, first.
-    let _ = variant::current();
+    let variant = variant::current();
+    // ReMozc's folders become Kajiki's (everyday build, once).
+    for moved in variant.migrate_legacy_folders() {
+        log_line(&format!("took over {moved}"));
+    }
     let mtm = MainThreadMarker::new().expect("ime-bridge must start on the main thread");
     if std::env::args().any(|a| a == "--demo-panel") {
         demo_panel(mtm);
@@ -369,7 +373,9 @@ fn main() {
     let connection = bundle
         .objectForInfoDictionaryKey(&NSString::from_str("InputMethodConnectionName"))
         .and_then(|v| v.downcast::<NSString>().ok())
-        .unwrap_or_else(|| NSString::from_str("dev.remozc.inputmethod.ReMozc_Connection"));
+        .unwrap_or_else(|| {
+            NSString::from_str("io.github.salmonshake.inputmethod.Kajiki_Connection")
+        });
     let bundle_id = bundle.bundleIdentifier();
     // SAFETY: standard IMKServer initializer; the server must live as long as
     // the app, so it is kept until `run` returns.

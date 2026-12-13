@@ -5,10 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "ReMozc dictionary compiler (Mozc OSS data and extra sources to remozc.dic)"
+description = "Kajiki dictionary compiler (Mozc OSS data and extra sources to kajiki.dic)"
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-ime-dict = { version = "0.1.0", path = "../ime-dict" }
+ime-dict = { version = "0.2.0", path = "../ime-dict" }
 rayon = "1.12"

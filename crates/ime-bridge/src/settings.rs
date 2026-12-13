@@ -403,7 +403,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements, and the class does not
     // implement `Drop`.
     #[unsafe(super(NSObject))]
-    #[name = "ReMozcSettingsObserver"]
+    #[name = "KajikiSettingsObserver"]
     #[ivars = ()]
     pub(crate) struct SettingsObserver;
 

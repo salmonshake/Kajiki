@@ -10,7 +10,7 @@
   4. `placement.rs`: 純粋関数 `place_panel(segment: Bounds<Pixels>, panel: Size<Pixels>, visible: Bounds<Pixels>) -> Point<Pixels>`。座標は gpui の画面座標（左上原点、y は下向き）。design.md の S2 の規則（直下 4px、下端で上に反転、右端は 8px 内側へずらす、左端もはみ出さない）。パネル幅の計算 `panel_width(row_widths) -> Pixels`（220〜420 に収める）。
   5. `candidate_window.rs`・`mode_hud.rs`・`prediction.rs`: 各画面の `Render` 実装。モックアップの見た目に合わせる。候補・注釈は 1 行で末尾省略。ホバー行の表示。クリックで選択を通知するコールバック。
   6. `lib.rs` に各モジュールを公開する。
-  7. `examples/demo.rs`（spike.rs は削除）: S1 の 3 例・S3・S4 をそれぞれ非アクティブのポップアップで並べて開く。引数に読み（例: `きしゃ`）と環境変数 `REMOZC_DIC`（既定 `data/mozc/remozc.dic`）があれば ime-core の実際の候補で S1 を出す。`--en` で英語表記、`--dark` は不要（OS の外観に従う）。
+  7. `examples/demo.rs`（spike.rs は削除）: S1 の 3 例・S3・S4 をそれぞれ非アクティブのポップアップで並べて開く。引数に読み（例: `きしゃ`）と環境変数 `KAJIKI_DIC`（既定 `data/mozc/kajiki.dic`）があれば ime-core の実際の候補で S1 を出す。`--en` で英語表記、`--dark` は不要（OS の外観に従う）。
 - 検証コマンド: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
 - テストの方針: 描画はテストしない。`model.rs`（ページ送り・端での折り返しの有無・1〜9 選択・`3/27`）、`placement.rs`（4 方向の端、反転とずらしの同時発生）、`strings.rs`（言語判定、全注釈に英日の文言がある）、`theme.rs`（主要な文字色と背景のコントラスト比 4.5:1 以上を計算で確かめる）を単体テストする。
 - 制約: 依存の追加なし。`unsafe` なし。ネットワークなし。ウィンドウの移動 API は gpui 0.3 に無いので、位置は開くときの `WindowBounds` で決める（移動は後で指揮役が実装する）。

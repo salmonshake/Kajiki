@@ -1891,7 +1891,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "remozc-history-test-{}-{}",
+            "kajiki-history-test-{}-{}",
             std::process::id(),
             name
         ))

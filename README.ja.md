@@ -1,9 +1,16 @@
-# ReMozc
+# Kajiki
 
 [English](README.md)
 
-Rust で書いた macOS 用の日本語入力メソッドです。[Mozc](https://github.com/google/mozc)（Google 日本語入力の
-オープンソース版）の辞書データを土台に、変換エンジン・画面・macOS との連携を新しく作っています。
+Rust で書いた macOS 用の日本語入力メソッドです。いちばんの目標は速さです。
+
+Kajiki は、Google 日本語入力のオープンソース版である [Mozc](https://github.com/google/mozc) から着想を得て、
+Mozc をベースに作りました。システム辞書、品詞と連接コスト、文節の区切りの規則、絵文字・記号のデータ、
+打鍵のモデル、回帰テストのセットは Mozc のものを使っています。変換エンジン、辞書の形式、画面、macOS との連携は、
+Rust で一から新しく書いています。
+
+名前の由来: Mozc の読みは「もずく」（海藻）です。Kajiki（カジキ）は、海でいちばん速い魚と言われるバショウカジキから
+取りました。（0.2.0 より前は ReMozc という名前でした。）
 
 個人のプロジェクトで、Google とは関係ありません。
 
@@ -16,19 +23,43 @@ Rust で書いた macOS 用の日本語入力メソッドです。[Mozc](https:/
 - キーボードの隣のキーを考えた、ローマ字の打ち間違いの補正
 - 絵文字・記号・顔文字の候補
 - ユーザー辞書、候補の一覧表示・グリッド表示、日本語・英語の画面
-- 設定アプリ（ReMozc 設定）
+- 設定アプリ（Kajiki 設定）
 
-Mozc の回帰テストと、調整に使っていない Tatoeba の例文で、現行の Mozc OSS のエンジンより多くの文を正しく変換し、
-速さは 5〜6 倍、メモリも少なく済みます。詳しくは [docs/mozc-comparison.md](docs/mozc-comparison.md)。
+## Mozc との比較
+
+同じ読みを両方のエンジンで変換して比べました（文全体の 1 位候補、学習なし）。Mozc OSS はソースから `-c opt` で
+ビルドしたもの、Apple Silicon の Mac で測りました。`scripts/compare_mozc.py` で再現でき、詳しい報告は
+[docs/mozc-comparison.md](docs/mozc-comparison.md) にあります。
+
+| 正しく変換できた文 | Mozc OSS | Kajiki |
+|---|---:|---:|
+| Mozc の回帰テスト（614 件、Mozc 自身の合否基準） | 76.2% | **81.8%** |
+| 長文（60 件、平均 38 字） | 73.3% | **85.0%** |
+| 日常文（100 件） | 75.0% | **91.0%** |
+| Tatoeba test（500 件、調整に一度も使っていない） | 66.2% | **74.0%** |
+| 新しい言葉・人名（25 語） | 18 | **21** |
+
+| 速さとサイズ | Mozc OSS | Kajiki |
+|---|---:|---:|
+| 1 回の変換（長文） | 1.73 ms | **0.27 ms** |
+| 1 回の変換（Tatoeba の文） | 777 µs | **145 µs** |
+| 1 回の変換の実行命令数 | 7.5〜10.5 倍多い | — |
+| 最大常駐メモリ | 36.5 MB | **22.8 MB** |
+| 起動して 1 語変換するまで | 11.2 ms | **5.6 ms** |
+| 辞書・データファイル | 18.9 MB | **15.0 MB** |
+
+精度の数字は割り引いて読んでください。長文・日常文・回帰テストは開発中に見てきたセットで、Kajiki のコストは
+Tatoeba の別の例文で調整しているため、表記の好みが Tatoeba に寄っています。また、これは変換エンジン同士の比較で、
+入力メソッドとしての使い心地全体の比較ではありません（Mozc の製品版である Google 日本語入力は測っていません）。
 
 ## プライバシー
 
 - ネットワークは一切使いません。
-- 学習した内容は、この Mac の `~/Library/Application Support/ReMozc/` だけに置きます。
+- 学習した内容は、この Mac の `~/Library/Application Support/Kajiki/` だけに置きます。
   ログインキーチェーンに置いた鍵で暗号化します（AES-256、改ざん検出は HMAC-SHA256）。
 - 秘密らしい文字列は学習しません。4 桁以上の数字の並び（カード番号・暗証番号・電話番号）、メールアドレス、URL、
   パスワードらしい英数字です。入力メニューの「学習しないモード」にすると、学習を完全に止めます。
-- ログ（`~/Library/Logs/ReMozc/`）に、打った文字は残しません。
+- ログ（`~/Library/Logs/Kajiki/`）に、打った文字は残しません。
 
 ## 動作環境
 
@@ -40,13 +71,13 @@ Mozc の回帰テストと、調整に使っていない Tatoeba の例文で、
 ## ビルドとインストール
 
 ```sh
-git clone https://github.com/salmonshake/ReMozc.git
-cd ReMozc
+git clone https://github.com/salmonshake/Kajiki.git
+cd Kajiki
 
-# 1. 辞書の材料（版は固定、合わせて約 220 MB）を取得して、data/mozc/remozc.dic を作る
+# 1. 辞書の材料（版は固定、合わせて約 220 MB）を取得して、data/mozc/kajiki.dic を作る
 scripts/build-dictionary.sh
 
-# 2. ReMozc.app（入力メソッド。設定アプリも中に入る）を作る
+# 2. Kajiki.app（入力メソッド。設定アプリも中に入る）を作る
 scripts/bundle.sh
 
 # 3. ~/Library/Input Methods に入れる
@@ -54,12 +85,12 @@ scripts/install.sh
 ```
 
 そのあと、システム設定が開いていれば ⌘Q で終了して開き直し、「キーボード」→「入力ソース」→「編集…」→「＋」→
-「日本語」から ReMozc を追加します。入力ソースの追加は、macOS の仕組み上ここからしかできません。
+「日本語」から Kajiki を追加します。入力ソースの追加は、macOS の仕組み上ここからしかできません。
 
 アプリはアドホック署名です。自分の Mac でビルドしたものを使うだけなら、これで十分です。
 ただし、作り直した版は macOS から見ると別のアプリになるので、更新のあとに一度だけ
-「ReMozc がキーチェーンの鍵を使ってよいか」をたずねられます。「常に許可」を選んでください。
-（拒否しても ReMozc は使えますが、そのとき学習した内容は保存しません。それまでの学習が消えることはありません。）
+「Kajiki がキーチェーンの鍵を使ってよいか」をたずねられます。「常に許可」を選んでください。
+（拒否しても Kajiki は使えますが、そのとき学習した内容は保存しません。それまでの学習が消えることはありません。）
 
 更新は、pull して 3 つの手順をもう一度実行します。取り除くには:
 
@@ -68,18 +99,18 @@ scripts/install.sh --remove
 ```
 
 を実行して、システム設定の入力ソースからも外します。学習した内容は、消すまで
-`~/Library/Application Support/ReMozc/` に残ります（設定アプリの「変換学習をリセット」でも消せます）。
+`~/Library/Application Support/Kajiki/` に残ります（設定アプリの「変換学習をリセット」でも消せます）。
 
 ## 開発
 
 ```sh
 cargo test --workspace     # data/test の小さな辞書を使う
-cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouhaiitenkidesu
-cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
+cargo run --release -p ime-core --example convert -- data/mozc/kajiki.dic kyouhaiitenkidesu
+cargo run --release -p ime-core --example evaluate -- data/mozc/kajiki.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
 ```
 
-普段使っている ReMozc に影響を与えずに変更を試すには、開発版を作って入れます。開発版は「ReMozc Dev」という別の
+普段使っている Kajiki に影響を与えずに変更を試すには、開発版を作って入れます。開発版は「Kajiki Dev」という別の
 入力ソースで、学習履歴・設定・ログ・キーチェーンの鍵も別です:
 
 ```sh
@@ -93,18 +124,26 @@ scripts/install.sh --dev           # 取り除くときは scripts/install.sh --
 | `crates/ime-dictc` | 辞書コンパイラ |
 | `crates/ime-core` | ローマ字→かな、ラティス、Viterbi と N-best 探索、文節分割、リライタ、学習 |
 | `crates/ime-session` | 入力の状態機械（入力中・変換中・文節・候補・入力モード） |
-| `crates/ime-bridge` | InputMethodKit のサーバ（ReMozc.app）と候補のパネル |
+| `crates/ime-bridge` | InputMethodKit のサーバ（Kajiki.app）と候補のパネル |
 | `settings-app` | SwiftUI の設定アプリ |
 
 設計のメモは [docs/design.md](docs/design.md)。Mozc OSS との比較には、Mozc 自体のビルドが要ります
 （`scripts/compare_mozc.py` を参照）。
 
+## 謝辞
+
+Kajiki は Mozc なしには生まれませんでした。Mozc をオープンソースとして公開してくださった Google の Mozc の開発者の
+みなさんと、Mozc とその辞書に貢献してきたすべての方に、心から感謝します。
+
+辞書の材料をお借りしている、SudachiDict のワークスアプリケーションズ、UniDic と NEologd のプロジェクト、
+Tatoeba と Wikipedia の投稿者のみなさんにも感謝します。
+
 ## ライセンス
 
 コードは [BSD 3-Clause License](LICENSE) です。
 
-辞書 `remozc.dic` は他者のデータから作るので、アプリにそれぞれの表示を同梱しています
-（`licenses/`。`ReMozc.app/Contents/Resources/Licenses` にコピーされます）。
+辞書 `kajiki.dic` は他者のデータから作るので、アプリにそれぞれの表示を同梱しています
+（`licenses/`。`Kajiki.app/Contents/Resources/Licenses` にコピーされます）。
 
 - Mozc OSS の辞書データ: BSD 3-Clause と Mozc の LICENSE の条件（このリポジトリには含めず、
   `scripts/build-dictionary.sh` が取得します）

@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Builds "ReMozc 設定.app" (the settings application) from settings-app/ and
-# signs it ad hoc. scripts/bundle.sh puts it inside ReMozc.app.
+# Builds "Kajiki 設定.app" (the settings application) from settings-app/ and
+# signs it ad hoc. scripts/bundle.sh puts it inside Kajiki.app.
 #
-#   scripts/build-settings-app.sh         # -> target/dist/ReMozc 設定.app (or $CARGO_TARGET_DIR/dist)
-#   scripts/build-settings-app.sh --dev   # -> target/dist/ReMozc Dev 設定.app, for ReMozc Dev
+#   scripts/build-settings-app.sh         # -> target/dist/Kajiki 設定.app (or $CARGO_TARGET_DIR/dist)
+#   scripts/build-settings-app.sh --dev   # -> target/dist/Kajiki Dev 設定.app, for Kajiki Dev
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET=${CARGO_TARGET_DIR:-target}
 if [ "${1:-}" = "--dev" ]; then
-  NAME="ReMozc Dev"
-  IME_ID=dev.remozc.inputmethod.ReMozcDev
+  NAME="Kajiki Dev"
+  IME_ID=io.github.salmonshake.inputmethod.KajikiDev
 else
-  NAME="ReMozc"
-  IME_ID=dev.remozc.inputmethod.ReMozc
+  NAME="Kajiki"
+  IME_ID=io.github.salmonshake.inputmethod.Kajiki
 fi
 APP="$TARGET/dist/$NAME 設定.app"
 BUNDLE_ID=$IME_ID.Settings
@@ -26,12 +26,12 @@ if [ -z "${SDKROOT:-}" ] && [ -d "$SDK26" ] && ! xcode-select -p | grep -q Xcode
   export SDKROOT=$SDK26
 fi
 
-swift build -c release --package-path settings-app --product ReMozcSettings
-BIN=$(swift build -c release --package-path settings-app --show-bin-path)/ReMozcSettings
+swift build -c release --package-path settings-app --product KajikiSettings
+BIN=$(swift build -c release --package-path settings-app --show-bin-path)/KajikiSettings
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/ReMozcSettings"
+cp "$BIN" "$APP/Contents/MacOS/KajikiSettings"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -41,9 +41,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleName</key><string>$NAME 設定</string>
   <key>CFBundleDisplayName</key><string>$NAME 設定</string>
-  <key>ReMozcInputMethodID</key><string>$IME_ID</string>
-  <key>ReMozcDataName</key><string>$NAME</string>
-  <key>CFBundleExecutable</key><string>ReMozcSettings</string>
+  <key>KajikiInputMethodID</key><string>$IME_ID</string>
+  <key>KajikiDataName</key><string>$NAME</string>
+  <key>CFBundleExecutable</key><string>KajikiSettings</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
