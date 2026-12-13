@@ -58,15 +58,17 @@ pub fn candidate_clicked(index: usize) {
     // conforms to IMKTextInput.
     let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
     let Some(client) = client else { return };
-    controller.sync_settings();
-    let response = {
-        let mut session = controller.ivars().session.borrow_mut();
-        let Some(session) = session.as_mut() else { return };
-        session.select_candidate(index)
-    };
-    if response.handled {
-        controller.apply(&response, &client);
-    }
+    controller.guarded((), || {
+        controller.sync_settings();
+        let response = {
+            let mut session = controller.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else { return };
+            session.select_candidate(index)
+        };
+        if response.handled {
+            controller.apply(&response, &client);
+        }
+    });
 }
 
 /// Applies a click on prediction `index` (while typing or right after a
@@ -77,15 +79,17 @@ pub fn prediction_clicked(index: usize) {
     // conforms to IMKTextInput.
     let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
     let Some(client) = client else { return };
-    controller.sync_settings();
-    let response = {
-        let mut session = controller.ivars().session.borrow_mut();
-        let Some(session) = session.as_mut() else { return };
-        session.select_prediction(index)
-    };
-    if response.handled {
-        controller.apply(&response, &client);
-    }
+    controller.guarded((), || {
+        controller.sync_settings();
+        let response = {
+            let mut session = controller.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else { return };
+            session.select_prediction(index)
+        };
+        if response.handled {
+            controller.apply(&response, &client);
+        }
+    });
 }
 
 pub struct Ivars {
@@ -140,61 +144,28 @@ define_class!(
         #[unsafe(method(handleEvent:client:))]
         fn handle_event(&self, event: Option<&NSEvent>, sender: Option<&AnyObject>) -> Bool {
             let (Some(event), Some(client)) = (event, sender) else { return Bool::NO };
-            if event.r#type() != NSEventType::KeyDown {
-                return Bool::NO;
-            }
-            self.sync_settings();
-            let flags = event.modifierFlags();
-            let mods = Modifiers {
-                shift: flags.contains(NSEventModifierFlags::Shift),
-                control: flags.contains(NSEventModifierFlags::Control),
-                option: flags.contains(NSEventModifierFlags::Option),
-                command: flags.contains(NSEventModifierFlags::Command),
-            };
-            let characters = event.characters().map(|s| s.to_string()).unwrap_or_default();
-            let Some(key) = map_key(event.keyCode(), &characters, mods) else {
-                let dismissed = self
-                    .ivars()
-                    .session
-                    .borrow_mut()
-                    .as_mut()
-                    .is_some_and(|session| session.dismiss_zero_query());
-                if dismissed {
-                    self.hide_ui();
+            match self.guarded(None, || Some(self.handle_key_event(event, client))) {
+                Some(handled) => handled,
+                None => {
+                    // The session was reset after a panic: drop whatever marked
+                    // text it had and let the client have the key.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        clear_marked_text(client);
+                    }));
+                    Bool::NO
                 }
-                return Bool::NO;
-            };
-            let response = {
-                let mut session = self.ivars().session.borrow_mut();
-                let Some(session) = session.as_mut() else { return Bool::NO };
-                session.handle(key)
-            };
-            if crate::debug_log_enabled() && let Some(engine) = engine() {
-                crate::debug_log(&format!(
-                    "key {:?}: handled={} commit={} preedit_parts={} predictions={} candidates={} boundaries={} bigram_keys={}",
-                    debug_key_kind(key),
-                    response.handled,
-                    response.commit.is_some(),
-                    response.preedit.parts.len(),
-                    response.predictions.as_ref().map_or(0, |p| p.items.len()),
-                    response.candidates.is_some(),
-                    engine.boundary_count(),
-                    engine.bigram_key_count(),
-                ));
             }
-            self.apply(&response, client);
-            Bool::new(response.handled)
         }
 
         #[unsafe(method(commitComposition:))]
         fn commit_composition(&self, sender: Option<&AnyObject>) {
             crate::debug_log("commitComposition");
-            self.commit_pending(sender);
+            self.guarded((), || self.commit_pending(sender));
         }
 
         #[unsafe(method(deactivateServer:))]
         fn deactivate_server(&self, sender: Option<&AnyObject>) {
-            self.commit_pending(sender);
+            self.guarded((), || self.commit_pending(sender));
             self.ivars().last_anchor.set(None);
             self.ivars().had_marked_text.set(false);
             ACTIVE.with(|a| {
@@ -209,8 +180,10 @@ define_class!(
 
         #[unsafe(method(activateServer:))]
         fn activate_server(&self, sender: Option<&AnyObject>) {
-            crate::settings::reload_if_changed();
-            self.sync_settings();
+            self.guarded((), || {
+                crate::settings::reload_if_changed();
+                self.sync_settings();
+            });
             unsafe { msg_send![super(self), activateServer: sender] }
         }
 
@@ -229,15 +202,21 @@ define_class!(
                 .and_then(|value| value.downcast_ref::<NSString>())
                 .and_then(|value| mode_from_mode_name(&value.to_string()));
             if let Some(mode) = mode {
-                self.sync_settings();
-                let response =
-                    self.ivars().session.borrow_mut().as_mut().map(|session| session.set_mode(mode));
-                if let (Some(response), Some(client)) = (response, sender)
-                    && response.handled
-                {
-                    // The system already shows this mode: do not select it again.
-                    self.apply_inner(&response, client, false);
-                }
+                self.guarded((), || {
+                    self.sync_settings();
+                    let response = self
+                        .ivars()
+                        .session
+                        .borrow_mut()
+                        .as_mut()
+                        .map(|session| session.set_mode(mode));
+                    if let (Some(response), Some(client)) = (response, sender)
+                        && response.handled
+                    {
+                        // The system already shows this mode: do not select it again.
+                        self.apply_inner(&response, client, false);
+                    }
+                });
             }
             unsafe { msg_send![super(self), setValue: value, forTag: tag, client: sender] }
         }
@@ -287,12 +266,93 @@ define_class!(
         #[unsafe(method(toggleSecretMode:))]
         fn toggle_secret_mode(&self, _sender: Option<&AnyObject>) {
             crate::settings::toggle_secret_mode();
-            self.sync_settings();
+            self.guarded((), || {
+                self.sync_settings();
+            });
         }
     }
 );
 
 impl Controller {
+    /// The body of `handleEvent:client:`, run inside `guarded`.
+    fn handle_key_event(&self, event: &NSEvent, client: &AnyObject) -> Bool {
+        if event.r#type() != NSEventType::KeyDown {
+            return Bool::NO;
+        }
+        self.sync_settings();
+        let flags = event.modifierFlags();
+        let mods = Modifiers {
+            shift: flags.contains(NSEventModifierFlags::Shift),
+            control: flags.contains(NSEventModifierFlags::Control),
+            option: flags.contains(NSEventModifierFlags::Option),
+            command: flags.contains(NSEventModifierFlags::Command),
+        };
+        let characters = event.characters().map(|s| s.to_string()).unwrap_or_default();
+        let Some(key) = map_key(event.keyCode(), &characters, mods) else {
+            let dismissed = self
+                .ivars()
+                .session
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|session| session.dismiss_zero_query());
+            if dismissed {
+                self.hide_ui();
+            }
+            return Bool::NO;
+        };
+        let response = {
+            let mut session = self.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else { return Bool::NO };
+            session.handle(key)
+        };
+        if crate::debug_log_enabled() && let Some(engine) = engine() {
+            crate::debug_log(&format!(
+                "key {:?}: handled={} commit={} preedit_parts={} predictions={} candidates={} boundaries={} bigram_keys={}",
+                debug_key_kind(key),
+                response.handled,
+                response.commit.is_some(),
+                response.preedit.parts.len(),
+                response.predictions.as_ref().map_or(0, |p| p.items.len()),
+                response.candidates.is_some(),
+                engine.boundary_count(),
+                engine.bigram_key_count(),
+            ));
+        }
+        self.apply(&response, client);
+        Bool::new(response.handled)
+    }
+
+    /// Runs `f`, catching a panic: unwinding into Objective-C would abort the
+    /// whole input method. The panic hook has logged where it happened (never
+    /// the text); this controller's session is replaced by a fresh one, the
+    /// panel is hidden and `fallback` is returned.
+    fn guarded<R>(&self, fallback: R, f: impl FnOnce() -> R) -> R {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.recover_after_panic();
+                }));
+                fallback
+            }
+        }
+    }
+
+    fn recover_after_panic(&self) {
+        let settings = self.ivars().settings.get();
+        let secret = crate::settings::secret_mode();
+        let session = engine().map(|e| {
+            let mut session = Session::with_settings(e, settings);
+            session.set_secret_mode(secret);
+            session
+        });
+        if let Ok(mut slot) = self.ivars().session.try_borrow_mut() {
+            *slot = session;
+        }
+        self.ivars().had_marked_text.set(false);
+        self.hide_ui();
+    }
+
     /// Applies settings from the global store if their generation changed.
     /// The fast path only loads an atomic and never takes the store lock.
     fn sync_settings(&self) -> Settings {
@@ -547,6 +607,16 @@ fn settings_menu_title(locale: Locale) -> &'static str {
     match locale {
         Locale::Ja => "ReMozc の設定…",
         Locale::En => "ReMozc Settings…",
+    }
+}
+
+/// Removes the client's marked text without committing it.
+fn clear_marked_text(client: &AnyObject) {
+    let text = NSString::from_str("");
+    let not_found = NSRange::new(NSNotFound as usize, 0);
+    // SAFETY: the client conforms to IMKTextInput.
+    unsafe {
+        let _: () = msg_send![client, setMarkedText: &*text, selectionRange: NSRange::new(0, 0), replacementRange: not_found];
     }
 }
 

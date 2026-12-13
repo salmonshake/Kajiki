@@ -160,7 +160,9 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            self.draw();
+            // A panic must not unwind into AppKit (it would abort the input
+            // method); the hook logs where it happened and the frame stays blank.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw()));
         }
 
         #[unsafe(method(mouseDown:))]

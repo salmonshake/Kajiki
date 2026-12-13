@@ -1372,8 +1372,14 @@ impl UserHistory {
     }
 
     fn from_json_bytes(bytes: &[u8]) -> std::io::Result<Self> {
-        let input: UserHistoryJsonInput = serde_json::from_slice(bytes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // serde_json's messages can quote the offending value (a word the user
+        // typed); keep only where and what kind of error it was.
+        let input: UserHistoryJsonInput = serde_json::from_slice(bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid JSON at line {}, column {} ({:?})", e.line(), e.column(), e.classify()),
+            )
+        })?;
         Ok(Self::from_parts(
             input.entries,
             input.clock,
@@ -1550,6 +1556,15 @@ impl<'de> Deserialize<'de> for UserHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_json_history_error_does_not_quote_contents() {
+        let json = br#"{"entries":{"\u3072\u307f\t\u79d8\u5bc6":{"count":"secret-word","last_used":1}},"clock":1}"#;
+        let err = UserHistory::from_json_bytes(json).expect_err("bad count type");
+        let message = err.to_string();
+        assert!(!message.contains("secret-word"), "{message}");
+        assert!(message.contains("line 1"), "{message}");
+    }
     use crate::candidate::CandidateSource;
 
     fn temp_dir(name: &str) -> PathBuf {

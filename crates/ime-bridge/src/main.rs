@@ -5,7 +5,7 @@
 //! `ReMozcInputController` per text client. The conversion engine is loaded
 //! once and shared. Candidates are drawn in this process with AppKit (`ui`).
 //!
-//! Environment override (for development): `REMOZC_DIC` (dictionary path).
+//! Environment override (debug builds only): `REMOZC_DIC` (dictionary path).
 
 mod controller;
 mod keys;
@@ -36,8 +36,6 @@ fn resource_path(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(dir.to_string()).join(name))
 }
 
-/// The shared engine; None when the dictionary cannot be opened (keys then
-/// pass through untouched).
 /// Creates `dir` (and parents) and makes `dir` itself readable by the user
 /// only, also when it already existed with looser permissions.
 fn private_dir(dir: &std::path::Path) {
@@ -85,7 +83,11 @@ pub(crate) fn log_line(message: &str) {
 pub(crate) fn engine() -> Option<Arc<Engine>> {
     ENGINE
         .get_or_init(|| {
-            let Some(dic) = std::env::var_os("REMOZC_DIC").map(PathBuf::from).or_else(|| resource_path("remozc.dic"))
+            // REMOZC_DIC overrides the bundled dictionary in development builds only.
+            let override_dic = cfg!(debug_assertions)
+                .then(|| std::env::var_os("REMOZC_DIC").map(PathBuf::from))
+                .flatten();
+            let Some(dic) = override_dic.or_else(|| resource_path("remozc.dic"))
             else {
                 log_line("no dictionary path (bundle resources not found); conversion is off");
                 return None;
@@ -158,8 +160,10 @@ pub(crate) fn save_history_soon() {
 
 /// Opens ReMozc's settings application without blocking the input method.
 pub(crate) fn open_settings_app() {
-    let path = std::env::var_os("REMOZC_SETTINGS_APP")
-        .map(PathBuf::from)
+    // REMOZC_SETTINGS_APP overrides the bundled app in development builds only.
+    let path = cfg!(debug_assertions)
+        .then(|| std::env::var_os("REMOZC_SETTINGS_APP").map(PathBuf::from))
+        .flatten()
         .or_else(|| resource_path("ReMozc 設定.app"));
     let Some(path) = path else {
         log_line("settings app path not found");
@@ -219,7 +223,11 @@ fn install_panic_log() {
     std::panic::set_hook(Box::new(move |info| {
         let location = info.location().map_or_else(|| "unknown location".to_string(), |l| l.to_string());
         log_line(&format!("panic at {location}\n{}", std::backtrace::Backtrace::force_capture()));
-        default(info);
+        // The default hook prints the panic message to stderr, and a message
+        // can quote the text being processed: only debug builds call it.
+        if cfg!(debug_assertions) {
+            default(info);
+        }
     }));
 }
 

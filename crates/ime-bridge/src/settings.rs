@@ -361,7 +361,8 @@ define_class!(
     impl SettingsObserver {
         #[unsafe(method(settingsChanged:))]
         fn settings_changed(&self, _note: Option<&NSNotification>) {
-            reload_now();
+            // Never unwind into Foundation's notification dispatch.
+            let _ = std::panic::catch_unwind(reload_now);
         }
     }
 );
