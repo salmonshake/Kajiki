@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 use ime_dict::lex::{LEX_TAG_IGNORE, lex_pos_tag};
 use ime_dict::{Dictionary, Kana2Cache, PosClass, SymbolKind, ZeroQueryKind};
 use rayon::prelude::*;
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashSet, FxHasher};
 
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::collocation;
@@ -1306,57 +1306,149 @@ impl Engine {
         if prefix.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let mut results: Vec<Candidate> = {
-            let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
-            history
-                .starting_with(prefix)
-                .into_iter()
-                .map(|(reading, surface, _)| {
-                    Candidate::new(surface, reading, 0, CandidateSource::History)
-                })
-                .collect()
-        };
 
-        let prefix_chars = prefix.chars().count();
-        let mut dict_cands = Vec::new();
-        let mut surface = String::new();
-        for (reading, m) in self.dict.predictive_search(prefix, 1000) {
-            if reading.chars().count() <= prefix_chars {
-                continue;
+        struct TopEntry {
+            cost: i32,
+            seq: u64,
+            surface: String,
+            reading: String,
+        }
+
+        struct TopK {
+            entries: Vec<TopEntry>,
+            seq: u64,
+            rem: usize,
+        }
+
+        impl TopK {
+            /// Whether a candidate of `cand_cost` can no longer improve the
+            /// bounded Top-K (later candidates have a larger `seq`).
+            #[inline]
+            fn is_full_at(&self, cand_cost: i32) -> bool {
+                self.rem > 0
+                    && self.entries.len() == self.rem
+                    && cand_cost >= self.entries[self.rem - 1].cost
             }
-            // Longer completions are less likely to be what is being typed.
-            let extra = (reading.chars().count() - prefix_chars - 1) as i32;
-            self.dict.for_each_group_entry(m.first, |e| {
-                if !self.predict_ok.get(e.lid as usize).copied().unwrap_or(true) {
+
+            /// Offers one dictionary candidate to the bounded Top-K.
+            fn consider_cand(
+                &mut self,
+                history_seen: &FxHashSet<String>,
+                cand_cost: i32,
+                surface: &str,
+                reading: &str,
+            ) {
+                if self.is_full_at(cand_cost) || history_seen.contains(surface) {
                     return;
                 }
-                surface.clear();
-                self.dict.push_entry_surface(&reading, e.tail, &mut surface);
-                dict_cands.push(Candidate::new(
-                    surface.as_str(),
-                    reading.as_str(),
-                    e.cost as i32 + PREDICT_EXTRA_CHAR_COST * extra,
-                    CandidateSource::Conversion,
-                ));
-            });
+                self.seq += 1;
+                let seq = self.seq;
+                if let Some(pos) = self.entries.iter().position(|e| e.surface == surface) {
+                    if cand_cost < self.entries[pos].cost {
+                        let mut entry = self.entries.remove(pos);
+                        entry.cost = cand_cost;
+                        entry.seq = seq;
+                        entry.reading.clear();
+                        entry.reading.push_str(reading);
+                        let insert_at = self
+                            .entries
+                            .iter()
+                            .position(|e| (e.cost, e.seq) > (cand_cost, seq))
+                            .unwrap_or(self.entries.len());
+                        self.entries.insert(insert_at, entry);
+                    }
+                } else {
+                    let insert_at = self
+                        .entries
+                        .iter()
+                        .position(|e| (e.cost, e.seq) > (cand_cost, seq))
+                        .unwrap_or(self.entries.len());
+                    self.entries.insert(
+                        insert_at,
+                        TopEntry {
+                            cost: cand_cost,
+                            seq,
+                            surface: surface.to_string(),
+                            reading: reading.to_string(),
+                        },
+                    );
+                    if self.entries.len() > self.rem {
+                        self.entries.pop();
+                    }
+                }
+            }
         }
+
+        // History candidates come first, deduplicated by surface.
+        let mut results: Vec<Candidate> = Vec::new();
+        let mut history_seen: FxHashSet<String> = FxHashSet::default();
+        {
+            let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+            for (reading, surface, _) in history.starting_with(prefix) {
+                if results.len() >= limit {
+                    break;
+                }
+                if !history_seen.insert(surface.clone()) {
+                    continue;
+                }
+                results.push(Candidate::new(surface, reading, 0, CandidateSource::History));
+            }
+        }
+        if results.len() >= limit {
+            return results;
+        }
+
+        // Fill the remaining slots with a bounded Top-K of dictionary entries.
+        let rem = limit - results.len();
+        let mut top = TopK {
+            entries: Vec::with_capacity(rem + 1),
+            seq: 0,
+            rem,
+        };
+        let prefix_chars = prefix.chars().count();
+        let mut surface_buf = String::new();
+        self.dict.for_each_predictive(prefix, 1000, |reading, first| {
+            let reading_chars = reading.chars().count();
+            if reading_chars <= prefix_chars {
+                return true;
+            }
+            // Longer completions are less likely to be what is being typed.
+            let extra_cost = PREDICT_EXTRA_CHAR_COST * (reading_chars - prefix_chars - 1) as i32;
+            self.dict.for_each_group_entry_while(first, |e| {
+                let cand_cost = i32::from(e.cost) + extra_cost;
+                // Entries of a group are stored in non-decreasing cost order, so
+                // neither this entry nor any later one can enter the Top-K.
+                if top.is_full_at(cand_cost) {
+                    return false;
+                }
+                if !self.predict_ok(e.lid) {
+                    return true;
+                }
+                surface_buf.clear();
+                self.dict.push_entry_surface(reading, e.tail, &mut surface_buf);
+                top.consider_cand(&history_seen, cand_cost, &surface_buf, reading);
+                true
+            });
+            true
+        });
+
         if let Some(ud) = self.active_user_dict() {
             ud.for_each_completion(prefix, |reading, entry| {
-                let extra = (reading.chars().count() - prefix_chars - 1) as i32;
-                dict_cands.push(Candidate::new(
-                    entry.word.as_str(),
-                    reading,
-                    entry.cost + PREDICT_EXTRA_CHAR_COST * extra,
-                    CandidateSource::Conversion,
-                ));
+                let extra_cost =
+                    PREDICT_EXTRA_CHAR_COST * (reading.chars().count() - prefix_chars - 1) as i32;
+                top.consider_cand(&history_seen, entry.cost + extra_cost, &entry.word, reading);
             });
         }
-        dict_cands.sort_by_key(|c| c.cost);
 
-        results.extend(dict_cands);
-        let mut seen = std::collections::HashSet::with_capacity(results.len());
-        results.retain(|c| seen.insert(c.surface.clone()));
-        results.truncate(limit);
+        results.reserve(top.entries.len());
+        for e in top.entries {
+            results.push(Candidate::new(
+                e.surface,
+                e.reading,
+                e.cost,
+                CandidateSource::Conversion,
+            ));
+        }
         results
     }
 
@@ -2858,7 +2950,7 @@ pub enum EngineError {
 mod tests {
     use super::*;
     use crate::testutil::subset_dictionary;
-    use crate::user_dict::{UserDictEntry, UserPos};
+    use crate::user_dict::{USER_DICT_COST, UserDictEntry, UserPos};
 
     fn engine() -> Engine {
         let config = EngineConfig {
@@ -4092,5 +4184,176 @@ mod tests {
                 .iter()
                 .all(|c| c.surface != "鏡")
         );
+    }
+
+    /// The original all-collect + stable-sort + dedup implementation, used as
+    /// the reference for the bounded Top-K `Engine::predict`.
+    fn predict_reference(e: &Engine, prefix: &str, limit: usize) -> Vec<Candidate> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut results: Vec<Candidate> = {
+            let history = e.history.read().unwrap_or_else(PoisonError::into_inner);
+            history
+                .starting_with(prefix)
+                .into_iter()
+                .map(|(reading, surface, _)| {
+                    Candidate::new(surface, reading, 0, CandidateSource::History)
+                })
+                .collect()
+        };
+
+        let prefix_chars = prefix.chars().count();
+        let mut dict_cands = Vec::new();
+        let mut surface = String::new();
+        for (reading, m) in e.dict.predictive_search(prefix, 1000) {
+            if reading.chars().count() <= prefix_chars {
+                continue;
+            }
+            let extra = (reading.chars().count() - prefix_chars - 1) as i32;
+            e.dict.for_each_group_entry(m.first, |entry| {
+                if !e.predict_ok(entry.lid) {
+                    return;
+                }
+                surface.clear();
+                e.dict.push_entry_surface(&reading, entry.tail, &mut surface);
+                dict_cands.push(Candidate::new(
+                    surface.as_str(),
+                    reading.as_str(),
+                    entry.cost as i32 + PREDICT_EXTRA_CHAR_COST * extra,
+                    CandidateSource::Conversion,
+                ));
+            });
+        }
+        if let Some(ud) = e.active_user_dict() {
+            ud.for_each_completion(prefix, |reading, entry| {
+                let extra = (reading.chars().count() - prefix_chars - 1) as i32;
+                dict_cands.push(Candidate::new(
+                    entry.word.as_str(),
+                    reading,
+                    entry.cost + PREDICT_EXTRA_CHAR_COST * extra,
+                    CandidateSource::Conversion,
+                ));
+            });
+        }
+        dict_cands.sort_by_key(|c| c.cost);
+
+        results.extend(dict_cands);
+        let mut seen = std::collections::HashSet::with_capacity(results.len());
+        results.retain(|c| seen.insert(c.surface.clone()));
+        results.truncate(limit);
+        results
+    }
+
+    fn predict_scenario_engine() -> Engine {
+        let pos_names = vec![
+            "BOS/EOS,*,*,*,*,*,*".to_string(),
+            "名詞,一般,*,*,*,*,*".to_string(),
+        ];
+        let entries = vec![
+            // The exact reading is not a completion.
+            entry("あ", 1, 1, 1, "亜"),
+            // Same-cost tie inside one reading group (builder order is by surface).
+            entry("あい", 1, 1, 5000, "愛"),
+            entry("あい", 1, 1, 5000, "藍"),
+            // Longer readings for the 2- and 3-char prefixes.
+            entry("あいう", 1, 1, 1000, "愛宇"),
+            entry("あいえ", 1, 1, 1000, "愛絵"),
+            entry("あいか", 1, 1, 100, "藍花"),
+            entry("あいこ", 1, 1, 100, "愛子"),
+            entry("あお", 1, 1, 300, "青"),
+            entry("あき", 1, 1, 100, "秋"),
+            // Same surface as the earlier "あい" entry, but cheaper.
+            entry("あめ", 1, 1, 100, "愛"),
+            entry("あめ", 1, 1, 100, "雨"),
+            entry("あいうえ", 1, 1, 100, "愛上"),
+            entry("あいうお", 1, 1, 100, "愛魚"),
+            entry("あいうか", 1, 1, 50, "愛宇花"),
+            // A 5-char reading pays the extra-character cost.
+            entry("あいうえお", 1, 1, 10, "愛上魚"),
+        ];
+        Engine::new(
+            build_engine_dict(entries, None, pos_names),
+            EngineConfig::default(),
+        )
+        .expect("predict scenario engine")
+    }
+
+    #[test]
+    fn predict_matches_reference_for_prefixes_limits_and_sources() {
+        let e = predict_scenario_engine();
+        // Two readings of the same surface exercise history dedup; the newer
+        // one must win.
+        e.learn(&Candidate::new("愛", "あい", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new("愛", "あめ", 0, CandidateSource::Conversion));
+        e.set_user_dictionary(user_dictionary(vec![
+            // Cheaper duplicate of a dictionary surface.
+            user_entry("あい", "藍", UserPos::Noun),
+            user_entry("あお", "青空", UserPos::Noun),
+            user_entry("あき", "秋風", UserPos::Noun),
+            user_entry("あめ", "雨粒", UserPos::Noun),
+        ]));
+
+        for prefix in ["あ", "あい", "あいう"] {
+            for limit in [1, 3, 5, 10] {
+                let got = e.predict(prefix, limit);
+                let want = predict_reference(&e, prefix, limit);
+                assert_eq!(got, want, "prefix={prefix:?} limit={limit}");
+                assert!(got.len() <= limit, "prefix={prefix:?} limit={limit}");
+            }
+        }
+
+        // Newest history entry wins the surface dedup and short-circuits the
+        // dictionary scan when it already fills the limit.
+        let history_only = e.predict("あ", 1);
+        assert_eq!(history_only.len(), 1);
+        assert_eq!(history_only[0].surface, "愛");
+        assert_eq!(history_only[0].reading, "あめ");
+        assert_eq!(history_only[0].source, CandidateSource::History);
+
+        // The user dictionary entry replaces the dearer same-surface entry.
+        let completed = e.predict("あ", 10);
+        let ran = completed
+            .iter()
+            .find(|c| c.surface == "藍")
+            .expect("user dictionary completion");
+        assert_eq!(ran.reading, "あい");
+        assert_eq!(ran.cost, USER_DICT_COST);
+        assert_eq!(ran.source, CandidateSource::Conversion);
+    }
+
+    #[test]
+    fn predict_orders_ties_and_later_cheaper_duplicate_surface() {
+        let pos_names = vec![
+            "BOS/EOS,*,*,*,*,*,*".to_string(),
+            "名詞,一般,*,*,*,*,*".to_string(),
+        ];
+        let entries = vec![
+            // Same cost, same group: builder order is by surface.
+            entry("あい", 1, 1, 100, "愛"),
+            entry("あい", 1, 1, 100, "藍"),
+            // Same cost, later readings keep their encounter order.
+            entry("あお", 1, 1, 100, "青"),
+            entry("あき", 1, 1, 100, "秋"),
+            // The same surface appears later with a lower cost.
+            entry("あめ", 1, 1, 50, "愛"),
+        ];
+        let e = Engine::new(
+            build_engine_dict(entries, None, pos_names),
+            EngineConfig::default(),
+        )
+        .expect("predict tie engine");
+
+        let got = e.predict("あ", 10);
+        let want = predict_reference(&e, "あ", 10);
+        assert_eq!(got, want);
+        assert_eq!(
+            surfaces(&got),
+            vec!["愛", "藍", "青", "秋"],
+            "later cheaper 愛 must keep the first slot"
+        );
+        assert_eq!(got[0].reading, "あめ");
+        assert_eq!(got[0].cost, 50);
+        assert_eq!(got[1].reading, "あい");
     }
 }
