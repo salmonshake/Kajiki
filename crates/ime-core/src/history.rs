@@ -1,8 +1,9 @@
-use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::candidate::Candidate;
 
@@ -26,6 +27,23 @@ pub const MAX_BIGRAMS_PER_KEY: usize = 16;
 
 /// Maximum number of chars for a surface stored in bigram history.
 pub const MAX_BIGRAM_SURFACE_CHARS: usize = 20;
+
+/// `overlay` がこれを超えたら `base_entries` へ線形マージする。
+const OVERLAY_MERGE_THRESHOLD: usize = 512;
+
+const SNAPSHOT_MAGIC: &[u8; 8] = b"RMZCHIST";
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_LEN: usize = 44;
+const SNAPSHOT_ENTRY_LEN: usize = 20;
+const SNAPSHOT_CHECKSUM_LEN: usize = 8;
+
+/// 最小の boundary レコード長: r_len(4) + r(0) + len_count(2) + lengths(0)
+/// + count(4) + last_used(8)。
+const MIN_BOUNDARY_RECORD_LEN: usize = 18;
+/// 最小の bigram レコード長: p_len(4) + prev(0) + f_count(4)。
+const MIN_BIGRAM_RECORD_LEN: usize = 8;
+/// 最小の follower レコード長: n_len(4) + next(0) + count(4) + last_used(8)。
+const MIN_FOLLOWER_RECORD_LEN: usize = 16;
 
 /// Returns true if `s` is eligible as a prev/next surface in bigram history
 /// (non-empty, within length cap, no control chars, not purely whitespace or
@@ -65,25 +83,407 @@ pub struct BoundaryEntry {
     pub last_used: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// キー（`reading\t surface`）を `base_arena` の 1 スライスとして指す固定長
+/// レコード。計 24 バイトでパディングはない。
+#[derive(Debug, Clone, Copy)]
+struct PackedEntry {
+    start: u32,
+    len: u32,
+    tab_off: u32,
+    /// 0 は削除済み（forget のトゥームストーン）
+    count: u32,
+    last_used: u64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct UserHistory {
-    /// キーは format!("{reading}\t{surface}")
-    entries: HashMap<String, HistoryEntry>,
+    /// キー文字列をキー昇順で連結したもの。
+    base_arena: String,
+    /// キーの UTF-8 バイト昇順・一意なインデックス。
+    base_entries: Vec<PackedEntry>,
+    /// `base_entries` に未登録のキーだけを保持する（`count > 0` のみ）。
+    overlay: BTreeMap<Box<str>, HistoryEntry>,
+    /// 生存エントリ総数（`len()` / `is_empty()` を O(1) にする）。
+    live_count: usize,
     clock: u64,
-    /// Last reset sequence applied; older resets are ignored. Missing from
-    /// histories saved before resets existed, hence the default.
-    #[serde(default)]
     reset_seq: u64,
     /// Reading -> learned segment char lengths.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     boundaries: HashMap<String, BoundaryEntry>,
     /// Preceding committed surface -> following committed surfaces.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     bigrams: HashMap<String, HashMap<String, HistoryEntry>>,
 }
 
-fn make_key(reading: &str, surface: &str) -> String {
-    format!("{reading}\t{surface}")
+/// JSON 出力用のプロキシ。従来のスキーマと完全互換にする。
+#[derive(Serialize)]
+struct UserHistoryJson {
+    entries: HashMap<String, HistoryEntry>,
+    clock: u64,
+    reset_seq: u64,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    boundaries: HashMap<String, BoundaryEntry>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    bigrams: HashMap<String, HashMap<String, HistoryEntry>>,
+}
+
+/// JSON 入力用のプロキシ。旧バージョンで欠けていたフィールドは default で補う。
+#[derive(Deserialize)]
+struct UserHistoryJsonInput {
+    #[serde(default)]
+    entries: HashMap<String, HistoryEntry>,
+    #[serde(default)]
+    clock: u64,
+    #[serde(default)]
+    reset_seq: u64,
+    #[serde(default)]
+    boundaries: HashMap<String, BoundaryEntry>,
+    #[serde(default)]
+    bigrams: HashMap<String, HashMap<String, HistoryEntry>>,
+}
+
+fn cmp_key_parts(key: &str, reading: &str, surface: &str) -> Ordering {
+    let key_bytes = key.as_bytes();
+    let mut index = 0usize;
+    for part in [reading.as_bytes(), b"\t".as_slice(), surface.as_bytes()] {
+        for &expected in part {
+            let Some(&actual) = key_bytes.get(index) else {
+                return Ordering::Less;
+            };
+            index += 1;
+            if actual != expected {
+                return actual.cmp(&expected);
+            }
+        }
+    }
+    key_bytes.len().cmp(&index)
+}
+
+/// `reading\t surface` をヒープ確保なしで作れるときはスタック上で作って渡す。
+fn with_key_str<R>(reading: &str, surface: &str, f: impl FnOnce(&str) -> R) -> R {
+    let total = reading
+        .len()
+        .saturating_add(surface.len())
+        .saturating_add(1);
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        buf[..reading.len()].copy_from_slice(reading.as_bytes());
+        buf[reading.len()] = b'\t';
+        let surface_start = reading.len() + 1;
+        buf[surface_start..total].copy_from_slice(surface.as_bytes());
+        let key = std::str::from_utf8(&buf[..total]).expect("reading and surface are UTF-8");
+        f(key)
+    } else {
+        f(&format!("{reading}\t{surface}"))
+    }
+}
+
+/// 順位付け: `last_used` が大きい方が高く、同値なら `(reading, surface)`
+/// 昇順の方が高い。`Ordering::Less` は `a` の方が上位であることを表す。
+#[inline]
+fn entry_rank_cmp(
+    a_reading: &str,
+    a_surface: &str,
+    a: HistoryEntry,
+    b_reading: &str,
+    b_surface: &str,
+    b: HistoryEntry,
+) -> Ordering {
+    b.last_used
+        .cmp(&a.last_used)
+        .then_with(|| a_reading.cmp(b_reading))
+        .then_with(|| a_surface.cmp(b_surface))
+}
+
+/// 上位 `limit` 件を降順に保ちながら 1 件を提示する。同一 surface は上位の
+/// ものだけを残す。
+#[inline]
+fn offer_top<'a>(
+    top: &mut Vec<(&'a str, &'a str, HistoryEntry)>,
+    reading: &'a str,
+    surface: &'a str,
+    entry: HistoryEntry,
+    limit: usize,
+) {
+    if let Some(pos) = top.iter().position(|item| item.1 == surface) {
+        let (existing_reading, existing_surface, existing_entry) = top[pos];
+        // 新しい方が上位のときだけ置換する。走査順は常に降順ではないため、
+        // 既存の同一 surface より上位になり得る。
+        if entry_rank_cmp(
+            reading,
+            surface,
+            entry,
+            existing_reading,
+            existing_surface,
+            existing_entry,
+        ) == Ordering::Less
+        {
+            top.remove(pos);
+            let at = top.partition_point(|item| {
+                entry_rank_cmp(item.0, item.1, item.2, reading, surface, entry) == Ordering::Less
+            });
+            top.insert(at, (reading, surface, entry));
+        }
+        return;
+    }
+    if top.len() >= limit {
+        let (worst_reading, worst_surface, worst_entry) = top[limit - 1];
+        if entry_rank_cmp(
+            reading,
+            surface,
+            entry,
+            worst_reading,
+            worst_surface,
+            worst_entry,
+        ) != Ordering::Less
+        {
+            return;
+        }
+        top.pop();
+    }
+    let at = top.partition_point(|item| {
+        entry_rank_cmp(item.0, item.1, item.2, reading, surface, entry) == Ordering::Less
+    });
+    top.insert(at, (reading, surface, entry));
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn invalid_snapshot() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid history snapshot")
+}
+
+fn push_u16(buf: &mut Vec<u8>, value: u16) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(buf: &mut Vec<u8>, value: u32) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(buf: &mut Vec<u8>, value: u64) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn le_u32_at(bytes: &[u8], offset: usize) -> std::io::Result<u32> {
+    let end = offset.checked_add(4).ok_or_else(invalid_snapshot)?;
+    let slice = bytes.get(offset..end).ok_or_else(invalid_snapshot)?;
+    Ok(u32::from_le_bytes(
+        slice.try_into().map_err(|_| invalid_snapshot())?,
+    ))
+}
+
+fn le_u64_at(bytes: &[u8], offset: usize) -> std::io::Result<u64> {
+    let end = offset.checked_add(8).ok_or_else(invalid_snapshot)?;
+    let slice = bytes.get(offset..end).ok_or_else(invalid_snapshot)?;
+    Ok(u64::from_le_bytes(
+        slice.try_into().map_err(|_| invalid_snapshot())?,
+    ))
+}
+
+struct SnapshotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn take(&mut self, len: usize) -> std::io::Result<&'a [u8]> {
+        let end = self.pos.checked_add(len).ok_or_else(invalid_snapshot)?;
+        if end > self.bytes.len() {
+            return Err(invalid_snapshot());
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u16(&mut self) -> std::io::Result<u16> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> std::io::Result<u32> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> std::io::Result<u64> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn utf8(&mut self, len: usize) -> std::io::Result<&'a str> {
+        std::str::from_utf8(self.take(len)?).map_err(|_| invalid_snapshot())
+    }
+}
+
+/// バイナリスナップショットをデコードする。壊れた入力ではパニックせず
+/// `InvalidData` を返す。
+fn decode_binary(bytes: &[u8]) -> std::io::Result<UserHistory> {
+    if bytes.len() < SNAPSHOT_HEADER_LEN + SNAPSHOT_CHECKSUM_LEN {
+        return Err(invalid_snapshot());
+    }
+    let body_len = bytes.len() - SNAPSHOT_CHECKSUM_LEN;
+    let (body, checksum_bytes) = bytes.split_at(body_len);
+    let stored = u64::from_le_bytes(checksum_bytes.try_into().map_err(|_| invalid_snapshot())?);
+    if fnv1a64(body) != stored {
+        return Err(invalid_snapshot());
+    }
+
+    if body.get(..8) != Some(SNAPSHOT_MAGIC.as_slice()) {
+        return Err(invalid_snapshot());
+    }
+    if le_u32_at(body, 8)? != SNAPSHOT_VERSION {
+        return Err(invalid_snapshot());
+    }
+    let reset_seq = le_u64_at(body, 12)?;
+    let clock = le_u64_at(body, 20)?;
+    let entries_len = le_u32_at(body, 28)? as usize;
+    let arena_len = le_u32_at(body, 32)? as usize;
+    let boundaries_len = le_u32_at(body, 36)? as usize;
+    let bigrams_len = le_u32_at(body, 40)? as usize;
+
+    let entries_bytes = entries_len
+        .checked_mul(SNAPSHOT_ENTRY_LEN)
+        .ok_or_else(invalid_snapshot)?;
+    let arena_end = SNAPSHOT_HEADER_LEN
+        .checked_add(arena_len)
+        .ok_or_else(invalid_snapshot)?;
+    let arena_bytes = body
+        .get(SNAPSHOT_HEADER_LEN..arena_end)
+        .ok_or_else(invalid_snapshot)?;
+    let arena_str = std::str::from_utf8(arena_bytes).map_err(|_| invalid_snapshot())?;
+    let entries_end = arena_end
+        .checked_add(entries_bytes)
+        .ok_or_else(invalid_snapshot)?;
+    let record_bytes = body
+        .get(arena_end..entries_end)
+        .ok_or_else(invalid_snapshot)?;
+    let offset = entries_end;
+
+    let mut base_entries = Vec::with_capacity(entries_len);
+    let mut start = 0usize;
+    let mut previous_key: Option<&str> = None;
+    let (records, _) = record_bytes.as_chunks::<SNAPSHOT_ENTRY_LEN>();
+    for record in records {
+        let len = u32::from_le_bytes([record[0], record[1], record[2], record[3]]) as usize;
+        let tab_off = u32::from_le_bytes([record[4], record[5], record[6], record[7]]) as usize;
+        let count = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
+        let last_used = u64::from_le_bytes([
+            record[12], record[13], record[14], record[15], record[16], record[17], record[18],
+            record[19],
+        ]);
+        let end = start.checked_add(len).ok_or_else(invalid_snapshot)?;
+        if end > arena_bytes.len() || tab_off >= len {
+            return Err(invalid_snapshot());
+        }
+        let key = arena_str.get(start..end).ok_or_else(invalid_snapshot)?;
+        if arena_bytes[start + tab_off] != b'\t' {
+            return Err(invalid_snapshot());
+        }
+        if let Some(previous) = previous_key
+            && previous >= key
+        {
+            return Err(invalid_snapshot());
+        }
+        previous_key = Some(key);
+        let start_u32 = u32::try_from(start).map_err(|_| invalid_snapshot())?;
+        let len_u32 = u32::try_from(len).map_err(|_| invalid_snapshot())?;
+        let tab_u32 = u32::try_from(tab_off).map_err(|_| invalid_snapshot())?;
+        base_entries.push(PackedEntry {
+            start: start_u32,
+            len: len_u32,
+            tab_off: tab_u32,
+            count,
+            last_used,
+        });
+        start = end;
+    }
+    if start != arena_bytes.len() {
+        return Err(invalid_snapshot());
+    }
+    let base_arena = arena_str.to_string();
+    let live_count = base_entries.iter().filter(|entry| entry.count > 0).count();
+
+    let mut reader = SnapshotReader::new(&body[offset..]);
+    if boundaries_len > reader.remaining() / MIN_BOUNDARY_RECORD_LEN {
+        return Err(invalid_snapshot());
+    }
+    let mut boundaries = HashMap::with_capacity(boundaries_len);
+    for _ in 0..boundaries_len {
+        let reading_len = reader.u32()? as usize;
+        let reading = reader.utf8(reading_len)?.to_string();
+        let length_count = reader.u16()? as usize;
+        if length_count > reader.remaining() / 2 {
+            return Err(invalid_snapshot());
+        }
+        let mut lengths = Vec::with_capacity(length_count);
+        for _ in 0..length_count {
+            lengths.push(reader.u16()?);
+        }
+        let count = reader.u32()?;
+        let last_used = reader.u64()?;
+        boundaries.insert(
+            reading,
+            BoundaryEntry {
+                lengths,
+                count,
+                last_used,
+            },
+        );
+    }
+
+    if bigrams_len > reader.remaining() / MIN_BIGRAM_RECORD_LEN {
+        return Err(invalid_snapshot());
+    }
+    let mut bigrams = HashMap::with_capacity(bigrams_len);
+    for _ in 0..bigrams_len {
+        let prev_len = reader.u32()? as usize;
+        let prev = reader.utf8(prev_len)?.to_string();
+        let follower_count = reader.u32()? as usize;
+        if follower_count > reader.remaining() / MIN_FOLLOWER_RECORD_LEN {
+            return Err(invalid_snapshot());
+        }
+        let mut followers = HashMap::with_capacity(follower_count);
+        for _ in 0..follower_count {
+            let next_len = reader.u32()? as usize;
+            let next = reader.utf8(next_len)?.to_string();
+            let count = reader.u32()?;
+            let last_used = reader.u64()?;
+            followers.insert(next, HistoryEntry { count, last_used });
+        }
+        bigrams.insert(prev, followers);
+    }
+
+    if reader.remaining() != 0 {
+        return Err(invalid_snapshot());
+    }
+
+    Ok(UserHistory {
+        base_arena,
+        base_entries,
+        overlay: BTreeMap::new(),
+        live_count,
+        clock,
+        reset_seq,
+        boundaries,
+        bigrams,
+    })
 }
 
 impl UserHistory {
@@ -92,15 +492,126 @@ impl UserHistory {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.live_count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.live_count == 0
     }
 
     pub fn reset_seq(&self) -> u64 {
         self.reset_seq
+    }
+
+    fn base_key(&self, entry: PackedEntry) -> &str {
+        let start = entry.start as usize;
+        let end = start + entry.len as usize;
+        &self.base_arena[start..end]
+    }
+
+    fn find_base(&self, reading: &str, surface: &str) -> Option<usize> {
+        if self.base_entries.is_empty() {
+            return None;
+        }
+        self.base_entries
+            .binary_search_by(|entry| cmp_key_parts(self.base_key(*entry), reading, surface))
+            .ok()
+    }
+
+    /// `base_entries` の生存分と `overlay` をキー昇順で 1 回ずつ走査する。
+    /// コールバックには `(key, tab_off, count, last_used)` が渡る。
+    fn for_each_merged_live<'a, F>(&'a self, mut f: F)
+    where
+        F: FnMut(&'a str, u32, u32, u64),
+    {
+        let mut base = self
+            .base_entries
+            .iter()
+            .copied()
+            .filter(|entry| entry.count > 0);
+        let mut base_next = base.next();
+        let mut overlay = self.overlay.iter();
+        let mut overlay_next = overlay.next();
+        loop {
+            match (base_next, overlay_next) {
+                (None, None) => break,
+                (Some(entry), None) => {
+                    f(
+                        self.base_key(entry),
+                        entry.tab_off,
+                        entry.count,
+                        entry.last_used,
+                    );
+                    base_next = base.next();
+                }
+                (None, Some((key, entry))) => {
+                    let key_str: &str = key;
+                    f(
+                        key_str,
+                        key_str.find('\t').unwrap_or(key_str.len()) as u32,
+                        entry.count,
+                        entry.last_used,
+                    );
+                    overlay_next = overlay.next();
+                }
+                (Some(entry), Some((key, overlay_entry))) => {
+                    let base_key = self.base_key(entry);
+                    let key_str: &str = key;
+                    match base_key.as_bytes().cmp(key_str.as_bytes()) {
+                        Ordering::Less => {
+                            f(base_key, entry.tab_off, entry.count, entry.last_used);
+                            base_next = base.next();
+                        }
+                        Ordering::Greater => {
+                            f(
+                                key_str,
+                                key_str.find('\t').unwrap_or(key_str.len()) as u32,
+                                overlay_entry.count,
+                                overlay_entry.last_used,
+                            );
+                            overlay_next = overlay.next();
+                        }
+                        Ordering::Equal => {
+                            // The invariant says this cannot happen, but prefer
+                            // the overlay entry if it ever does.
+                            f(
+                                key_str,
+                                key_str.find('\t').unwrap_or(key_str.len()) as u32,
+                                overlay_entry.count,
+                                overlay_entry.last_used,
+                            );
+                            base_next = base.next();
+                            overlay_next = overlay.next();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `base_entries`（生存分）と `overlay` を 2 ポインタ線形マージし、
+    /// 新しい `base_arena` / `base_entries` にする。
+    fn compact_in_memory(&mut self) {
+        let mut arena = String::with_capacity(
+            self.base_arena.len() + self.overlay.keys().map(|key| key.len()).sum::<usize>(),
+        );
+        let mut entries = Vec::with_capacity(self.live_count);
+        self.for_each_merged_live(|key, tab_off, count, last_used| {
+            let start = arena.len();
+            let len = key.len();
+            arena.push_str(key);
+            entries.push(PackedEntry {
+                start: start as u32,
+                len: len as u32,
+                tab_off,
+                count,
+                last_used,
+            });
+        });
+        self.base_arena = arena;
+        self.base_entries = entries;
+        self.overlay.clear();
+        self.live_count = self.base_entries.len();
     }
 
     /// Applies a reset request that is newer than the last one seen. Replaying
@@ -110,9 +621,12 @@ impl UserHistory {
         if seq <= self.reset_seq {
             return false;
         }
-        self.entries.clear();
+        self.base_arena.clear();
+        self.base_entries.clear();
+        self.overlay.clear();
         self.boundaries.clear();
         self.bigrams.clear();
+        self.live_count = 0;
         self.clock = 0;
         self.reset_seq = seq;
         true
@@ -125,15 +639,42 @@ impl UserHistory {
             return;
         }
         self.clock = self.clock.saturating_add(1);
-        let key = make_key(reading, surface);
-        let entry = self.entries.entry(key).or_insert(HistoryEntry {
-            count: 0,
-            last_used: self.clock,
-        });
-        entry.count = entry.count.saturating_add(1);
-        entry.last_used = self.clock;
-        if self.entries.len() > MAX_ENTRIES {
+        let last_used = self.clock;
+        if let Some(index) = self.find_base(reading, surface) {
+            let entry = &mut self.base_entries[index];
+            if entry.count == 0 {
+                self.live_count += 1;
+            }
+            entry.count = entry.count.saturating_add(1);
+            entry.last_used = last_used;
+        } else {
+            let overlay = &mut self.overlay;
+            let mut inserted = false;
+            with_key_str(reading, surface, |key| match overlay.get_mut(key) {
+                Some(entry) => {
+                    entry.count = entry.count.saturating_add(1);
+                    entry.last_used = last_used;
+                }
+                None => {
+                    overlay.insert(
+                        key.into(),
+                        HistoryEntry {
+                            count: 1,
+                            last_used,
+                        },
+                    );
+                    inserted = true;
+                }
+            });
+            if inserted {
+                self.live_count += 1;
+            }
+        }
+        if self.live_count > MAX_ENTRIES {
             self.prune(MAX_ENTRIES);
+        }
+        if self.overlay.len() > OVERLAY_MERGE_THRESHOLD {
+            self.compact_in_memory();
         }
     }
 
@@ -399,16 +940,24 @@ impl UserHistory {
     }
 
     pub fn get(&self, reading: &str, surface: &str) -> Option<HistoryEntry> {
-        if self.entries.is_empty() {
+        if self.live_count == 0 {
             return None;
         }
-        self.entries.get(&make_key(reading, surface)).copied()
+        if let Some(index) = self.find_base(reading, surface) {
+            let entry = self.base_entries[index];
+            return (entry.count > 0).then_some(HistoryEntry {
+                count: entry.count,
+                last_used: entry.last_used,
+            });
+        }
+        let overlay = &self.overlay;
+        with_key_str(reading, surface, |key| overlay.get(key).copied())
     }
 
     /// 候補を並べ替える（安定）: 履歴のある候補（キーは各候補の reading と surface）を先頭に集め、last_used の大きい順に並べる。
     /// 履歴の無い候補は元の相対順のまま後ろに続く。
     pub fn rerank(&self, candidates: &mut Vec<Candidate>) {
-        if self.entries.is_empty() || candidates.len() <= 1 {
+        if self.is_empty() || candidates.len() <= 1 {
             return;
         }
         let mut with_history: Vec<(u64, Candidate)> = Vec::new();
@@ -427,56 +976,411 @@ impl UserHistory {
 
     /// last_used の大きい順に max 件だけ残す。
     pub fn prune(&mut self, max: usize) {
-        if self.entries.len() <= max {
+        if self.live_count <= max {
             return;
         }
         if max == 0 {
-            self.entries.clear();
+            self.base_arena.clear();
+            self.base_entries.clear();
+            self.overlay.clear();
+            self.live_count = 0;
             return;
         }
-        let mut items: Vec<(String, HistoryEntry)> = self.entries.drain().collect();
-        items.sort_by_key(|(_, entry)| Reverse(entry.last_used));
+        let mut items: Vec<(String, HistoryEntry)> = Vec::with_capacity(self.live_count);
+        self.for_each_merged_live(|key, _, count, last_used| {
+            items.push((key.to_string(), HistoryEntry { count, last_used }));
+        });
+        items.sort_by(|a, b| {
+            b.1.last_used
+                .cmp(&a.1.last_used)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         items.truncate(max);
-        self.entries = items.into_iter().collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut arena = String::with_capacity(items.iter().map(|(key, _)| key.len()).sum());
+        let mut base_entries = Vec::with_capacity(items.len());
+        for (key, entry) in items {
+            let Some(tab_off) = key.find('\t') else {
+                continue;
+            };
+            let start = arena.len();
+            let len = key.len();
+            arena.push_str(&key);
+            base_entries.push(PackedEntry {
+                start: start as u32,
+                len: len as u32,
+                tab_off: tab_off as u32,
+                count: entry.count,
+                last_used: entry.last_used,
+            });
+        }
+        self.base_arena = arena;
+        self.base_entries = base_entries;
+        self.overlay.clear();
+        self.live_count = self.base_entries.len();
     }
 
     /// 消したら true。
     pub fn forget(&mut self, reading: &str, surface: &str) -> bool {
-        self.entries.remove(&make_key(reading, surface)).is_some()
+        if let Some(index) = self.find_base(reading, surface) {
+            let entry = &mut self.base_entries[index];
+            if entry.count > 0 {
+                entry.count = 0;
+                self.live_count -= 1;
+                return true;
+            }
+            return false;
+        }
+        let overlay = &mut self.overlay;
+        let removed = with_key_str(reading, surface, |key| overlay.remove(key).is_some());
+        if removed {
+            self.live_count -= 1;
+        }
+        removed
     }
 
     /// Entries whose reading starts with `prefix` and is longer than it
     /// (in chars), newest first (`last_used` descending), as (reading, surface, entry).
     pub fn starting_with(&self, prefix: &str) -> Vec<(String, String, HistoryEntry)> {
-        if self.entries.is_empty() {
+        if self.live_count == 0 {
             return Vec::new();
         }
-        let prefix_chars = prefix.chars().count();
-        let mut matches: Vec<(String, String, HistoryEntry)> = self
-            .entries
-            .iter()
-            .filter_map(|(key, &entry)| {
-                let (reading, surface) = key.split_once('\t')?;
-                if reading.starts_with(prefix) && reading.chars().count() > prefix_chars {
-                    Some((reading.to_string(), surface.to_string(), entry))
-                } else {
-                    None
+        let mut matches: Vec<(String, String, HistoryEntry)> = Vec::new();
+        let start = self
+            .base_entries
+            .partition_point(|entry| self.base_key(*entry) < prefix);
+        let rest = &self.base_entries[start..];
+        let end = rest.partition_point(|entry| self.base_key(*entry).starts_with(prefix));
+        for &entry in &rest[..end] {
+            let key = self.base_key(entry);
+            if entry.count > 0 && (entry.tab_off as usize) > prefix.len() {
+                let tab = entry.tab_off as usize;
+                matches.push((
+                    key[..tab].to_string(),
+                    key[tab + 1..].to_string(),
+                    HistoryEntry {
+                        count: entry.count,
+                        last_used: entry.last_used,
+                    },
+                ));
+            }
+        }
+        if !self.overlay.is_empty() {
+            for (key, entry) in self
+                .overlay
+                .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            {
+                let key_str: &str = key;
+                if !key_str.starts_with(prefix) {
+                    break;
                 }
-            })
-            .collect();
-        matches.sort_by_key(|(_, _, entry)| Reverse(entry.last_used));
+                let Some((reading, surface)) = key_str.split_once('\t') else {
+                    continue;
+                };
+                if reading.len() > prefix.len() {
+                    matches.push((reading.to_string(), surface.to_string(), *entry));
+                }
+            }
+        }
+        matches.sort_by(|a, b| {
+            b.2.last_used
+                .cmp(&a.2.last_used)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
         matches
     }
 
-    /// Collects all distinct readings currently stored in `entries`.
-    pub fn collect_readings(&self) -> rustc_hash::FxHashSet<String> {
-        self.entries
-            .keys()
-            .filter_map(|k| k.split_once('\t').map(|(r, _)| r.to_string()))
+    /// Bounded Top-K variant of [`Self::starting_with`]. Returns at most
+    /// `limit` entries, deduplicated by surface exactly like `Engine::predict`.
+    pub fn starting_with_top(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<(String, String, HistoryEntry)> {
+        if prefix.is_empty() || limit == 0 || self.live_count == 0 {
+            return Vec::new();
+        }
+        let mut top: Vec<(&str, &str, HistoryEntry)> =
+            Vec::with_capacity(limit.min(self.live_count));
+
+        let start = self
+            .base_entries
+            .partition_point(|entry| self.base_key(*entry) < prefix);
+        let rest = &self.base_entries[start..];
+        let end = rest.partition_point(|entry| self.base_key(*entry).starts_with(prefix));
+        // Walk the range from the high-key end: in practice recent entries are
+        // spread across the key range, and starting with newer candidates lets
+        // the `last_used` cut-off reject the bulk of the range immediately.
+        for &entry in rest[..end].iter().rev() {
+            // 99% 以上は arena を読まずにここで落とす。
+            if entry.count == 0 || (entry.tab_off as usize) <= prefix.len() {
+                continue;
+            }
+            if top.len() == limit {
+                let worst_last_used = top[limit - 1].2.last_used;
+                if entry.last_used < worst_last_used {
+                    continue;
+                }
+                if entry.last_used == worst_last_used {
+                    let (worst_reading, worst_surface, _) = top[limit - 1];
+                    let key = self.base_key(entry);
+                    let tab = entry.tab_off as usize;
+                    if (&key[..tab], &key[tab + 1..]) > (worst_reading, worst_surface) {
+                        continue;
+                    }
+                }
+            }
+            let key = self.base_key(entry);
+            let tab = entry.tab_off as usize;
+            offer_top(
+                &mut top,
+                &key[..tab],
+                &key[tab + 1..],
+                HistoryEntry {
+                    count: entry.count,
+                    last_used: entry.last_used,
+                },
+                limit,
+            );
+        }
+
+        if !self.overlay.is_empty() {
+            for (key, entry) in self
+                .overlay
+                .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            {
+                let key_str: &str = key;
+                if !key_str.starts_with(prefix) {
+                    break;
+                }
+                let Some((reading, surface)) = key_str.split_once('\t') else {
+                    continue;
+                };
+                if reading.len() <= prefix.len() {
+                    continue;
+                }
+                if top.len() == limit {
+                    let worst_last_used = top[limit - 1].2.last_used;
+                    if entry.last_used < worst_last_used {
+                        continue;
+                    }
+                    if entry.last_used == worst_last_used {
+                        let (worst_reading, worst_surface, _) = top[limit - 1];
+                        if (reading, surface) > (worst_reading, worst_surface) {
+                            continue;
+                        }
+                    }
+                }
+                offer_top(&mut top, reading, surface, *entry, limit);
+            }
+        }
+
+        top.into_iter()
+            .map(|(reading, surface, entry)| (reading.to_string(), surface.to_string(), entry))
             .collect()
     }
 
-    /// JSON で保存する。親ディレクトリが無ければ作る。path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に書いてから rename する。
+    /// `reading` を読みに持つ生存エントリがあるか。surface は問わない。
+    pub fn has_reading(&self, reading: &str) -> bool {
+        if reading.is_empty() || self.live_count == 0 {
+            return false;
+        }
+        with_key_str(reading, "", |prefix| {
+            let start = self
+                .base_entries
+                .partition_point(|entry| self.base_key(*entry) < prefix);
+            for entry in &self.base_entries[start..] {
+                let key = self.base_key(*entry);
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                if entry.count > 0 {
+                    return true;
+                }
+            }
+            if !self.overlay.is_empty()
+                && let Some((key, _)) = self
+                    .overlay
+                    .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+                    .next()
+            {
+                let key_str: &str = key;
+                return key_str.starts_with(prefix);
+            }
+            false
+        })
+    }
+
+    /// Collects all distinct readings currently stored in the live entries.
+    pub fn collect_readings(&self) -> rustc_hash::FxHashSet<String> {
+        let mut readings = rustc_hash::FxHashSet::default();
+        self.for_each_merged_live(|key, tab_off, _, _| {
+            if let Some(reading) = key.get(..tab_off as usize) {
+                readings.insert(reading.to_string());
+            }
+        });
+        readings
+    }
+
+    /// バイナリスナップショットを返す。`&self` のまま `base` と `overlay` を
+    /// マージしてエンコードする。
+    fn encode_binary_ref(&self) -> Vec<u8> {
+        let mut entries_len = 0usize;
+        let mut arena_len = 0usize;
+        self.for_each_merged_live(|key, _, _, _| {
+            entries_len += 1;
+            arena_len += key.len();
+        });
+        let capacity = SNAPSHOT_HEADER_LEN
+            .saturating_add(arena_len)
+            .saturating_add(entries_len.saturating_mul(SNAPSHOT_ENTRY_LEN))
+            .saturating_add(SNAPSHOT_CHECKSUM_LEN);
+        let mut buf = Vec::with_capacity(capacity);
+
+        let mut header = [0u8; SNAPSHOT_HEADER_LEN];
+        header[0..8].copy_from_slice(SNAPSHOT_MAGIC);
+        header[8..12].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        header[12..20].copy_from_slice(&self.reset_seq.to_le_bytes());
+        header[20..28].copy_from_slice(&self.clock.to_le_bytes());
+        header[28..32].copy_from_slice(
+            &u32::try_from(entries_len)
+                .expect("history entry count fits u32")
+                .to_le_bytes(),
+        );
+        header[32..36].copy_from_slice(
+            &u32::try_from(arena_len)
+                .expect("history arena fits u32")
+                .to_le_bytes(),
+        );
+        header[36..40].copy_from_slice(
+            &u32::try_from(self.boundaries.len())
+                .expect("boundary count fits u32")
+                .to_le_bytes(),
+        );
+        header[40..44].copy_from_slice(
+            &u32::try_from(self.bigrams.len())
+                .expect("bigram count fits u32")
+                .to_le_bytes(),
+        );
+        buf.extend_from_slice(&header);
+
+        self.for_each_merged_live(|key, _, _, _| {
+            buf.extend_from_slice(key.as_bytes());
+        });
+        self.for_each_merged_live(|key, tab_off, count, last_used| {
+            let mut record = [0u8; SNAPSHOT_ENTRY_LEN];
+            record[0..4].copy_from_slice(
+                &u32::try_from(key.len())
+                    .expect("history key length fits u32")
+                    .to_le_bytes(),
+            );
+            record[4..8].copy_from_slice(&tab_off.to_le_bytes());
+            record[8..12].copy_from_slice(&count.to_le_bytes());
+            record[12..20].copy_from_slice(&last_used.to_le_bytes());
+            buf.extend_from_slice(&record);
+        });
+
+        for (reading, entry) in &self.boundaries {
+            push_u32(
+                &mut buf,
+                u32::try_from(reading.len()).expect("reading length fits u32"),
+            );
+            buf.extend_from_slice(reading.as_bytes());
+            push_u16(
+                &mut buf,
+                u16::try_from(entry.lengths.len()).expect("segment count fits u16"),
+            );
+            for &length in &entry.lengths {
+                push_u16(&mut buf, length);
+            }
+            push_u32(&mut buf, entry.count);
+            push_u64(&mut buf, entry.last_used);
+        }
+
+        for (prev, followers) in &self.bigrams {
+            push_u32(
+                &mut buf,
+                u32::try_from(prev.len()).expect("bigram key length fits u32"),
+            );
+            buf.extend_from_slice(prev.as_bytes());
+            push_u32(
+                &mut buf,
+                u32::try_from(followers.len()).expect("follower count fits u32"),
+            );
+            for (next, entry) in followers {
+                push_u32(
+                    &mut buf,
+                    u32::try_from(next.len()).expect("follower length fits u32"),
+                );
+                buf.extend_from_slice(next.as_bytes());
+                push_u32(&mut buf, entry.count);
+                push_u64(&mut buf, entry.last_used);
+            }
+        }
+
+        let checksum = fnv1a64(&buf);
+        push_u64(&mut buf, checksum);
+        buf
+    }
+
+    fn from_parts(
+        entries: HashMap<String, HistoryEntry>,
+        clock: u64,
+        reset_seq: u64,
+        boundaries: HashMap<String, BoundaryEntry>,
+        bigrams: HashMap<String, HashMap<String, HistoryEntry>>,
+    ) -> Self {
+        let mut items: Vec<(String, HistoryEntry)> = entries
+            .into_iter()
+            .filter(|(key, entry)| entry.count > 0 && key.contains('\t'))
+            .collect();
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut base_arena = String::with_capacity(items.iter().map(|(key, _)| key.len()).sum());
+        let mut base_entries = Vec::with_capacity(items.len());
+        for (key, entry) in items {
+            let tab_off = key.find('\t').expect("keys were filtered for a tab");
+            let start = base_arena.len();
+            let len = key.len();
+            base_arena.push_str(&key);
+            base_entries.push(PackedEntry {
+                start: u32::try_from(start).expect("history arena fits u32"),
+                len: u32::try_from(len).expect("history key length fits u32"),
+                tab_off: u32::try_from(tab_off).expect("history tab offset fits u32"),
+                count: entry.count,
+                last_used: entry.last_used,
+            });
+        }
+        let live_count = base_entries.len();
+        Self {
+            base_arena,
+            base_entries,
+            overlay: BTreeMap::new(),
+            live_count,
+            clock,
+            reset_seq,
+            boundaries,
+            bigrams,
+        }
+    }
+
+    fn from_json_bytes(bytes: &[u8]) -> std::io::Result<Self> {
+        let input: UserHistoryJsonInput = serde_json::from_slice(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Self::from_parts(
+            input.entries,
+            input.clock,
+            input.reset_seq,
+            input.boundaries,
+            input.bigrams,
+        ))
+    }
+
+    /// バイナリスナップショットで保存する。親ディレクトリが無ければ作る。
+    /// path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に
+    /// 書いてから rename する。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -485,8 +1389,7 @@ impl UserHistory {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let bytes = self.encode_binary_ref();
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp_path = PathBuf::from(tmp);
@@ -507,11 +1410,17 @@ impl UserHistory {
     }
 
     /// 読み込む。ファイルが無い（ErrorKind::NotFound）なら Ok(UserHistory::default())。
-    /// JSON が壊れていれば Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))。
+    /// 先頭が `RMZCHIST` ならバイナリ、それ以外は従来の JSON として読む。
+    /// どちらも壊れていれば Err(InvalidData)。
     pub fn load(path: &Path) -> std::io::Result<Self> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Ok(bytes) => {
+                if bytes.starts_with(SNAPSHOT_MAGIC) {
+                    decode_binary(&bytes)
+                } else {
+                    Self::from_json_bytes(&bytes)
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -533,13 +1442,79 @@ impl UserHistory {
                 backup.push(format!(".corrupt-{secs}"));
                 let moved = std::fs::rename(path, &backup);
                 let note = match moved {
-                    Ok(()) => format!("history was unreadable ({e}); moved it to {}", PathBuf::from(&backup).display()),
-                    Err(m) => format!("history was unreadable ({e}) and could not be moved aside ({m})"),
+                    Ok(()) => format!(
+                        "history was unreadable ({e}); moved it to {}",
+                        PathBuf::from(&backup).display()
+                    ),
+                    Err(m) => {
+                        format!("history was unreadable ({e}) and could not be moved aside ({m})")
+                    }
                 };
                 (Self::default(), Some(note))
             }
-            Err(e) => (Self::default(), Some(format!("history could not be read ({e}); starting empty"))),
+            Err(e) => (
+                Self::default(),
+                Some(format!("history could not be read ({e}); starting empty")),
+            ),
         }
+    }
+}
+
+impl PartialEq for UserHistory {
+    fn eq(&self, other: &Self) -> bool {
+        if self.clock != other.clock
+            || self.reset_seq != other.reset_seq
+            || self.live_count != other.live_count
+            || self.boundaries != other.boundaries
+            || self.bigrams != other.bigrams
+        {
+            return false;
+        }
+        let mut mine: Vec<(&str, HistoryEntry)> = Vec::with_capacity(self.live_count);
+        self.for_each_merged_live(|key, _, count, last_used| {
+            mine.push((key, HistoryEntry { count, last_used }));
+        });
+        let mut theirs: Vec<(&str, HistoryEntry)> = Vec::with_capacity(other.live_count);
+        other.for_each_merged_live(|key, _, count, last_used| {
+            theirs.push((key, HistoryEntry { count, last_used }));
+        });
+        mine == theirs
+    }
+}
+
+impl Serialize for UserHistory {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut entries = HashMap::with_capacity(self.live_count);
+        self.for_each_merged_live(|key, _, count, last_used| {
+            entries.insert(key.to_string(), HistoryEntry { count, last_used });
+        });
+        UserHistoryJson {
+            entries,
+            clock: self.clock,
+            reset_seq: self.reset_seq,
+            boundaries: self.boundaries.clone(),
+            bigrams: self.bigrams.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UserHistory {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let input = UserHistoryJsonInput::deserialize(deserializer)?;
+        Ok(Self::from_parts(
+            input.entries,
+            input.clock,
+            input.reset_seq,
+            input.boundaries,
+            input.bigrams,
+        ))
     }
 }
 
@@ -549,7 +1524,25 @@ mod tests {
     use crate::candidate::CandidateSource;
 
     fn temp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("remozc-history-test-{}-{}", std::process::id(), name))
+        std::env::temp_dir().join(format!(
+            "remozc-history-test-{}-{}",
+            std::process::id(),
+            name
+        ))
+    }
+
+    fn reference_top(
+        history: &UserHistory,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<(String, String, HistoryEntry)> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        history
+            .starting_with(prefix)
+            .into_iter()
+            .filter(|(_, surface, _)| seen.insert(surface.clone()))
+            .take(limit)
+            .collect()
     }
 
     #[test]
@@ -716,7 +1709,11 @@ mod tests {
         let backups: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("history.json.corrupt-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("history.json.corrupt-")
+            })
             .collect();
         assert_eq!(backups.len(), 1);
         // A missing file is not a problem.
@@ -726,7 +1723,10 @@ mod tests {
         let mut h = UserHistory::new();
         h.record("きょう", "今日");
         h.save(&path).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -809,11 +1809,7 @@ mod tests {
         // "きのう / ここでは / きものを / ぬいだ" becomes
         // "きのう / ここで / はきものを / ぬいだ": only the middle span changed.
         let mut h = UserHistory::new();
-        h.record_boundary_edit(
-            "きのうここではきものをぬいだ",
-            &[3, 4, 4, 3],
-            &[3, 3, 5, 3],
-        );
+        h.record_boundary_edit("きのうここではきものをぬいだ", &[3, 4, 4, 3], &[3, 3, 5, 3]);
         assert_eq!(
             h.get_boundary("きのうここではきものをぬいだ")
                 .unwrap()
@@ -884,10 +1880,7 @@ mod tests {
         h.save(&path).unwrap();
         let mut loaded = UserHistory::load(&path).unwrap();
         assert_eq!(loaded, h);
-        assert_eq!(
-            loaded.get_boundary("きょうは").unwrap().lengths,
-            vec![2, 2]
-        );
+        assert_eq!(loaded.get_boundary("きょうは").unwrap().lengths, vec![2, 2]);
         assert_eq!(
             loaded.get_boundary("ここではきものを").unwrap().lengths,
             vec![3, 5]
@@ -1016,5 +2009,186 @@ mod tests {
         assert!(loaded.next_words("今日").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_with_top_matches_reference_with_dedup_and_forget() {
+        let mut h = UserHistory::new();
+        // Cross the overlay threshold so the entries are split between the
+        // base index and the overlay.
+        for i in 0..(OVERLAY_MERGE_THRESHOLD + 1) {
+            h.record(&format!("きょう{i:04}"), "x");
+        }
+        assert!(!h.base_entries.is_empty());
+        h.record("きょう", "今日");
+        h.record("きょう", "京");
+        h.record("きょうがく", "今日");
+        h.record("きょう", "今日");
+        h.record("きょうい", "京");
+        assert!(!h.overlay.is_empty());
+        assert!(h.forget("きょう", "京"));
+        assert!(h.forget("きょう0001", "x"));
+
+        for limit in 0..=8 {
+            assert_eq!(
+                h.starting_with_top("き", limit),
+                reference_top(&h, "き", limit),
+                "limit={limit}"
+            );
+        }
+        // surface dedup keeps the newest reading for the same surface.
+        let top = h.starting_with_top("き", 20);
+        let today: Vec<&str> = top
+            .iter()
+            .filter(|(_, surface, _)| surface == "今日")
+            .map(|(reading, _, _)| reading.as_str())
+            .collect();
+        assert_eq!(today, vec!["きょう"]);
+        assert!(
+            !top.iter()
+                .any(|(reading, surface, _)| reading == "きょう" && surface == "京")
+        );
+    }
+
+    #[test]
+    fn has_reading_handles_base_overlay_forget_and_prefixes() {
+        let mut h = UserHistory::new();
+        assert!(!h.has_reading("き"));
+        h.record("きょう", "今日");
+        assert!(h.has_reading("きょう"));
+        assert!(!h.has_reading("き"));
+        assert!(!h.has_reading(""));
+        h.record("き", "木");
+        assert!(h.has_reading("き"));
+        assert!(h.has_reading("きょう"));
+        assert!(h.forget("きょう", "今日"));
+        assert!(!h.has_reading("きょう"));
+        assert!(h.has_reading("き"));
+
+        // Put one entry in the base index and another in the overlay.
+        for i in 0..(OVERLAY_MERGE_THRESHOLD + 1) {
+            h.record(&format!("よみ{i:04}"), "語");
+        }
+        assert!(!h.base_entries.is_empty());
+        h.record("おーバーレイ", "重");
+        assert!(!h.overlay.is_empty());
+        assert!(h.has_reading("よみ0000"));
+        assert!(h.has_reading("おーバーレイ"));
+        assert!(!h.has_reading("よみ"));
+        assert!(h.forget("よみ0000", "語"));
+        assert!(!h.has_reading("よみ0000"));
+    }
+
+    #[test]
+    fn binary_snapshot_roundtrip_permissions_and_corruption() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("binary_snapshot");
+        let path = dir.join("history.bin");
+        let mut h = UserHistory::new();
+        assert!(h.reset_if_newer(7));
+        h.record("きょう", "京");
+        h.record("あした", "明日");
+        h.record_boundary("きょうは", &[2, 2]);
+        h.record_bigram("今日", "は");
+        h.record_bigram("今日", "の");
+        h.save(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(SNAPSHOT_MAGIC));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let loaded = UserHistory::load(&path).unwrap();
+        assert_eq!(loaded, h);
+        assert_eq!(loaded.reset_seq(), 7);
+        assert_eq!(loaded.clock, h.clock);
+        assert_eq!(loaded.get_boundary("きょうは").unwrap().lengths, vec![2, 2]);
+        assert_eq!(loaded.next_words("今日").len(), 2);
+
+        // A flipped checksum byte is rejected.
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        std::fs::write(&path, &tampered).unwrap();
+        let err = UserHistory::load(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let (recovered, note) = UserHistory::load_or_recover(&path);
+        assert!(recovered.is_empty());
+        assert!(note.unwrap().contains("moved it to"));
+        assert!(!path.exists());
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("history.bin.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_is_migrated_to_binary() {
+        let dir = temp_dir("json_migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let json = r#"{"entries":{"きょう\t京":{"count":2,"last_used":1},"あした\t明日":{"count":1,"last_used":2}},"clock":3,"reset_seq":4,"boundaries":{"きょう":{"lengths":[1,1],"count":2,"last_used":2}},"bigrams":{"今日":{"は":{"count":1,"last_used":3}}}}"#;
+        std::fs::write(&path, json).unwrap();
+
+        let loaded = UserHistory::load(&path).unwrap();
+        assert!(loaded.get("きょう", "京").is_some());
+        assert_eq!(loaded.reset_seq(), 4);
+        assert_eq!(loaded.clock, 3);
+        assert_eq!(loaded.boundary_len(), 1);
+        assert_eq!(loaded.bigram_key_len(), 1);
+        let before = loaded.clone();
+
+        loaded.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(SNAPSHOT_MAGIC));
+        let migrated = UserHistory::load(&path).unwrap();
+        assert_eq!(migrated, before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_merges_after_threshold() {
+        let mut h = UserHistory::new();
+        for i in 0..=OVERLAY_MERGE_THRESHOLD {
+            h.record(&format!("よみ{i:04}"), &format!("語{i:04}"));
+        }
+        assert!(h.overlay.is_empty());
+        assert_eq!(h.len(), OVERLAY_MERGE_THRESHOLD + 1);
+        for i in 0..=OVERLAY_MERGE_THRESHOLD {
+            assert_eq!(
+                h.get(&format!("よみ{i:04}"), &format!("語{i:04}"))
+                    .unwrap()
+                    .count,
+                1
+            );
+        }
+        assert_eq!(h.starting_with("よみ").len(), OVERLAY_MERGE_THRESHOLD + 1);
+        assert_eq!(h.starting_with_top("よみ", 10).len(), 10);
+        assert_eq!(
+            h.starting_with_top("よみ", 10),
+            reference_top(&h, "よみ", 10)
+        );
+
+        let newest = format!("よみ{:04}", OVERLAY_MERGE_THRESHOLD);
+        let newest_surface = format!("語{:04}", OVERLAY_MERGE_THRESHOLD);
+        h.prune(100);
+        assert_eq!(h.len(), 100);
+        assert!(h.get(&newest, &newest_surface).is_some());
+        assert!(h.get("よみ0000", "語0000").is_none());
+        assert!(h.get("よみ0412", "語0412").is_none());
+        assert_eq!(h.starting_with("よみ").len(), 100);
     }
 }
