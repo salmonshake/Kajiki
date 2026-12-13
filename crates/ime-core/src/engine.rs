@@ -15,7 +15,7 @@ use rustc_hash::FxHasher;
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::collocation;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
-use crate::history::UserHistory;
+use crate::history::{MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory};
 use crate::kana;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
 use crate::lex_search::{
@@ -747,6 +747,13 @@ impl Engine {
         }
 
         self.segment_spans_into(&scratch.lattice, &scratch.best_nodes, &mut scratch.spans);
+        let forced_boundaries = self.apply_boundary_history(
+            &history,
+            reading,
+            &scratch.lattice,
+            &scratch.best_nodes,
+            &mut scratch.spans,
+        );
 
         let mut bufs = AssembleBuffers {
             path_nodes: &mut scratch.path_nodes,
@@ -919,7 +926,7 @@ impl Engine {
                 &mut bufs,
             );
 
-            let seg_contexts = if lex_active {
+            let seg_contexts = if lex_active && !forced_boundaries {
                 Some(extract_segment_contexts(
                     &self.dict,
                     &scratch.lattice,
@@ -935,7 +942,7 @@ impl Engine {
 
             let mut segments = Vec::with_capacity(scratch.spans.len());
             for (seg_idx, &span) in scratch.spans.iter().enumerate() {
-                if seg_idx == 0 && span.begin == 0 && span.left_rid == 0 {
+                if !forced_boundaries && seg_idx == 0 && span.begin == 0 && span.left_rid == 0 {
                     // Forward costs and predecessor cache for pos <= span.end are identical
                     // to the whole-sentence pass already in `scratch.viterbi`.
                     scratch
@@ -998,6 +1005,7 @@ impl Engine {
             &mut segments,
             &history,
             &mut scratch.collocation,
+            forced_boundaries,
         );
         Conversion {
             reading: reading.to_string(),
@@ -1084,8 +1092,10 @@ impl Engine {
 
         let mut spans = Vec::with_capacity(8);
         self.segment_spans_into(&lattice, &best_nodes, &mut spans);
+        let forced_boundaries =
+            self.apply_boundary_history(&history, reading, &lattice, &best_nodes, &mut spans);
 
-        let seg_contexts = lex_active.then(|| {
+        let seg_contexts = (lex_active && !forced_boundaries).then(|| {
             extract_segment_contexts(
                 &self.dict,
                 &lattice,
@@ -1230,6 +1240,7 @@ impl Engine {
             &mut segments,
             &history,
             &mut coll_scratch,
+            forced_boundaries,
         );
         Conversion {
             reading: reading.to_string(),
@@ -1245,6 +1256,7 @@ impl Engine {
         segments: &mut [Segment],
         history: &UserHistory,
         coll_scratch: &mut collocation::CollocationScratch,
+        forced_boundaries: bool,
     ) {
         let mut reranked = false;
         if self.dict.collocation_count() > 0
@@ -1264,7 +1276,7 @@ impl Engine {
                 history.rerank(&mut s.candidates);
             }
         }
-        compose_segments(reading, candidates, segments, history);
+        compose_segments(reading, candidates, segments, history, forced_boundaries);
     }
 
     /// Completions of a partly typed reading, best first, at most `limit`.
@@ -1412,6 +1424,20 @@ impl Engine {
             .record_candidate(candidate);
     }
 
+    /// Records a user segment-boundary edit (`initial_lengths` -> `final_lengths`,
+    /// both in chars summing to `reading.chars().count()`).
+    pub fn learn_boundaries(
+        &self,
+        reading: &str,
+        initial_lengths: &[usize],
+        final_lengths: &[usize],
+    ) {
+        self.history
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_boundary_edit(reading, initial_lengths, final_lengths);
+    }
+
     /// Writes the history to `config.history_path`, if set.
     pub fn save_history(&self) -> std::io::Result<()> {
         match &self.config.history_path {
@@ -1492,6 +1518,137 @@ impl Engine {
             left_rid,
             right_lid: 0,
         });
+    }
+
+    /// Replaces or refines `spans` with a learned boundary for `reading`, if one
+    /// applies. Returns whether `spans` changed (so callers can tell Pass-2
+    /// context and segment composition to follow the forced boundaries).
+    fn apply_boundary_history(
+        &self,
+        history: &UserHistory,
+        reading: &str,
+        lattice: &FastLattice,
+        best_nodes: &[u32],
+        spans: &mut Vec<Span>,
+    ) -> bool {
+        if !history.has_boundaries() || spans.is_empty() {
+            return false;
+        }
+
+        // Step 1: an edit recorded for the whole reading wins.
+        if let Some(entry) = history.get_boundary(reading) {
+            let expected_len = lattice.len();
+            let total: usize = entry.lengths.iter().map(|&len| len as usize).sum();
+            if total == expected_len {
+                let start = spans[0].begin;
+                let mut forced = Vec::with_capacity(entry.lengths.len());
+                if push_length_spans(&mut forced, start, &entry.lengths, expected_len) {
+                    let unchanged = spans.len() == forced.len()
+                        && spans
+                            .iter()
+                            .zip(forced.iter())
+                            .all(|(a, b)| a.begin == b.begin && a.end == b.end);
+                    if unchanged {
+                        return false;
+                    }
+                    *spans = forced;
+                    return true;
+                }
+            }
+        }
+
+        // Step 2: a substring edit (a changed region recorded from another
+        // reading) may apply at a segment start.
+        if lattice.len() < MIN_SUBSTRING_BOUNDARY_CHARS {
+            return false;
+        }
+
+        // For each span, the end of its content words just before a run of
+        // trailing functional nodes (particles/auxiliaries), if any.
+        let mut seg_content_ends = vec![None; spans.len()];
+        let mut first_node = 0usize;
+        for (k, span) in spans.iter().enumerate() {
+            let mut end_node = first_node;
+            while end_node < best_nodes.len() {
+                let node = lattice.node(best_nodes[end_node]);
+                if node.begin as usize >= span.end {
+                    break;
+                }
+                end_node += 1;
+            }
+            let mut content = end_node;
+            while content > first_node {
+                let node = lattice.node(best_nodes[content - 1]);
+                if node.is_dictionary() && (self.pos_flags_of(node.lid) & POS_FUNCTIONAL != 0) {
+                    content -= 1;
+                } else {
+                    break;
+                }
+            }
+            if content < end_node && content > first_node {
+                let e_content = lattice.node(best_nodes[content]).begin as usize;
+                if span.begin < e_content && e_content < span.end {
+                    seg_content_ends[k] = Some(e_content);
+                }
+            }
+            first_node = end_node;
+        }
+
+        let mut new_spans = Vec::with_capacity(spans.len());
+        let mut matched = false;
+        let mut i = 0;
+        while i < spans.len() {
+            let start = spans[i].begin;
+            let mut applied = false;
+            for j in (i..spans.len()).rev() {
+                // Longest match first: the whole span run, then a shorter one.
+                let e = spans[j].end;
+                let char_len = e - start;
+                if (MIN_SUBSTRING_BOUNDARY_CHARS..=MAX_BOUNDARY_KEY_CHARS).contains(&char_len)
+                    && let Some(entry) =
+                        history.get_boundary(lattice.reading_slice(reading, start, e))
+                    && push_length_spans(&mut new_spans, start, &entry.lengths, char_len)
+                {
+                    matched = true;
+                    i = j + 1;
+                    applied = true;
+                    break;
+                }
+                if let Some(e_content) = seg_content_ends[j] {
+                    let char_len = e_content - start;
+                    if (MIN_SUBSTRING_BOUNDARY_CHARS..=MAX_BOUNDARY_KEY_CHARS).contains(&char_len)
+                        && let Some(entry) =
+                            history.get_boundary(lattice.reading_slice(reading, start, e_content))
+                        && push_length_spans(&mut new_spans, start, &entry.lengths, char_len)
+                    {
+                        // Absorb the trailing functional words into the last
+                        // forced span.
+                        if let Some(last) = new_spans.last_mut() {
+                            last.end = spans[j].end;
+                        }
+                        matched = true;
+                        i = j + 1;
+                        applied = true;
+                        break;
+                    }
+                }
+            }
+            if !applied {
+                new_spans.push(spans[i]);
+                i += 1;
+            }
+        }
+
+        let changed = new_spans.len() != spans.len()
+            || new_spans
+                .iter()
+                .zip(spans.iter())
+                .any(|(a, b)| a.begin != b.begin || a.end != b.end);
+        if matched && changed {
+            *spans = new_spans;
+            return true;
+        }
+        false
     }
 
     /// Assembles the full surface for a multi-node path, returning `(has_dict_number, content_nodes)`.
@@ -2427,6 +2584,41 @@ fn span_path_base_cost<C: ConnCost>(
         .min(INF)
 }
 
+/// Appends spans for `lengths` starting at `start`, if they are valid segment
+/// lengths summing to `expected_len`.
+fn push_length_spans(
+    out: &mut Vec<Span>,
+    start: usize,
+    lengths: &[u16],
+    expected_len: usize,
+) -> bool {
+    if lengths.is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    for &len in lengths {
+        if len == 0 {
+            return false;
+        }
+        total += len as usize;
+    }
+    if total != expected_len {
+        return false;
+    }
+    let mut begin = start;
+    for &len in lengths {
+        let end = begin + len as usize;
+        out.push(Span {
+            begin,
+            end,
+            left_rid: 0,
+            right_lid: 0,
+        });
+        begin = end;
+    }
+    true
+}
+
 /// Puts the concatenation of each segment's top candidate first, so the sentence
 /// agrees with segment-level learning. A sentence the user committed as a whole wins.
 fn compose_segments(
@@ -2434,11 +2626,12 @@ fn compose_segments(
     candidates: &mut Vec<Candidate>,
     segments: &[Segment],
     history: &UserHistory,
+    forced_boundaries: bool,
 ) {
     let Some(first) = candidates.first() else {
         return;
     };
-    if segments.is_empty() || history.get(reading, &first.surface).is_some() {
+    if segments.is_empty() || (!forced_boundaries && history.get(reading, &first.surface).is_some()) {
         return;
     }
     // Fast zero-allocation check: in the common case, concatenating segment tops equals `first.surface`.
@@ -2551,6 +2744,125 @@ mod tests {
         assert_eq!(third[0], "天気です");
         assert!(third.contains(&"転機です"), "{third:?}");
         assert!(third.contains(&"テンキデス"), "{third:?}");
+    }
+
+    fn segment_readings(conv: &Conversion) -> Vec<String> {
+        conv.segments.iter().map(|s| s.reading.clone()).collect()
+    }
+
+    #[test]
+    fn learned_exact_boundary_splits_and_merges_segments() {
+        let e = engine();
+        let reading = "きょうはいいてんきです";
+        assert_eq!(
+            segment_readings(&e.convert(reading)),
+            ["きょうは", "いい", "てんきです"]
+        );
+
+        e.learn_boundaries(reading, &[4, 2, 5], &[3, 3, 5]);
+        let conv = e.convert(reading);
+        assert_eq!(segment_readings(&conv), ["きょう", "はいい", "てんきです"]);
+        let composed: String = conv
+            .segments
+            .iter()
+            .map(|s| s.candidates[0].surface.as_str())
+            .collect();
+        assert_eq!(conv.candidates[0].surface, composed);
+
+        e.learn_boundaries(reading, &[3, 3, 5], &[6, 5]);
+        assert_eq!(
+            segment_readings(&e.convert(reading)),
+            ["きょうはいい", "てんきです"]
+        );
+
+        e.learn_boundaries(reading, &[6, 5], &[11]);
+        let merged = e.convert(reading);
+        assert_eq!(merged.segments.len(), 1);
+        assert_eq!(segment_readings(&merged), [reading]);
+
+        e.learn_boundaries(reading, &[11], &[4, 2, 5]);
+        assert_eq!(
+            segment_readings(&e.convert(reading)),
+            ["きょうは", "いい", "てんきです"]
+        );
+    }
+
+    #[test]
+    fn learned_substring_boundary_applies_at_segment_start_only() {
+        // The first two segments change from "きょうは / いい" to "きょう / はいい",
+        // recording the changed substring "きょうはいい" (6 chars).
+        let e = engine();
+        e.learn_boundaries("きょうはいいてんきです", &[4, 2, 5], &[3, 3, 5]);
+
+        // The learned substring starts and ends at segment boundaries, so it
+        // splits another sentence at the same position.
+        assert_eq!(
+            segment_readings(&e.convert("きょうはいいてんきですね")),
+            ["きょう", "はいい", "てんきですね"]
+        );
+
+        // The same substring appears only in the middle of the first segment
+        // here, so it must not be applied.
+        let prefixed = "とうきょうはいいてんきです";
+        assert!(prefixed.contains("きょうはいい"));
+        let learned = e.convert(prefixed);
+        let plain = engine().convert(prefixed);
+        assert_eq!(segment_readings(&learned), segment_readings(&plain));
+        assert_eq!(segment_readings(&plain)[0], "とうきょうは");
+
+        // A 9-char changed substring ending just before the trailing particles
+        // is learned; applying it absorbs those particles into the last span.
+        let closed = engine();
+        closed.learn_boundaries("きょうはいいてんきです", &[4, 2, 3, 2], &[5, 4, 2]);
+        assert_eq!(
+            segment_readings(&closed.convert("きょうはいいてんきですね")),
+            ["きょうはい", "いてんきですね"]
+        );
+    }
+
+    #[test]
+    fn learned_boundary_works_in_parallel_path() {
+        let reading = "きょうはいいてんきです";
+        let make = |parallel_min_chars| {
+            Engine::new(
+                subset_dictionary(),
+                EngineConfig {
+                    parallel_min_chars,
+                    ..EngineConfig::default()
+                },
+            )
+            .expect("engine")
+        };
+        let parallel = make(4);
+        let sequential = make(usize::MAX);
+        for e in [&parallel, &sequential] {
+            e.learn_boundaries(reading, &[4, 2, 5], &[3, 3, 5]);
+        }
+
+        let a = parallel.convert(reading);
+        let b = sequential.convert(reading);
+        assert_eq!(segment_readings(&a), ["きょう", "はいい", "てんきです"]);
+        assert_eq!(segment_readings(&a), segment_readings(&b));
+
+        // A merge to one segment also works through the parallel path.
+        for e in [&parallel, &sequential] {
+            e.learn_boundaries(reading, &[3, 3, 5], &[11]);
+        }
+        let a = parallel.convert(reading);
+        let b = sequential.convert(reading);
+        assert_eq!(segment_readings(&a), [reading]);
+        assert_eq!(segment_readings(&a), segment_readings(&b));
+    }
+
+    #[test]
+    fn empty_boundary_history_preserves_conversion() {
+        let reading = "きょうはいいてんきです";
+        let plain = engine();
+        let untouched = engine();
+        // An edit with identical initial and final lengths records nothing.
+        untouched.learn_boundaries(reading, &[4, 2, 5], &[4, 2, 5]);
+        assert_eq!(untouched.history.read().unwrap().boundary_len(), 0);
+        assert_eq!(untouched.convert(reading), plain.convert(reading));
     }
 
     #[test]
