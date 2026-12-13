@@ -9,10 +9,27 @@ use crate::candidate::Candidate;
 /// 保持する最大件数。超えたら最も古いものから消す。
 pub const MAX_ENTRIES: usize = 50_000;
 
+/// 学習した文節区切りの最大件数。超えたら最も古いものから消す。
+pub const MAX_BOUNDARIES: usize = 5_000;
+
+/// 局所的な変更区間として学習する最小の文字数。
+pub const MIN_SUBSTRING_BOUNDARY_CHARS: usize = 4;
+
+/// 文節区切りを学習する読みの最大文字数。
+pub const MAX_BOUNDARY_KEY_CHARS: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub count: u32,
     /// record した時点の論理時計（大きいほど新しい）
+    pub last_used: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryEntry {
+    /// Segment lengths in chars; all > 0 and summing to the key's char count.
+    pub lengths: Vec<u16>,
+    pub count: u32,
     pub last_used: u64,
 }
 
@@ -25,6 +42,9 @@ pub struct UserHistory {
     /// histories saved before resets existed, hence the default.
     #[serde(default)]
     reset_seq: u64,
+    /// Reading -> learned segment char lengths.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    boundaries: HashMap<String, BoundaryEntry>,
 }
 
 fn make_key(reading: &str, surface: &str) -> String {
@@ -56,6 +76,7 @@ impl UserHistory {
             return false;
         }
         self.entries.clear();
+        self.boundaries.clear();
         self.clock = 0;
         self.reset_seq = seq;
         true
@@ -78,6 +99,176 @@ impl UserHistory {
         if self.entries.len() > MAX_ENTRIES {
             self.prune(MAX_ENTRIES);
         }
+    }
+
+    pub fn has_boundaries(&self) -> bool {
+        !self.boundaries.is_empty()
+    }
+
+    pub fn boundary_len(&self) -> usize {
+        self.boundaries.len()
+    }
+
+    pub fn get_boundary(&self, reading: &str) -> Option<&BoundaryEntry> {
+        if self.boundaries.is_empty() {
+            return None;
+        }
+        self.boundaries.get(reading)
+    }
+
+    /// 読みに対する文節の文字数区切りを記録する。不正な入力（空読み・制御文字・
+    /// 長さ 0・合計不一致・長すぎる読み）は無視する。
+    pub fn record_boundary(&mut self, reading: &str, lengths: &[usize]) {
+        if reading.is_empty() || reading.chars().any(char::is_control) || lengths.is_empty() {
+            return;
+        }
+        let total_chars = reading.chars().count();
+        if total_chars == 0 || total_chars > MAX_BOUNDARY_KEY_CHARS {
+            return;
+        }
+        if lengths
+            .iter()
+            .any(|&len| len == 0 || len > u16::MAX as usize)
+        {
+            return;
+        }
+        if lengths.iter().sum::<usize>() != total_chars {
+            return;
+        }
+        self.clock = self.clock.saturating_add(1);
+        let new_lengths: Vec<u16> = lengths.iter().map(|&len| len as u16).collect();
+        match self.boundaries.get_mut(reading) {
+            Some(entry) => {
+                entry.lengths = new_lengths;
+                entry.count = entry.count.saturating_add(1);
+                entry.last_used = self.clock;
+            }
+            None => {
+                self.boundaries.insert(
+                    reading.to_string(),
+                    BoundaryEntry {
+                        lengths: new_lengths,
+                        count: 1,
+                        last_used: self.clock,
+                    },
+                );
+            }
+        }
+        if self.boundaries.len() > MAX_BOUNDARIES {
+            self.prune_boundaries(MAX_BOUNDARIES);
+        }
+    }
+
+    /// 区切りの修正を学習する。全体を記録したうえで、初期と最終で共通しない
+    /// 最小の変更区間だけを部分読みとして追加で記録する。
+    pub fn record_boundary_edit(
+        &mut self,
+        reading: &str,
+        initial_lengths: &[usize],
+        final_lengths: &[usize],
+    ) {
+        if reading.is_empty() || reading.chars().any(char::is_control) {
+            return;
+        }
+        if initial_lengths == final_lengths {
+            return;
+        }
+        let total_chars = reading.chars().count();
+        if initial_lengths.is_empty() || final_lengths.is_empty() {
+            return;
+        }
+        if initial_lengths.contains(&0) || final_lengths.contains(&0) {
+            return;
+        }
+        if initial_lengths.iter().sum::<usize>() != total_chars
+            || final_lengths.iter().sum::<usize>() != total_chars
+        {
+            return;
+        }
+
+        if total_chars <= MAX_BOUNDARY_KEY_CHARS {
+            self.record_boundary(reading, final_lengths);
+        }
+
+        let mut init_bounds = Vec::with_capacity(initial_lengths.len() + 1);
+        init_bounds.push(0);
+        let mut acc = 0usize;
+        for &len in initial_lengths {
+            acc += len;
+            init_bounds.push(acc);
+        }
+        let mut final_bounds = Vec::with_capacity(final_lengths.len() + 1);
+        final_bounds.push(0);
+        let mut acc = 0usize;
+        for &len in final_lengths {
+            acc += len;
+            final_bounds.push(acc);
+        }
+
+        // Common boundary positions, ascending, via a two-pointer merge.
+        let mut common = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < init_bounds.len() && j < final_bounds.len() {
+            match init_bounds[i].cmp(&final_bounds[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    common.push(init_bounds[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+
+        let mut edits: Vec<(String, Vec<usize>)> = Vec::new();
+        for pair in common.windows(2) {
+            let (c_start, c_end) = (pair[0], pair[1]);
+            // The whole string is already recorded above.
+            if c_start == 0 && c_end == total_chars {
+                continue;
+            }
+            let span_chars = c_end - c_start;
+            if !(MIN_SUBSTRING_BOUNDARY_CHARS..=MAX_BOUNDARY_KEY_CHARS).contains(&span_chars) {
+                continue;
+            }
+            let (Ok(init_start), Ok(init_end)) = (
+                init_bounds.binary_search(&c_start),
+                init_bounds.binary_search(&c_end),
+            ) else {
+                continue;
+            };
+            let (Ok(final_start), Ok(final_end)) = (
+                final_bounds.binary_search(&c_start),
+                final_bounds.binary_search(&c_end),
+            ) else {
+                continue;
+            };
+            let init_sub = &initial_lengths[init_start..init_end];
+            let final_sub = &final_lengths[final_start..final_end];
+            if init_sub == final_sub {
+                continue;
+            }
+            let sub_reading: String = reading.chars().skip(c_start).take(span_chars).collect();
+            edits.push((sub_reading, final_sub.to_vec()));
+        }
+        for (sub_reading, final_sub) in edits {
+            self.record_boundary(&sub_reading, &final_sub);
+        }
+    }
+
+    /// last_used の大きい順に max 件だけ残す。
+    pub fn prune_boundaries(&mut self, max: usize) {
+        if self.boundaries.len() <= max {
+            return;
+        }
+        if max == 0 {
+            self.boundaries.clear();
+            return;
+        }
+        let mut items: Vec<(String, BoundaryEntry)> = self.boundaries.drain().collect();
+        items.sort_by_key(|(_, entry)| Reverse(entry.last_used));
+        items.truncate(max);
+        self.boundaries = items.into_iter().collect();
     }
 
     /// 候補そのもの（candidate.reading, candidate.surface）と、candidate.words の各 (reading, surface) を record する。
@@ -443,5 +634,143 @@ mod tests {
                 ("てんき".to_string(), "天気".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn record_and_get_boundary() {
+        let mut h = UserHistory::new();
+        assert!(!h.has_boundaries());
+        assert_eq!(h.boundary_len(), 0);
+
+        h.record_boundary("きょうは", &[2, 2]);
+        let entry = h.get_boundary("きょうは").unwrap();
+        assert_eq!(entry.lengths, vec![2, 2]);
+        assert_eq!(entry.count, 1);
+        assert_eq!(entry.last_used, 1);
+        assert_eq!(h.boundary_len(), 1);
+
+        // Recording again overwrites the lengths and bumps count / last_used.
+        h.record_boundary("きょうは", &[3, 1]);
+        let entry = h.get_boundary("きょうは").unwrap();
+        assert_eq!(entry.lengths, vec![3, 1]);
+        assert_eq!(entry.count, 2);
+        assert_eq!(entry.last_used, 2);
+        assert_eq!(h.boundary_len(), 1);
+    }
+
+    #[test]
+    fn record_boundary_rejects_invalid() {
+        let mut h = UserHistory::new();
+        // Empty reading.
+        h.record_boundary("", &[1]);
+        // Sum does not match the reading's char count.
+        h.record_boundary("きょう", &[1, 1]);
+        // A zero-length segment.
+        h.record_boundary("きょう", &[0, 3]);
+        // Reading longer than MAX_BOUNDARY_KEY_CHARS chars.
+        let too_long = "あ".repeat(MAX_BOUNDARY_KEY_CHARS + 1);
+        h.record_boundary(&too_long, &vec![1; MAX_BOUNDARY_KEY_CHARS + 1]);
+        // Control character in the reading.
+        h.record_boundary("きょ\nう", &[2, 2]);
+
+        assert!(!h.has_boundaries());
+        assert_eq!(h.boundary_len(), 0);
+    }
+
+    #[test]
+    fn record_boundary_edit_extracts_minimal_changed_spans() {
+        // "きのう / ここでは / きものを / ぬいだ" becomes
+        // "きのう / ここで / はきものを / ぬいだ": only the middle span changed.
+        let mut h = UserHistory::new();
+        h.record_boundary_edit(
+            "きのうここではきものをぬいだ",
+            &[3, 4, 4, 3],
+            &[3, 3, 5, 3],
+        );
+        assert_eq!(
+            h.get_boundary("きのうここではきものをぬいだ")
+                .unwrap()
+                .lengths,
+            vec![3, 3, 5, 3]
+        );
+        assert_eq!(
+            h.get_boundary("ここではきものを").unwrap().lengths,
+            vec![3, 5]
+        );
+        assert!(h.get_boundary("きのう").is_none());
+        assert!(h.get_boundary("ぬいだ").is_none());
+        assert_eq!(h.boundary_len(), 2);
+
+        // A changed span of 3 chars or less is below MIN_SUBSTRING_BOUNDARY_CHARS,
+        // so only the whole reading is recorded.
+        let mut h = UserHistory::new();
+        h.record_boundary_edit("きしゃをみる", &[3, 3], &[1, 2, 3]);
+        assert_eq!(
+            h.get_boundary("きしゃをみる").unwrap().lengths,
+            vec![1, 2, 3]
+        );
+        assert!(h.get_boundary("きしゃ").is_none());
+        assert_eq!(h.boundary_len(), 1);
+
+        // No change at all records nothing.
+        let mut h = UserHistory::new();
+        h.record_boundary_edit("きょうは", &[2, 2], &[2, 2]);
+        assert!(!h.has_boundaries());
+    }
+
+    #[test]
+    fn prune_boundaries_keeps_newest() {
+        let mut h = UserHistory::new();
+        for i in 1..=5 {
+            h.record_boundary(&format!("あ{i}"), &[1, 1]);
+        }
+        assert_eq!(h.boundary_len(), 5);
+        h.prune_boundaries(2);
+        assert_eq!(h.boundary_len(), 2);
+        assert!(h.get_boundary("あ5").is_some());
+        assert!(h.get_boundary("あ4").is_some());
+        assert!(h.get_boundary("あ1").is_none());
+    }
+
+    #[test]
+    fn boundaries_roundtrip_and_backwards_compat() {
+        // A history saved before boundaries existed loads with none.
+        let json = r#"{"entries":{"きょう\t京":{"count":2,"last_used":1}},"clock":2}"#;
+        let old: UserHistory = serde_json::from_str(json).unwrap();
+        assert!(!old.has_boundaries());
+        assert_eq!(old.boundary_len(), 0);
+        assert!(old.get("きょう", "京").is_some());
+
+        // With no boundaries the field is omitted, keeping the old JSON shape.
+        let mut plain = UserHistory::new();
+        plain.record("きょう", "京");
+        let serialized = serde_json::to_string(&plain).unwrap();
+        assert!(!serialized.contains("\"boundaries\""));
+
+        // Learned boundaries survive save/load.
+        let dir = temp_dir("boundaries_roundtrip");
+        let path = dir.join("history.json");
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        h.record_boundary("きょうは", &[2, 2]);
+        h.record_boundary_edit("きのうここではきものをぬいだ", &[3, 4, 4, 3], &[3, 3, 5, 3]);
+        h.save(&path).unwrap();
+        let mut loaded = UserHistory::load(&path).unwrap();
+        assert_eq!(loaded, h);
+        assert_eq!(
+            loaded.get_boundary("きょうは").unwrap().lengths,
+            vec![2, 2]
+        );
+        assert_eq!(
+            loaded.get_boundary("ここではきものを").unwrap().lengths,
+            vec![3, 5]
+        );
+
+        // reset_if_newer clears the boundaries too.
+        assert!(loaded.reset_if_newer(1));
+        assert!(!loaded.has_boundaries());
+        assert_eq!(loaded.boundary_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
