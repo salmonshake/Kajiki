@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -8,6 +9,8 @@ use super::*;
 pub(crate) struct Fake {
     table: HashMap<String, Conversion>,
     pred: HashMap<String, Vec<String>>,
+    typos: HashMap<String, Vec<Candidate>>,
+    typo_calls: Cell<usize>,
     pub(crate) learned: RefCell<Vec<String>>,
 }
 
@@ -30,6 +33,19 @@ impl Converter for Fake {
                     .map(|s| Candidate::new(s, prefix, 0, CandidateSource::Conversion))
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    fn correct_typos(
+        &self,
+        raw_keys: &str,
+        _romaji_config: RomajiConfig,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        self.typo_calls.set(self.typo_calls.get() + 1);
+        self.typos
+            .get(raw_keys)
+            .map(|candidates| candidates.iter().take(limit).cloned().collect())
             .unwrap_or_default()
     }
 }
@@ -85,7 +101,10 @@ pub(crate) fn fake() -> Fake {
     add("きしゃ", &[("きしゃ", &["記者", "汽車", "帰社"])]);
     add(
         "きしゃにのる",
-        &[("きしゃに", &["記者に", "汽車に"]), ("のる", &["乗る", "載る"])],
+        &[
+            ("きしゃに", &["記者に", "汽車に"]),
+            ("のる", &["乗る", "載る"]),
+        ],
     );
     add("きしゃに", &[("きしゃに", &["記者に", "汽車に"])]);
     add("のる", &[("のる", &["乗る", "載る"])]);
@@ -101,6 +120,8 @@ pub(crate) fn fake() -> Fake {
     Fake {
         table,
         pred,
+        typos: HashMap::new(),
+        typo_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
     }
 }
@@ -695,8 +716,16 @@ fn pending_romaji_keeps_predictions() {
     // "kishik": the trailing "k" is still romaji, so predictions stay those of "きし".
     let resp = type_str(&mut s, "kishik");
     assert_eq!(resp.preedit.text(), "きしk");
-    let view = resp.predictions.expect("predictions stay while romaji is pending");
-    assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者会見", "岸辺", "岸"]);
+    let view = resp
+        .predictions
+        .expect("predictions stay while romaji is pending");
+    assert_eq!(
+        view.items
+            .iter()
+            .map(|c| c.surface.as_str())
+            .collect::<Vec<_>>(),
+        ["記者会見", "岸辺", "岸"]
+    );
 }
 
 #[test]
@@ -706,7 +735,13 @@ fn long_input_shows_its_conversion() {
     // first, so the panel stays up and Tab + Enter commits it.
     let resp = type_str(&mut s, "kishaninoru");
     let view = resp.predictions.expect("the conversion keeps the panel up");
-    assert_eq!(view.items.iter().map(|c| c.surface.as_str()).collect::<Vec<_>>(), ["記者に乗る"]);
+    assert_eq!(
+        view.items
+            .iter()
+            .map(|c| c.surface.as_str())
+            .collect::<Vec<_>>(),
+        ["記者に乗る"]
+    );
     let resp = press(&mut s, &[Key::Tab, Key::Enter]);
     assert_eq!(resp.commit, Some("記者に乗る".to_string()));
 }
@@ -881,7 +916,9 @@ fn prediction_min_chars_setting() {
     let resp = type_str(&mut s, "kishi");
     assert!(resp.predictions.is_none());
     let resp = type_str(&mut s, "xya");
-    let pred = resp.predictions.expect("predictions should appear at 3 chars");
+    let pred = resp
+        .predictions
+        .expect("predictions should appear at 3 chars");
     assert_eq!(resp.preedit.text(), "きしゃ");
     let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
     assert_eq!(surfaces, vec!["記者会見", "記者"]);
@@ -986,6 +1023,8 @@ fn fake_with_count(count: usize) -> Fake {
     Fake {
         table,
         pred: HashMap::new(),
+        typos: HashMap::new(),
+        typo_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
     }
 }
@@ -1381,4 +1420,171 @@ fn set_mode_different_mode_commits_and_reports() {
     assert_eq!(resp.mode_changed, Some(Mode::Katakana));
     assert!(resp.preedit.is_empty());
     assert_eq!(s.mode(), Mode::Katakana);
+}
+
+fn typo_candidate(surface: &str, reading: &str) -> Candidate {
+    Candidate::new(surface, reading, 0, CandidateSource::TypoCorrection)
+}
+
+/// A fake with typo corrections for the raw key sequence "kpnnichiha"
+/// (composed reading: "kpんいちは").
+fn typo_fake() -> Fake {
+    let mut c = fake();
+    c.typos.insert(
+        "kpnnichiha".to_string(),
+        vec![
+            typo_candidate("こんにちは", "こんにちは"),
+            typo_candidate("こんばんは", "こんばんは"),
+        ],
+    );
+    c
+}
+
+#[test]
+fn typo_corrections_follow_normal_predictions() {
+    let mut c = typo_fake();
+    c.table.insert(
+        "kpんいちは".to_string(),
+        conv("kpんいちは", &[("kpんいちは", &["今日は"])]),
+    );
+    let mut s = Session::new(c);
+    let resp = type_str(&mut s, "kpnnichiha");
+    let pred = resp.predictions.expect("predictions should appear");
+    let surfaces: Vec<&str> = pred.items.iter().map(|c| c.surface.as_str()).collect();
+    assert_eq!(surfaces, vec!["今日は", "こんにちは", "こんばんは"]);
+    assert_eq!(pred.items[0].source, CandidateSource::Conversion);
+    assert_eq!(pred.items[1].source, CandidateSource::TypoCorrection);
+    assert_eq!(pred.items[2].source, CandidateSource::TypoCorrection);
+}
+
+#[test]
+fn typo_correction_disabled_never_calls_the_converter() {
+    let mut s = Session::with_settings(
+        typo_fake(),
+        Settings {
+            typo_correction_enabled: false,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "kpnnichiha");
+    assert_eq!(s.converter.typo_calls.get(), 0);
+    assert!(resp.predictions.is_none());
+}
+
+#[test]
+fn typo_correction_is_skipped_when_completions_exist() {
+    let mut s = Session::new(typo_fake());
+    // Reach the state where "きし" has completions; only the final update matters.
+    type_str(&mut s, "kish");
+    s.converter.typo_calls.set(0);
+    let resp = type_str(&mut s, "i");
+    assert_eq!(s.converter.typo_calls.get(), 0);
+    let pred = resp.predictions.expect("completions should appear");
+    assert!(
+        pred.items
+            .iter()
+            .all(|c| c.source != CandidateSource::TypoCorrection)
+    );
+}
+
+#[test]
+fn typo_correction_uses_raw_keys_and_learns_the_picked_candidate() {
+    let mut s = Session::new(typo_fake());
+    type_str(&mut s, "kpnnichiha");
+    // The lookup by the exact raw key sequence is what produces these.
+    let resp = s.handle(Key::Tab);
+    let pred = resp.predictions.expect("typo corrections should appear");
+    assert_eq!(
+        pred.items
+            .iter()
+            .map(|c| (c.surface.as_str(), c.source))
+            .collect::<Vec<_>>(),
+        vec![
+            ("こんにちは", CandidateSource::TypoCorrection),
+            ("こんばんは", CandidateSource::TypoCorrection),
+        ]
+    );
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("こんにちは".to_string()));
+    // The picked correction carries both the corrected surface and its reading,
+    // and learning records that same candidate.
+    assert_eq!(pred.items[0].surface, "こんにちは");
+    assert_eq!(pred.items[0].reading, "こんにちは");
+    assert_eq!(*s.converter.learned.borrow(), vec!["こんにちは"]);
+}
+
+#[test]
+fn space_and_unselected_enter_keep_the_input_unrewritten() {
+    let mut s = Session::new(typo_fake());
+    type_str(&mut s, "kpnnichiha");
+    let resp = s.handle(Key::Space);
+    assert!(resp.predictions.is_none());
+    assert_eq!(resp.preedit.text(), "kpんいちは");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("kpんいちは".to_string()));
+
+    let mut s = Session::new(typo_fake());
+    type_str(&mut s, "kpnnichiha");
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("kpんいちは".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+}
+
+#[test]
+fn toggling_typo_correction_while_composing_recomputes_immediately() {
+    let mut s = Session::with_settings(
+        typo_fake(),
+        Settings {
+            typo_correction_enabled: false,
+            ..Settings::default()
+        },
+    );
+    let resp = type_str(&mut s, "kpnnichiha");
+    assert_eq!(s.converter.typo_calls.get(), 0);
+    assert!(resp.predictions.is_none());
+
+    s.set_settings(Settings::default());
+    let resp = s.handle(Key::Tab);
+    assert!(s.converter.typo_calls.get() > 0);
+    let pred = resp
+        .predictions
+        .expect("turning it on should show corrections");
+    assert!(
+        pred.items
+            .iter()
+            .any(|c| c.source == CandidateSource::TypoCorrection)
+    );
+
+    s.set_settings(Settings {
+        typo_correction_enabled: false,
+        ..Settings::default()
+    });
+    let calls = s.converter.typo_calls.get();
+    let resp = s.handle(Key::Tab);
+    assert!(resp.predictions.is_none());
+    assert_eq!(s.converter.typo_calls.get(), calls);
+}
+
+#[test]
+fn arc_forwards_typo_corrections() {
+    let inner: std::sync::Arc<Fake> = std::sync::Arc::from(Box::new(typo_fake()));
+    let corrected =
+        Converter::correct_typos(&inner, "kpnnichiha", ime_core::RomajiConfig::default(), 3);
+    assert_eq!(corrected.len(), 2);
+    assert_eq!(corrected[0].surface, "こんにちは");
+
+    let mut s = Session::new(std::sync::Arc::clone(&inner));
+    let mut resp = Response::default();
+    for c in "kpnnichiha".chars() {
+        resp = s.handle(Key::Char(c));
+    }
+    assert!(inner.typo_calls.get() > 0);
+    let pred = resp
+        .predictions
+        .expect("corrections through Arc should appear");
+    assert!(
+        pred.items
+            .iter()
+            .any(|c| c.source == CandidateSource::TypoCorrection)
+    );
 }

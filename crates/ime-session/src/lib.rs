@@ -1,7 +1,9 @@
 //! Input session: the state machine between key events and the text client.
 //! It knows nothing about macOS; ime-bridge maps NSEvent to `Key` and applies `Response`.
 
-use ime_core::{Candidate, CandidateSource, Composer, Conversion, Engine, Settings, YenKey};
+use ime_core::{
+    Candidate, CandidateSource, Composer, Conversion, Engine, RomajiConfig, Settings, YenKey,
+};
 
 /// A key event, already decoded by the bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +44,26 @@ pub const CANDIDATE_GRID_PAGE_SIZE: usize = CANDIDATE_GRID_COLS * CANDIDATE_GRID
 /// From this many typed chars, the conversion of the whole input comes first.
 const REALTIME_FIRST_CHARS: usize = 4;
 
+/// Maximum number of typo-correction candidates appended to predictions.
+const MAX_TYPO_CANDIDATES: usize = 3;
+
 /// What the session needs from the conversion engine (a fake in tests).
 pub trait Converter {
     fn convert(&self, reading: &str) -> Conversion;
     fn learn(&self, candidate: &Candidate);
     /// Completions of a partly typed reading, best first. Default: none.
     fn predict(&self, _prefix: &str, _limit: usize) -> Vec<Candidate> {
+        Vec::new()
+    }
+
+    /// Typo-corrected candidates for a raw romaji key sequence, best first.
+    /// Default: none.
+    fn correct_typos(
+        &self,
+        _raw_keys: &str,
+        _romaji_config: RomajiConfig,
+        _limit: usize,
+    ) -> Vec<Candidate> {
         Vec::new()
     }
 }
@@ -145,6 +161,15 @@ impl Converter for Engine {
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
         self.predict(prefix, limit)
     }
+
+    fn correct_typos(
+        &self,
+        raw_keys: &str,
+        romaji_config: RomajiConfig,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        self.correct_typos(raw_keys, romaji_config, limit)
+    }
 }
 
 impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
@@ -158,6 +183,15 @@ impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
         (**self).predict(prefix, limit)
+    }
+
+    fn correct_typos(
+        &self,
+        raw_keys: &str,
+        romaji_config: RomajiConfig,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        (**self).correct_typos(raw_keys, romaji_config, limit)
     }
 }
 
@@ -310,8 +344,10 @@ impl<C: Converter> Session<C> {
                     return self.respond(true, Some(yen.to_string()));
                 }
                 Key::Char(c) if c.is_ascii_graphic() => {
-                    return self
-                        .respond(true, Some(ime_core::kana::to_fullwidth_ascii(&c.to_string())));
+                    return self.respond(
+                        true,
+                        Some(ime_core::kana::to_fullwidth_ascii(&c.to_string())),
+                    );
                 }
                 _ => return self.respond(false, None),
             }
@@ -519,12 +555,36 @@ impl<C: Converter> Session<C> {
             .filter(|c| c.surface != reading);
         let limit = self.settings.prediction_count;
         let completions = self.converter.predict(reading, limit);
+        let had_completions = !completions.is_empty();
         let mut items: Vec<Candidate> = Vec::with_capacity(limit);
         let long = reading.chars().count() >= REALTIME_FIRST_CHARS;
-        let (first, rest) = if long { (conversion, None) } else { (None, conversion) };
+        let (first, rest) = if long {
+            (conversion, None)
+        } else {
+            (None, conversion)
+        };
         for c in first.into_iter().chain(completions).chain(rest) {
             if items.len() < limit && !items.iter().any(|i| i.surface == c.surface) {
                 items.push(c);
+            }
+        }
+        let has_internal_ascii = reading.bytes().any(|b| b.is_ascii_alphabetic());
+        if self.settings.typo_correction_enabled
+            && items.len() < limit
+            && (has_internal_ascii || !had_completions)
+        {
+            let typo_limit = (limit - items.len()).min(MAX_TYPO_CANDIDATES);
+            let raw_keys = composer.raw_keys();
+            let corrected =
+                self.converter
+                    .correct_typos(&raw_keys, self.settings.romaji(), typo_limit);
+            for c in corrected {
+                if items.len() < limit
+                    && c.surface != reading
+                    && !items.iter().any(|i| i.surface == c.surface)
+                {
+                    items.push(c);
+                }
             }
         }
         self.prediction = if items.is_empty() {
