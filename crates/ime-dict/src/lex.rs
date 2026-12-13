@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::bits::{EliasFanoMeta, encode_elias_fano_stride, read_u32};
 use crate::error::{DictError, Result};
 
 use crate::pos::PosClass;
@@ -100,13 +101,51 @@ pub fn lex_pair_hash(tag1: u8, stem1: &str, tag2: u8, stem2: &str) -> u64 {
     lex_pair_hash_from_prefix(lex_stem_prefix_hash(tag1, stem1), tag2, stem2)
 }
 
-/// Zero-copy open-addressed lexical bigram table backed by a `LEXB` section.
-#[derive(Debug, Clone, Copy)]
+/// Internal layout of a parsed `LEXB` section.
+#[derive(Clone, Copy)]
+enum LexLayout {
+    /// Legacy `format == 0` open-addressed slot table.
+    OpenAddressed { capacity: u32, slots_offset: usize },
+    /// Compact `format == 1` CSR bucket table.
+    CompactCsr {
+        buckets: u32,
+        offsets: EliasFanoMeta,
+        fps_offset: usize,
+        qs_offset: usize,
+    },
+}
+
+/// Zero-copy lexical bigram table backed by a `LEXB` section.
+#[derive(Clone, Copy)]
 pub struct LexBigramTable {
     scale: i16,
-    capacity: u32,
     count: u32,
-    slots_offset: usize,
+    layout: LexLayout,
+}
+
+impl std::fmt::Debug for LexBigramTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let layout = match self.layout {
+            LexLayout::OpenAddressed {
+                capacity,
+                slots_offset,
+            } => format!("OpenAddressed {{ capacity: {capacity}, slots_offset: {slots_offset} }}"),
+            LexLayout::CompactCsr {
+                buckets,
+                offsets,
+                fps_offset,
+                qs_offset,
+            } => format!(
+                "CompactCsr {{ buckets: {buckets}, offsets: {:?}, fps_offset: {fps_offset}, qs_offset: {qs_offset} }}",
+                offsets.count
+            ),
+        };
+        f.debug_struct("LexBigramTable")
+            .field("scale", &self.scale)
+            .field("count", &self.count)
+            .field("layout", &layout)
+            .finish()
+    }
 }
 
 impl LexBigramTable {
@@ -117,23 +156,79 @@ impl LexBigramTable {
         }
         let s = range.start;
         let scale = i16::from_le_bytes([data[s], data[s + 1]]);
-        let capacity = u32::from_le_bytes([data[s + 4], data[s + 5], data[s + 6], data[s + 7]]);
-        let count = u32::from_le_bytes([data[s + 8], data[s + 9], data[s + 10], data[s + 11]]);
-        if capacity < 16 || !capacity.is_power_of_two() || scale <= 0 {
+        if scale <= 0 {
             return Err(DictError::Format("invalid lex bigram header".into()));
         }
-        let expected = (capacity as usize)
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(12));
-        if expected != Some(len) {
-            return Err(DictError::Format("lex bigram section size mismatch".into()));
+        let format = u16::from_le_bytes([data[s + 2], data[s + 3]]);
+        match format {
+            0 => {
+                let capacity = read_u32(data, s + 4);
+                let count = read_u32(data, s + 8);
+                if capacity < 16 || !capacity.is_power_of_two() {
+                    return Err(DictError::Format("invalid lex bigram header".into()));
+                }
+                let expected = (capacity as usize)
+                    .checked_mul(6)
+                    .and_then(|n| n.checked_add(12));
+                if expected != Some(len) {
+                    return Err(DictError::Format("lex bigram section size mismatch".into()));
+                }
+                Ok(Self {
+                    scale,
+                    count,
+                    layout: LexLayout::OpenAddressed {
+                        capacity,
+                        slots_offset: s + 12,
+                    },
+                })
+            }
+            1 => {
+                if len < 16 {
+                    return Err(DictError::Format("lex bigram section too short".into()));
+                }
+                let buckets = read_u32(data, s + 4);
+                let count = read_u32(data, s + 8);
+                let ef_len = read_u32(data, s + 12);
+                if buckets < 16 || !buckets.is_power_of_two() || buckets > (1u32 << 24) {
+                    return Err(DictError::Format("invalid lex bigram header".into()));
+                }
+                let ef_start = s + 16;
+                let ef_end = ef_start
+                    .checked_add(ef_len as usize)
+                    .ok_or_else(|| DictError::Format("lex bigram section size overflow".into()))?;
+                if ef_end > range.end {
+                    return Err(DictError::Format("lex bigram section size mismatch".into()));
+                }
+                let (offsets, next) = EliasFanoMeta::parse(data, ef_start, ef_end)?;
+                if offsets.count != buckets as usize + 1 || next != ef_end {
+                    return Err(DictError::Format("invalid lex bigram offsets".into()));
+                }
+                let fps_bytes = (count as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| DictError::Format("lex bigram section size overflow".into()))?;
+                let expected = 16usize
+                    .checked_add(ef_len as usize)
+                    .and_then(|n| n.checked_add(fps_bytes))
+                    .and_then(|n| n.checked_add(count as usize));
+                if expected != Some(len) {
+                    return Err(DictError::Format("lex bigram section size mismatch".into()));
+                }
+                let qs_offset = ef_end
+                    .checked_add(fps_bytes)
+                    .ok_or_else(|| DictError::Format("lex bigram section size overflow".into()))?;
+                Ok(Self {
+                    scale,
+                    count,
+                    layout: LexLayout::CompactCsr {
+                        buckets,
+                        offsets,
+                        fps_offset: ef_end,
+                        qs_offset,
+                    },
+                })
+            }
+            _ => Err(DictError::Format("unsupported lex bigram format".into())),
         }
-        Ok(Self {
-            scale,
-            capacity,
-            count,
-            slots_offset: s + 12,
-        })
     }
 
     #[inline]
@@ -143,29 +238,55 @@ impl LexBigramTable {
 
     #[inline]
     pub fn get(&self, data: &[u8], hash: u64) -> i32 {
-        let fp = (hash >> 24) & 0xFF_FFFF_FFFF;
-        let fp = if fp == 0 { 1 } else { fp };
-        let mask = (self.capacity - 1) as usize;
-        let mut idx = (hash as usize) & mask;
-        for _ in 0..self.capacity {
-            let off = self.slots_offset + idx * 6;
-            let b = &data[off..off + 6];
-            let slot = u64::from(b[0])
-                | (u64::from(b[1]) << 8)
-                | (u64::from(b[2]) << 16)
-                | (u64::from(b[3]) << 24)
-                | (u64::from(b[4]) << 32)
-                | (u64::from(b[5]) << 40);
-            if slot == 0 {
-                return 0;
-            }
-            if (slot >> 8) == fp {
-                let q = (slot & 0xFF) as u8 as i8;
-                return i32::from(q) * i32::from(self.scale);
-            }
-            idx = (idx + 1) & mask;
+        if self.count == 0 {
+            return 0;
         }
-        0
+        match self.layout {
+            LexLayout::OpenAddressed {
+                capacity,
+                slots_offset,
+            } => {
+                let fp = (hash >> 24) & 0xFF_FFFF_FFFF;
+                let fp = if fp == 0 { 1 } else { fp };
+                let mask = (capacity - 1) as usize;
+                let mut idx = (hash as usize) & mask;
+                for _ in 0..capacity {
+                    let off = slots_offset + idx * 6;
+                    let b = &data[off..off + 6];
+                    let slot = u64::from(b[0])
+                        | (u64::from(b[1]) << 8)
+                        | (u64::from(b[2]) << 16)
+                        | (u64::from(b[3]) << 24)
+                        | (u64::from(b[4]) << 32)
+                        | (u64::from(b[5]) << 40);
+                    if slot == 0 {
+                        return 0;
+                    }
+                    if (slot >> 8) == fp {
+                        let q = (slot & 0xFF) as u8 as i8;
+                        return i32::from(q) * i32::from(self.scale);
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                0
+            }
+            LexLayout::CompactCsr {
+                buckets,
+                offsets,
+                fps_offset,
+                qs_offset,
+            } => {
+                let bucket = (hash as usize) & ((buckets - 1) as usize);
+                let (start, end) = offsets.get_pair(data, bucket);
+                let fp = (hash >> 24) as u32;
+                for idx in (start as usize)..(end as usize) {
+                    if read_u32(data, fps_offset + idx * 4) == fp {
+                        return i32::from(data[qs_offset + idx] as i8) * i32::from(self.scale);
+                    }
+                }
+                0
+            }
+        }
     }
 }
 
@@ -201,34 +322,46 @@ pub fn encode_lex_bigrams(entries: &[(u64, i32)], scale: i16) -> Vec<u8> {
     pairs.truncate(write);
 
     let count = pairs.len();
-    let mut capacity = 16usize;
-    while count * 10 > capacity * 6 {
-        capacity *= 2;
+    let buckets = ((count / 3).max(16)).next_power_of_two().min(1usize << 24);
+
+    // CSR offsets: `offsets[b]` is the first slot of bucket `b`, and
+    // `offsets[b + 1]` is the end (exclusive) of that bucket.
+    let mut offsets = vec![0u32; buckets + 1];
+    for &(hash, _) in &pairs {
+        let bucket = (hash as usize) & (buckets - 1);
+        offsets[bucket + 1] += 1;
+    }
+    let mut running = 0u32;
+    for item in offsets.iter_mut().skip(1) {
+        running += *item;
+        *item = running;
     }
 
-    let mut out = Vec::with_capacity(12 + capacity * 6);
-    out.extend_from_slice(&scale.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(capacity as u32).to_le_bytes());
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    out.resize(12 + capacity * 6, 0);
-
-    let mask = capacity - 1;
+    // Entries are already sorted by hash, so filling in input order keeps the
+    // encoding deterministic (and sorted within each bucket).
+    let mut cursor = offsets.clone();
+    let mut fps = vec![0u32; count];
+    let mut qs = vec![0u8; count];
     for &(hash, q) in &pairs {
-        let fp = (hash >> 24) & 0xFF_FFFF_FFFF;
-        let fp = if fp == 0 { 1 } else { fp };
-        let slot = (fp << 8) | u64::from(q as u8);
-        let mut idx = (hash as usize) & mask;
-        loop {
-            let off = 12 + idx * 6;
-            if out[off..off + 6].iter().all(|&b| b == 0) {
-                let bytes = slot.to_le_bytes();
-                out[off..off + 6].copy_from_slice(&bytes[..6]);
-                break;
-            }
-            idx = (idx + 1) & mask;
-        }
+        let bucket = (hash as usize) & (buckets - 1);
+        let pos = cursor[bucket] as usize;
+        cursor[bucket] += 1;
+        fps[pos] = (hash >> 24) as u32;
+        qs[pos] = q as u8;
     }
+
+    let ef = encode_elias_fano_stride(&offsets, 6);
+    let mut out = Vec::with_capacity(16 + ef.len() + count * 5);
+    out.extend_from_slice(&scale.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(buckets as u32).to_le_bytes());
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.extend_from_slice(&(ef.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ef);
+    for &fp in &fps {
+        out.extend_from_slice(&fp.to_le_bytes());
+    }
+    out.extend_from_slice(&qs);
 
     out
 }
@@ -406,5 +539,127 @@ mod tests {
         for &(hash, score) in &entries {
             assert_eq!(table.get(&bytes, hash), score, "hash {hash:#x}");
         }
+    }
+
+    #[test]
+    fn legacy_format_zero_remains_readable() {
+        let h1 = (7u64 << 24) | 3;
+        let h2 = (9u64 << 24) | 5;
+        let capacity = 16usize;
+        let mut bytes = vec![0u8; 12 + capacity * 6];
+        bytes[0..2].copy_from_slice(&16i16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&(capacity as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+
+        for (hash, q) in [(h1, -25i8), (h2, 9i8)] {
+            let fp = (hash >> 24) & 0xFF_FFFF_FFFF;
+            let slot = (fp << 8) | u64::from(q as u8);
+            let idx = (hash as usize) & (capacity - 1);
+            let off = 12 + idx * 6;
+            bytes[off..off + 6].copy_from_slice(&slot.to_le_bytes()[..6]);
+        }
+
+        let table = LexBigramTable::parse(&bytes, 0..bytes.len()).unwrap();
+        assert_eq!(table.count(), 2);
+        assert_eq!(table.get(&bytes, h1), -25 * 16);
+        assert_eq!(table.get(&bytes, h2), 9 * 16);
+        assert_eq!(table.get(&bytes, (11u64 << 24) | 3), 0);
+
+        // An empty legacy table is also valid.
+        let mut empty = bytes[..12].to_vec();
+        empty[8..12].copy_from_slice(&0u32.to_le_bytes());
+        empty.resize(12 + capacity * 6, 0);
+        let table = LexBigramTable::parse(&empty, 0..empty.len()).unwrap();
+        assert_eq!(table.count(), 0);
+        assert_eq!(table.get(&empty, h1), 0);
+    }
+
+    #[test]
+    fn compact_csr_is_smaller_and_roundtrips() {
+        let mut entries = Vec::new();
+        for i in 0u64..20_000 {
+            let hash = ((i + 1) << 24) | (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0xFF_FFFF);
+            let score = (i % 255) as i32 - 127;
+            entries.push((hash, score));
+        }
+        let bytes = encode_lex_bigrams(&entries, 1);
+        let table = LexBigramTable::parse(&bytes, 0..bytes.len()).unwrap();
+        let count = table.count();
+        assert_eq!(
+            count,
+            entries.iter().filter(|&&(_, score)| score != 0).count()
+        );
+
+        // The legacy open-addressed encoder sizes its slot table at capacity * 6.
+        let mut legacy_capacity = 16usize;
+        while count * 10 > legacy_capacity * 6 {
+            legacy_capacity *= 2;
+        }
+        let legacy_size = 12 + legacy_capacity * 6;
+        assert!(
+            bytes.len() < legacy_size,
+            "compact format {} bytes is not smaller than legacy {} bytes",
+            bytes.len(),
+            legacy_size
+        );
+        assert!(
+            bytes.len() < count * 6,
+            "compact format {} bytes exceeds 6 bytes/entry for {} entries",
+            bytes.len(),
+            count
+        );
+
+        for &(hash, score) in &entries {
+            assert_eq!(table.get(&bytes, hash), score, "hash {hash:#x}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_corrupt_sections() {
+        assert!(LexBigramTable::parse(&[], 0..0).is_err());
+        assert!(LexBigramTable::parse(&[0u8; 11], 0..11).is_err());
+
+        // Non-positive scale.
+        let mut bad = vec![0u8; 12 + 16 * 6];
+        bad[0..2].copy_from_slice(&0i16.to_le_bytes());
+        bad[4..8].copy_from_slice(&16u32.to_le_bytes());
+        assert!(LexBigramTable::parse(&bad, 0..bad.len()).is_err());
+
+        // Unknown format version.
+        let mut bad = vec![0u8; 16];
+        bad[0..2].copy_from_slice(&16i16.to_le_bytes());
+        bad[2..4].copy_from_slice(&2u16.to_le_bytes());
+        assert!(LexBigramTable::parse(&bad, 0..bad.len()).is_err());
+
+        // Legacy format 0 with a size mismatch.
+        let mut bad = vec![0u8; 12];
+        bad[0..2].copy_from_slice(&16i16.to_le_bytes());
+        bad[4..8].copy_from_slice(&16u32.to_le_bytes());
+        assert!(LexBigramTable::parse(&bad, 0..bad.len()).is_err());
+
+        // Format 1 with a truncated header.
+        let mut bad = vec![0u8; 12];
+        bad[0..2].copy_from_slice(&16i16.to_le_bytes());
+        bad[2..4].copy_from_slice(&1u16.to_le_bytes());
+        assert!(LexBigramTable::parse(&bad, 0..bad.len()).is_err());
+
+        let hash = lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
+        let valid = encode_lex_bigrams(&[(hash, 16)], 16);
+
+        // Invalid bucket count (not a power of two).
+        let mut bad = valid.clone();
+        bad[4..8].copy_from_slice(&17u32.to_le_bytes());
+        assert!(LexBigramTable::parse(&bad, 0..bad.len()).is_err());
+
+        // Size mismatch after truncation.
+        let short = &valid[..valid.len() - 1];
+        assert!(LexBigramTable::parse(short, 0..short.len()).is_err());
+
+        // Size mismatch caused by a wrong `ef_len`.
+        let ef_len = read_u32(&valid, 12);
+        let mut bad = valid.clone();
+        bad[12..16].copy_from_slice(&(ef_len + 1).to_le_bytes());
+        assert!(LexBigramTable::parse(&bad, 0..bad.len()).is_err());
     }
 }
