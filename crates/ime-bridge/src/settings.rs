@@ -6,7 +6,7 @@
 //! with a single relaxed atomic load instead of taking the store lock.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ime_core::settings::UiLanguage;
@@ -151,6 +151,30 @@ static STORE: OnceLock<Mutex<SettingsStore>> = OnceLock::new();
 static USER_DICT_STORE: OnceLock<Mutex<UserDictStore>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static UI_LANGUAGE: AtomicU8 = AtomicU8::new(0);
+
+/// Volatile "do not learn" mode shared by every controller in the process.
+/// It is never written to `settings.json`.
+static SECRET_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the temporary "do not learn" mode is on.
+pub(crate) fn secret_mode() -> bool {
+    SECRET_MODE.load(Ordering::Relaxed)
+}
+
+/// Flips the temporary "do not learn" mode and returns the new value.
+pub(crate) fn toggle_secret_mode() -> bool {
+    !SECRET_MODE.fetch_xor(true, Ordering::AcqRel)
+}
+
+/// Whether learning is enabled in `settings` and not suppressed by `secret_mode`.
+pub(crate) fn is_learning_active_with(settings: Settings, secret_mode: bool) -> bool {
+    settings.learning_enabled && !secret_mode
+}
+
+/// Whether learning is currently active, considering the volatile secret mode.
+pub(crate) fn is_learning_active(settings: Settings) -> bool {
+    is_learning_active_with(settings, secret_mode())
+}
 
 fn lang_to_u8(language: UiLanguage) -> u8 {
     match language {
@@ -625,5 +649,28 @@ mod tests {
             }
             UserDictReloadOutcome::Unchanged => panic!("deletion not detected"),
         }
+    }
+
+    #[test]
+    fn is_learning_active_with_checks_all_combinations() {
+        let base = Settings::default();
+        let enabled = Settings { learning_enabled: true, ..base };
+        let disabled = Settings { learning_enabled: false, ..base };
+
+        assert!(is_learning_active_with(enabled, false));
+        assert!(!is_learning_active_with(enabled, true));
+        assert!(!is_learning_active_with(disabled, false));
+        assert!(!is_learning_active_with(disabled, true));
+    }
+
+    #[test]
+    fn toggle_secret_mode_flips_state() {
+        // The mode is process-global; keep the whole sequence in one test and
+        // leave it at the default so parallel tests are not affected.
+        assert!(!secret_mode());
+        assert!(toggle_secret_mode());
+        assert!(secret_mode());
+        assert!(!toggle_secret_mode());
+        assert!(!secret_mode());
     }
 }

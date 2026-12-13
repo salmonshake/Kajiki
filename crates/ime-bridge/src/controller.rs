@@ -13,7 +13,7 @@ use objc2::runtime::{AnyObject, Bool};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
-use objc2_app_kit::{NSMenu, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{NSMenu, NSMenuItem, NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSPoint, NSRange,
     NSRect, NSSize, NSString,
@@ -77,6 +77,8 @@ pub struct Ivars {
     settings: Cell<Settings>,
     /// The settings generation those settings came from.
     settings_gen: Cell<u64>,
+    /// The volatile "do not learn" mode this controller last applied.
+    secret_mode: Cell<bool>,
 }
 
 define_class!(
@@ -94,12 +96,18 @@ define_class!(
             client: Option<&AnyObject>,
         ) -> Option<Retained<Self>> {
             let (settings, settings_gen) = crate::settings::current_with_gen();
-            let session = engine().map(|e| Session::with_settings(e, settings));
+            let secret_mode = crate::settings::secret_mode();
+            let session = engine().map(|e| {
+                let mut session = Session::with_settings(e, settings);
+                session.set_secret_mode(secret_mode);
+                session
+            });
             let this = this.set_ivars(Ivars {
                 session: RefCell::new(session),
                 ui_shown: Cell::new(false),
                 settings: Cell::new(settings),
                 settings_gen: Cell::new(settings_gen),
+                secret_mode: Cell::new(secret_mode),
             });
             unsafe { msg_send![super(this), initWithServer: server, delegate: delegate, client: client] }
         }
@@ -189,8 +197,25 @@ define_class!(
         fn menu(&self) -> Option<Retained<NSMenu>> {
             MainThreadMarker::new().map(|mtm| {
                 let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
-                let title = NSString::from_str(settings_menu_title(locale()));
                 let empty = NSString::from_str("");
+                let secret_title = NSString::from_str(secret_mode_menu_title(locale()));
+                // SAFETY: `toggleSecretMode:` is implemented below and the
+                // strings outlive the call.
+                let item = unsafe {
+                    menu.addItemWithTitle_action_keyEquivalent(
+                        &secret_title,
+                        Some(sel!(toggleSecretMode:)),
+                        &empty,
+                    )
+                };
+                let state: isize = if crate::settings::secret_mode() { 1 } else { 0 };
+                // SAFETY: `NSMenuItem` is an Objective-C object that responds to
+                // `setState:`.
+                unsafe {
+                    let _: () = msg_send![&*item, setState: state];
+                }
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                let title = NSString::from_str(settings_menu_title(locale()));
                 // SAFETY: `showPreferences:` is implemented below and the
                 // strings outlive the call.
                 unsafe {
@@ -208,6 +233,12 @@ define_class!(
         fn show_preferences(&self, _sender: Option<&AnyObject>) {
             crate::open_settings_app();
         }
+
+        #[unsafe(method(toggleSecretMode:))]
+        fn toggle_secret_mode(&self, _sender: Option<&AnyObject>) {
+            crate::settings::toggle_secret_mode();
+            self.sync_settings();
+        }
     }
 );
 
@@ -224,6 +255,13 @@ impl Controller {
             self.ivars().settings.set(settings);
             self.ivars().settings_gen.set(new_gen);
         }
+        let secret = crate::settings::secret_mode();
+        if self.ivars().secret_mode.get() != secret {
+            if let Some(session) = self.ivars().session.borrow_mut().as_mut() {
+                session.set_secret_mode(secret);
+            }
+            self.ivars().secret_mode.set(secret);
+        }
         self.ivars().settings.get()
     }
 
@@ -234,7 +272,7 @@ impl Controller {
             && !text.is_empty()
         {
             insert_text(client, &text);
-            if self.ivars().settings.get().learning_enabled {
+            if crate::settings::is_learning_active(self.ivars().settings.get()) {
                 crate::save_history_soon();
             }
         }
@@ -297,7 +335,7 @@ impl Controller {
         } else {
             self.hide_ui();
         }
-        if response.commit.is_some() && settings.learning_enabled {
+        if response.commit.is_some() && crate::settings::is_learning_active(settings) {
             crate::save_history_soon();
         }
         if let Some(mode) = response.mode_changed
@@ -380,6 +418,14 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
+/// Title of the input menu item that toggles the volatile "do not learn" mode.
+fn secret_mode_menu_title(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ja => "学習しないモード",
+        Locale::En => "Secret Mode",
+    }
+}
+
 /// Title of the input menu item that opens the settings application.
 fn settings_menu_title(locale: Locale) -> &'static str {
     match locale {
@@ -447,6 +493,12 @@ mod tests {
     fn settings_menu_title_is_localized() {
         assert_eq!(settings_menu_title(Locale::Ja), "ReMozc の設定…");
         assert_eq!(settings_menu_title(Locale::En), "ReMozc Settings…");
+    }
+
+    #[test]
+    fn secret_mode_menu_title_is_localized() {
+        assert_eq!(secret_mode_menu_title(Locale::Ja), "学習しないモード");
+        assert_eq!(secret_mode_menu_title(Locale::En), "Secret Mode");
     }
 
     #[test]
