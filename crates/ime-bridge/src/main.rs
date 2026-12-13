@@ -8,6 +8,7 @@
 //! Environment override (debug builds only): `REMOZC_DIC` (dictionary path).
 
 mod controller;
+mod history_key;
 mod keys;
 mod settings;
 mod ui;
@@ -113,11 +114,14 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             }
             let initial = settings::current();
             let config = EngineConfig {
-                history_path: history,
                 fullwidth_digits: initial.fullwidth_digits,
                 emoji_candidates_enabled: initial.emoji_candidates_enabled,
                 ..EngineConfig::default()
             };
+            // The history is encrypted with a key from the keychain. Reading
+            // it may show macOS's keychain dialog and wait (after an update),
+            // so the engine starts without a history and the key is fetched
+            // on a background thread, which then loads the history.
             match Engine::open(&dic, config) {
                 Ok(engine) => {
                     let user_dict = settings::load_initial_user_dictionary();
@@ -127,17 +131,13 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
                     if let Some(warning) = engine.history_warning() {
                         log_line(warning);
                     }
-                    if initial.reset_history_seq > 0 {
-                        match engine.apply_history_reset(initial.reset_history_seq) {
-                            Ok(true) => log_line(&format!(
-                                "cleared user history (reset_history_seq={})",
-                                initial.reset_history_seq
-                            )),
-                            Ok(false) => {}
-                            Err(e) => log_line(&format!("could not save cleared history ({e})")),
-                        }
+                    // A pending history reset is applied once the history is
+                    // loaded (`attach_encrypted_history`).
+                    let engine = Arc::new(engine);
+                    if let Some(path) = history {
+                        attach_encrypted_history(Arc::clone(&engine), path);
                     }
-                    Some(Arc::new(engine))
+                    Some(engine)
                 }
                 Err(e) => {
                     log_line(&format!("could not open the dictionary {} ({e}); conversion is off", dic.display()));
@@ -146,6 +146,36 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             }
         })
         .clone()
+}
+
+/// Fetches the history key on a background thread (macOS may show its
+/// keychain dialog and wait for the user), then loads and starts saving the
+/// history. Until then learning stays in memory; if access is refused the file
+/// is left untouched.
+fn attach_encrypted_history(engine: Arc<Engine>, path: PathBuf) {
+    let spawned = std::thread::Builder::new().name("history-key".into()).spawn(move || {
+        match history_key::keychain_cipher() {
+            Ok(cipher) => {
+                if let Some(note) = engine.attach_history(path, Some(Arc::new(cipher))) {
+                    log_line(&note);
+                }
+                let seq = settings::current().reset_history_seq;
+                if seq > 0 {
+                    match engine.apply_history_reset(seq) {
+                        Ok(true) => log_line(&format!("cleared user history (reset_history_seq={seq})")),
+                        Ok(false) => {}
+                        Err(e) => log_line(&format!("could not save cleared history ({e})")),
+                    }
+                }
+            }
+            Err(status) => log_line(&format!(
+                "history key refused or unavailable (status {status}); learning is not saved this session"
+            )),
+        }
+    });
+    if spawned.is_err() {
+        log_line("could not start the history key thread; learning is not saved this session");
+    }
 }
 
 /// Writes the learned history a couple of seconds after a commit, on a
