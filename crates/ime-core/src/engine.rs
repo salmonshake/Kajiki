@@ -24,6 +24,7 @@ use crate::lex_search::{
 };
 use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
+use crate::settings::RomajiConfig;
 use crate::user_dict::{ResolvedUserDict, UserDictionary};
 use crate::viterbi::{ConnCost, FastConn, INF, Span, ViterbiScratch};
 
@@ -508,6 +509,133 @@ impl Engine {
 
     pub fn dictionary(&self) -> &Dictionary {
         &self.dict
+    }
+
+    /// Suggests typo-corrected candidates for a raw romaji key sequence,
+    /// best first, at most `limit`.
+    ///
+    /// Returned candidates have [`CandidateSource::TypoCorrection`] and carry
+    /// the corrected kana `reading` (and `words` when available) so
+    /// [`Engine::learn`] learns the intended word rather than the typo.
+    pub fn correct_typos(
+        &self,
+        raw_keys: &str,
+        romaji_config: RomajiConfig,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        crate::typo::correct_typos(self, raw_keys, romaji_config, limit)
+    }
+
+    #[inline]
+    pub(crate) fn connector(&self) -> &Connector {
+        &self.connector
+    }
+
+    #[inline]
+    pub(crate) fn predict_ok(&self, lid: u16) -> bool {
+        self.predict_ok.get(lid as usize).copied().unwrap_or(true)
+    }
+
+    pub(crate) fn history_read(&self) -> std::sync::RwLockReadGuard<'_, UserHistory> {
+        self.history.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs only Pass 1 of the conversion search for `reading` and returns the
+    /// best path's cost, whether it contains an unknown node, and its candidate.
+    pub(crate) fn viterbi_best_path(&self, reading: &str) -> Option<(i32, bool, Candidate)> {
+        if reading.is_empty() {
+            return None;
+        }
+        CONVERT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut scratch) => self.viterbi_best_path_with(reading, &mut scratch),
+            // Re-entered on this thread: use a fresh scratch.
+            Err(_) => self.viterbi_best_path_with(reading, &mut ConvertScratch::default()),
+        })
+    }
+
+    fn viterbi_best_path_with(
+        &self,
+        reading: &str,
+        scratch: &mut ConvertScratch,
+    ) -> Option<(i32, bool, Candidate)> {
+        let user_dict = self.active_user_dict();
+        scratch.kana2_cache.prepare(self.engine_id);
+        scratch.lattice.build_with_user_dict(
+            &self.dict,
+            reading,
+            &self.lattice_opts,
+            &mut scratch.kana2_cache,
+            1,
+            user_dict.as_deref(),
+        );
+        let whole = Span {
+            begin: 0,
+            end: scratch.lattice.len(),
+            left_rid: 0,
+            right_lid: 0,
+        };
+        let mut conn = FastConn::new(&self.dict, &self.connector);
+        scratch
+            .viterbi
+            .compute_forward(&scratch.lattice, whole, &mut conn);
+        scratch
+            .viterbi
+            .init_astar(&scratch.lattice, whole, &mut conn);
+        let best_cost = scratch.viterbi.next_path_into(
+            &scratch.lattice,
+            whole,
+            &mut conn,
+            &mut scratch.best_nodes,
+        )?;
+
+        let fullwidth_digits = self.fullwidth_digits();
+        let mut surface = String::new();
+        let mut words = Vec::with_capacity(scratch.best_nodes.len());
+        let mut has_unknown_node = false;
+        let mut first_lid = 0u16;
+        let mut last_rid = 0u16;
+        for (k, &index) in scratch.best_nodes.iter().enumerate() {
+            let node = scratch.lattice.node(index);
+            if k == 0 {
+                first_lid = node.lid;
+            }
+            last_rid = node.rid;
+            if !node.is_dictionary() && !node.is_user_dict() && !node.is_number() {
+                has_unknown_node = true;
+            }
+            let reading_slice = scratch
+                .lattice
+                .reading_slice(reading, node.begin as usize, node.end as usize)
+                .to_string();
+            let start = surface.len();
+            if node.is_reading_surface() {
+                surface.push_str(&reading_slice);
+            } else if fullwidth_digits && node.is_number() {
+                for c in reading_slice.chars() {
+                    surface.push(match c {
+                        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                        ' ' => '\u{3000}',
+                        _ => c,
+                    });
+                }
+            } else {
+                scratch
+                    .lattice
+                    .push_node_surface(&self.dict, reading, node, &mut surface);
+            }
+            words.push((reading_slice, surface[start..].to_string()));
+        }
+
+        let mut candidate = Candidate::new(
+            surface,
+            reading.to_string(),
+            best_cost,
+            CandidateSource::TypoCorrection,
+        );
+        candidate.words = words;
+        candidate.lid = first_lid;
+        candidate.rid = last_rid;
+        Some((best_cost, has_unknown_node, candidate))
     }
 
     pub fn convert_romaji(&self, romaji: &str) -> Conversion {
@@ -1227,7 +1355,7 @@ impl Engine {
         self.has_user_dict.store(!is_empty, Ordering::Release);
     }
 
-    fn active_user_dict(&self) -> Option<Arc<ResolvedUserDict>> {
+    pub(crate) fn active_user_dict(&self) -> Option<Arc<ResolvedUserDict>> {
         if !self.has_user_dict.load(Ordering::Acquire) {
             return None;
         }

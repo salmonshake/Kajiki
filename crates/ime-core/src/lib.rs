@@ -18,6 +18,7 @@ pub mod romaji;
 pub mod settings;
 #[cfg(test)]
 mod testutil;
+pub mod typo;
 pub mod user_dict;
 pub mod viterbi;
 
