@@ -1588,3 +1588,68 @@ fn arc_forwards_typo_corrections() {
             .any(|c| c.source == CandidateSource::TypoCorrection)
     );
 }
+
+#[test]
+fn secret_mode_defaults_to_false_and_suppresses_learning() {
+    let mut s = Session::new(fake());
+    assert!(!s.secret_mode());
+
+    s.set_secret_mode(true);
+    assert!(s.secret_mode());
+
+    // Enter in conversion.
+    type_str(&mut s, "kishaninoru");
+    s.handle(Key::Space);
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+
+    // Prediction selection + Enter.
+    type_str(&mut s, "kishi");
+    let resp = press(&mut s, &[Key::Tab, Key::Enter]);
+    assert_eq!(resp.commit, Some("記者会見".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+
+    // Typing the next char while converting commits without learning.
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+    let resp = s.handle(Key::Char('a'));
+    assert_eq!(resp.commit, Some("記者".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+    // Clear the "あ" that the key started composing.
+    s.handle(Key::Escape);
+
+    // commit_all.
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+    assert_eq!(s.commit_all(), Some("記者".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+
+    // Turning it off learns again.
+    s.set_secret_mode(false);
+    assert!(!s.secret_mode());
+    type_str(&mut s, "kisha");
+    s.handle(Key::Space);
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("記者".to_string()));
+    assert_eq!(*s.converter.learned.borrow(), vec!["記者"]);
+}
+
+#[test]
+fn set_settings_preserves_secret_mode() {
+    let mut s = Session::new(fake());
+    s.set_secret_mode(true);
+
+    s.set_settings(Settings {
+        learning_enabled: true,
+        ..Settings::default()
+    });
+    assert!(s.secret_mode());
+
+    type_str(&mut s, "kishaninoru");
+    s.handle(Key::Space);
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+    assert!(s.secret_mode());
+}

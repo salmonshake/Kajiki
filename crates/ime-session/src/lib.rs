@@ -129,6 +129,7 @@ pub struct Session<C: Converter> {
     state: State,
     prediction: Option<PredictionView>,
     settings: Settings,
+    secret_mode: bool,
 }
 
 enum State {
@@ -229,6 +230,7 @@ impl<C: Converter> Session<C> {
             state: State::Empty,
             prediction: None,
             settings: Settings::default(),
+            secret_mode: false,
         }
     }
 
@@ -239,11 +241,28 @@ impl<C: Converter> Session<C> {
             state: State::Empty,
             prediction: None,
             settings: settings.normalized(),
+            secret_mode: false,
         }
     }
 
     pub fn settings(&self) -> Settings {
         self.settings
+    }
+
+    /// Whether learning is temporarily suppressed by `secret_mode`.
+    pub fn secret_mode(&self) -> bool {
+        self.secret_mode
+    }
+
+    /// Turns the temporary "do not learn" mode on or off. It does not reset on
+    /// `set_settings`.
+    pub fn set_secret_mode(&mut self, enabled: bool) {
+        self.secret_mode = enabled;
+    }
+
+    /// Whether the current state allows recording selected candidates.
+    fn should_learn(&self) -> bool {
+        self.settings.learning_enabled && !self.secret_mode
     }
 
     pub fn set_settings(&mut self, settings: Settings) {
@@ -388,7 +407,7 @@ impl<C: Converter> Session<C> {
                 for seg in &converting.segments {
                     if let Some(cand) = seg.candidates.get(seg.selected) {
                         committed.push_str(&cand.surface);
-                        if self.settings.learning_enabled {
+                        if self.should_learn() {
                             self.converter.learn(cand);
                         }
                     }
@@ -490,7 +509,7 @@ impl<C: Converter> Session<C> {
                     .and_then(|p| p.selected.and_then(|i| p.items.get(i)))
                     .cloned();
                 if let Some(cand) = picked {
-                    if self.settings.learning_enabled {
+                    if self.should_learn() {
                         self.converter.learn(&cand);
                     }
                     self.state = State::Empty;
