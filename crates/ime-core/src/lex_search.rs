@@ -14,7 +14,7 @@ use ime_dict::lex::{
     lex_stem_prefix_hash,
 };
 use ime_dict::{Dictionary, Kana2Cache};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::connector::Connector;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
@@ -77,6 +77,8 @@ struct LocalStem {
     start: u32,
     len: u32,
     prefix_hash: u64,
+    /// Next stem with the same `prefix_hash`; `0` terminates the bucket list.
+    next_in_bucket: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -118,7 +120,7 @@ pub(crate) struct LexSearchScratch {
     pnode_offsets: Vec<u32>,
     stem_arena: String,
     local_stems: Vec<LocalStem>,
-    stem_buckets: FxHashMap<u64, Vec<u16>>,
+    stem_buckets: FxHashMap<u64, u16>,
     lex_pair_cache: FxHashMap<u32, i32>,
     states: Vec<LexState>,
     pos_states: Vec<Vec<u32>>,
@@ -145,7 +147,7 @@ impl LexSearchScratch {
         self.states.clear();
         self.edges.clear();
         self.astar_states.clear();
-        self.heap = BinaryHeap::new();
+        self.heap.clear();
         self.pops = 0;
         self.tmp_states.clear();
         self.tmp_cands.clear();
@@ -177,27 +179,29 @@ impl LexSearchScratch {
             return 0;
         }
         let prefix_hash = lex_stem_prefix_hash(tag, stem);
-        if let Some(bucket) = self.stem_buckets.get(&prefix_hash) {
-            for &id in bucket {
-                let s = self.local_stems[(id - 1) as usize];
-                if s.tag == tag
-                    && &self.stem_arena[s.start as usize..(s.start + s.len) as usize] == stem
-                {
-                    return id;
-                }
+        let mut id = self.stem_buckets.get(&prefix_hash).copied().unwrap_or(0);
+        while id != 0 {
+            let s = self.local_stems[(id - 1) as usize];
+            if s.tag == tag
+                && &self.stem_arena[s.start as usize..(s.start + s.len) as usize] == stem
+            {
+                return id;
             }
+            id = s.next_in_bucket;
         }
         let start = self.stem_arena.len() as u32;
         self.stem_arena.push_str(stem);
-        let id = (self.local_stems.len() + 1) as u16;
+        let new_id = (self.local_stems.len() + 1) as u16;
+        let old_head = self.stem_buckets.get(&prefix_hash).copied().unwrap_or(0);
         self.local_stems.push(LocalStem {
             tag,
             start,
             len: stem.len() as u32,
             prefix_hash,
+            next_in_bucket: old_head,
         });
-        self.stem_buckets.entry(prefix_hash).or_default().push(id);
-        id
+        self.stem_buckets.insert(prefix_hash, new_id);
+        new_id
     }
 
     #[inline]
@@ -362,13 +366,22 @@ impl LexSearchScratch {
         // Early exit: a content-word 2-gram needs at least two distinct content
         // spans; otherwise defer to Pass 1.
         {
-            let mut spans: FxHashSet<u32> = FxHashSet::default();
+            let mut first_span: Option<u32> = None;
+            let mut has_two = false;
             for pn in &self.pnodes {
                 if pn.lex_tag != LEX_TAG_IGNORE {
-                    spans.insert((u32::from(pn.begin) << 16) | u32::from(pn.end));
+                    let span_key = (u32::from(pn.begin) << 16) | u32::from(pn.end);
+                    match first_span {
+                        Some(first) if first != span_key => {
+                            has_two = true;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => first_span = Some(span_key),
+                    }
                 }
             }
-            if spans.len() < 2 {
+            if !has_two {
                 return false;
             }
         }
@@ -587,6 +600,7 @@ impl LexSearchScratch {
 pub(crate) struct StemCtx {
     pub tag: u8,
     pub stem: String,
+    pub prefix_hash: u64,
 }
 
 /// Lexical context around one bunsetsu (segment) of the best path.
@@ -626,6 +640,7 @@ pub(crate) fn extract_segment_contexts(
         node_ord: usize,
         tag: u8,
         stem: String,
+        prefix_hash: u64,
     }
     let mut words: Vec<Cw> = Vec::new();
     for (ord, &idx) in best_nodes.iter().enumerate() {
@@ -636,15 +651,19 @@ pub(crate) fn extract_segment_contexts(
         }
         let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
         let stem = lex_stem(tag, surf).to_string();
+        let prefix_hash = lex_stem_prefix_hash(tag, &stem);
         words.push(Cw {
             node_ord: ord,
             tag,
             stem,
+            prefix_hash,
         });
     }
 
     let mut out = Vec::with_capacity(spans.len());
     let mut node_idx = 0usize;
+    let mut w_start = 0usize;
+    let mut w_end = 0usize;
     for &span in spans {
         let node_start = node_idx;
         while node_idx < best_nodes.len()
@@ -654,23 +673,30 @@ pub(crate) fn extract_segment_contexts(
         }
         let node_end = node_idx;
 
+        while w_start < words.len() && words[w_start].node_ord < node_start {
+            w_start += 1;
+        }
+        while w_end < words.len() && words[w_end].node_ord < node_end {
+            w_end += 1;
+        }
+
         // Left: last content words with `node_ord < node_start`.
         let mut left = [None, None];
         let mut left_count = 0u8;
         {
-            let before: Vec<&Cw> = words.iter().filter(|w| w.node_ord < node_start).collect();
+            let before = &words[..w_start];
             let to_ctx = |w: &Cw| StemCtx {
                 tag: w.tag,
                 stem: w.stem.clone(),
+                prefix_hash: w.prefix_hash,
             };
-            if let Some(&prev) = before.last() {
+            if let Some(prev) = before.last() {
                 if prev.tag == LEX_TAG_ADV {
                     // Skip back over consecutive adverbs to the previous non-adverb.
                     let pna = before[..before.len() - 1]
                         .iter()
                         .rev()
-                        .find(|w| w.tag != LEX_TAG_ADV)
-                        .copied();
+                        .find(|w| w.tag != LEX_TAG_ADV);
                     if let Some(pna) = pna {
                         left[0] = Some(to_ctx(pna));
                         left[1] = Some(to_ctx(prev));
@@ -690,20 +716,18 @@ pub(crate) fn extract_segment_contexts(
         let mut right = [None, None];
         let mut right_count = 0u8;
         {
-            let after: Vec<&Cw> = words.iter().filter(|w| w.node_ord >= node_end).collect();
+            let after = &words[w_end..];
             let to_ctx = |w: &Cw| StemCtx {
                 tag: w.tag,
                 stem: w.stem.clone(),
+                prefix_hash: w.prefix_hash,
             };
-            if let Some(&next) = after.first() {
+            if let Some(next) = after.first() {
                 right[0] = Some(to_ctx(next));
                 right_count = 1;
                 if next.tag == LEX_TAG_ADV {
                     // Skip forward over consecutive adverbs to the next non-adverb.
-                    let nna = after[1..]
-                        .iter()
-                        .find(|w| w.tag != LEX_TAG_ADV)
-                        .copied();
+                    let nna = after[1..].iter().find(|w| w.tag != LEX_TAG_ADV);
                     if let Some(nna) = nna {
                         right[1] = Some(to_ctx(nna));
                         right_count = 2;
@@ -724,6 +748,14 @@ pub(crate) fn extract_segment_contexts(
     out
 }
 
+#[derive(Clone, Copy)]
+struct PrevStem {
+    tag: u8,
+    prefix_hash: u64,
+    /// 0 = left, 1 = segment, 2 = right.
+    region: u8,
+}
+
 /// Scores a candidate segment (`seg_nodes`) against its left/right lexical context
 /// using exactly the Pass-2 2-gram + adverb-skip rules.
 ///
@@ -739,30 +771,55 @@ pub(crate) fn segment_lex_bonus(
     lex_tags: &[u8],
     surf_cache: &mut NodeSurfCache,
 ) -> i32 {
-    struct Entry {
-        tag: u8,
-        stem: String,
-        /// 0 = left, 1 = segment, 2 = right.
-        region: u8,
-    }
+    let mut total = 0i32;
+    let mut prev: Option<PrevStem> = None;
+    let mut prev_non_adv: Option<PrevStem> = None;
 
-    let mut entries: Vec<Entry> = Vec::new();
+    // Consumes one word of the left/segment/right sequence, applying the Pass-2
+    // pair rules and retaining only the copyable state needed for the next word.
+    let mut step = |cur_tag: u8,
+                    cur_stem: &str,
+                    precomputed_prefix: Option<u64>,
+                    cur_region: u8,
+                    need_next_prefix: bool| {
+        if let Some(p) = prev {
+            if p.region == 1 || cur_region == 1 {
+                total = total.saturating_add(dict.lex_bigram_cost_by_hash(
+                    lex_pair_hash_from_prefix(p.prefix_hash, cur_tag, cur_stem),
+                ));
+            }
+            if p.tag == LEX_TAG_ADV
+                && let Some(pna) = prev_non_adv
+                && (pna.region == 1 || cur_region == 1 || p.region == 1)
+            {
+                total = total.saturating_add(dict.lex_bigram_cost_by_hash(
+                    lex_pair_hash_from_prefix(pna.prefix_hash, cur_tag, cur_stem),
+                ));
+            }
+        }
+        if prev.is_none_or(|p| p.tag != LEX_TAG_ADV) {
+            prev_non_adv = prev;
+        }
+        let cur_prefix = if need_next_prefix {
+            precomputed_prefix.unwrap_or_else(|| lex_stem_prefix_hash(cur_tag, cur_stem))
+        } else {
+            0
+        };
+        prev = Some(PrevStem {
+            tag: cur_tag,
+            prefix_hash: cur_prefix,
+            region: cur_region,
+        });
+    };
+
     // Left context, in order ([prev_non_adv?, prev?]).
     if ctx.left_count == 2
         && let Some(ref s) = ctx.left[0]
     {
-        entries.push(Entry {
-            tag: s.tag,
-            stem: s.stem.clone(),
-            region: 0,
-        });
+        step(s.tag, &s.stem, Some(s.prefix_hash), 0, true);
     }
     if let Some(ref s) = ctx.left[if ctx.left_count == 2 { 1 } else { 0 }] {
-        entries.push(Entry {
-            tag: s.tag,
-            stem: s.stem.clone(),
-            region: 0,
-        });
+        step(s.tag, &s.stem, Some(s.prefix_hash), 0, true);
     }
 
     // Segment content words, in order.
@@ -773,64 +830,26 @@ pub(crate) fn segment_lex_bonus(
             continue;
         }
         let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
-        let stem = lex_stem(tag, surf).to_string();
-        entries.push(Entry {
-            tag,
-            stem,
-            region: 1,
-        });
+        let stem = lex_stem(tag, surf);
+        step(tag, stem, None, 1, true);
     }
 
     // Right context, in order ([next, next_non_adv]).
     if ctx.right_count >= 1
         && let Some(ref s) = ctx.right[0]
     {
-        entries.push(Entry {
-            tag: s.tag,
-            stem: s.stem.clone(),
-            region: 2,
-        });
+        step(
+            s.tag,
+            &s.stem,
+            Some(s.prefix_hash),
+            2,
+            ctx.right_count == 2,
+        );
     }
     if ctx.right_count == 2
         && let Some(ref s) = ctx.right[1]
     {
-        entries.push(Entry {
-            tag: s.tag,
-            stem: s.stem.clone(),
-            region: 2,
-        });
-    }
-
-    // Run the Pass-2 pair rules over the concatenated sequence, keeping only the
-    // pairs that touch the segment (or skip over a segment-internal adverb).
-    let mut total = 0i32;
-    let mut prev: Option<&Entry> = None;
-    let mut prev_non_adv: Option<&Entry> = None;
-    for cur in &entries {
-        if let Some(p) = prev {
-            let d1 =
-                dict.lex_bigram_cost_by_hash(lex_pair_hash(p.tag, &p.stem, cur.tag, &cur.stem));
-            if p.region == 1 || cur.region == 1 {
-                total = total.saturating_add(d1);
-            }
-            if p.tag == LEX_TAG_ADV
-                && let Some(pna) = prev_non_adv
-            {
-                let d2 = dict.lex_bigram_cost_by_hash(lex_pair_hash(
-                    pna.tag,
-                    &pna.stem,
-                    cur.tag,
-                    &cur.stem,
-                ));
-                if pna.region == 1 || cur.region == 1 || p.region == 1 {
-                    total = total.saturating_add(d2);
-                }
-            }
-        }
-        if prev.is_none_or(|p| p.tag != LEX_TAG_ADV) {
-            prev_non_adv = prev;
-        }
-        prev = Some(cur);
+        step(s.tag, &s.stem, Some(s.prefix_hash), 2, false);
     }
     total
 }
@@ -1149,7 +1168,9 @@ impl LexTrainWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ime_dict::lex::{LEX_TAG_NOUN, LEX_TAG_VERB, lex_pos_tag};
+    use ime_dict::lex::{
+        LEX_TAG_ADV, LEX_TAG_NOUN, LEX_TAG_VERB, lex_pos_tag,
+    };
     use ime_dict::{ConnectionMatrix, DictionaryBuilder, RawEntry};
 
     type PathDesc = Vec<(usize, usize, u16, u16, String)>;
@@ -1619,5 +1640,271 @@ mod tests {
         // Sanity: the surfaces concatenate back to the best surface.
         let aligned_surface: String = aligned.iter().map(|n| ws.surface_of(n)).collect();
         assert_eq!(aligned_surface, surface);
+    }
+
+    /// Original concatenate-then-score implementation, kept as the reference for
+    /// the streaming `segment_lex_bonus` (uses `lex_pair_hash` directly).
+    fn reference_segment_lex_bonus(
+        dict: &Dictionary,
+        ctx: &SegmentLexContext,
+        seg_words: &[(u8, String)],
+    ) -> i32 {
+        struct Entry {
+            tag: u8,
+            stem: String,
+            region: u8,
+        }
+
+        let mut entries: Vec<Entry> = Vec::new();
+        if ctx.left_count == 2
+            && let Some(ref s) = ctx.left[0]
+        {
+            entries.push(Entry {
+                tag: s.tag,
+                stem: s.stem.clone(),
+                region: 0,
+            });
+        }
+        if let Some(ref s) = ctx.left[if ctx.left_count == 2 { 1 } else { 0 }] {
+            entries.push(Entry {
+                tag: s.tag,
+                stem: s.stem.clone(),
+                region: 0,
+            });
+        }
+        for (tag, stem) in seg_words {
+            entries.push(Entry {
+                tag: *tag,
+                stem: stem.clone(),
+                region: 1,
+            });
+        }
+        if ctx.right_count >= 1
+            && let Some(ref s) = ctx.right[0]
+        {
+            entries.push(Entry {
+                tag: s.tag,
+                stem: s.stem.clone(),
+                region: 2,
+            });
+        }
+        if ctx.right_count == 2
+            && let Some(ref s) = ctx.right[1]
+        {
+            entries.push(Entry {
+                tag: s.tag,
+                stem: s.stem.clone(),
+                region: 2,
+            });
+        }
+
+        let mut total = 0i32;
+        let mut prev: Option<&Entry> = None;
+        let mut prev_non_adv: Option<&Entry> = None;
+        for cur in &entries {
+            if let Some(p) = prev {
+                let d1 = dict.lex_bigram_cost_by_hash(lex_pair_hash(
+                    p.tag, &p.stem, cur.tag, &cur.stem,
+                ));
+                if p.region == 1 || cur.region == 1 {
+                    total = total.saturating_add(d1);
+                }
+                if p.tag == LEX_TAG_ADV
+                    && let Some(pna) = prev_non_adv
+                {
+                    let d2 = dict.lex_bigram_cost_by_hash(lex_pair_hash(
+                        pna.tag,
+                        &pna.stem,
+                        cur.tag,
+                        &cur.stem,
+                    ));
+                    if pna.region == 1 || cur.region == 1 || p.region == 1 {
+                        total = total.saturating_add(d2);
+                    }
+                }
+            }
+            if prev.is_none_or(|p| p.tag != LEX_TAG_ADV) {
+                prev_non_adv = prev;
+            }
+            prev = Some(cur);
+        }
+        total
+    }
+
+    fn stem_ctx(tag: u8, stem: &str) -> StemCtx {
+        StemCtx {
+            tag,
+            stem: stem.to_string(),
+            prefix_hash: lex_stem_prefix_hash(tag, stem),
+        }
+    }
+
+    fn segment_content_words(
+        dict: &Dictionary,
+        lattice: &FastLattice,
+        reading: &str,
+        nodes: &[u32],
+        lex_tags: &[u8],
+        surf_cache: &mut NodeSurfCache,
+    ) -> Vec<(u8, String)> {
+        nodes
+            .iter()
+            .filter_map(|&idx| {
+                let node = lattice.node(idx);
+                let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+                if tag == LEX_TAG_IGNORE {
+                    return None;
+                }
+                let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
+                Some((tag, lex_stem(tag, surf).to_string()))
+            })
+            .collect()
+    }
+
+    fn best_path_nodes(dict: &Dictionary, reading: &str) -> (FastLattice, Vec<u32>) {
+        let lattice = build_lattice(dict, reading, false);
+        let whole = Span {
+            begin: 0,
+            end: lattice.len(),
+            left_rid: 0,
+            right_lid: 0,
+        };
+        let connector = Connector::new(dict, 0);
+        let mut conn = FastConn::new(dict, &connector);
+        let mut viterbi = ViterbiScratch::default();
+        viterbi.compute_forward(&lattice, whole, &mut conn);
+        viterbi
+            .compute_backward_pruned(&lattice, whole, &mut conn, PRUNE_MARGIN)
+            .expect("reachable");
+        viterbi.init_astar(&lattice, whole, &mut conn);
+        let mut nodes = Vec::new();
+        viterbi
+            .next_path_into(&lattice, whole, &mut conn, &mut nodes)
+            .expect("best path");
+        (lattice, nodes)
+    }
+
+    #[test]
+    fn segment_lex_bonus_streaming_matches_pair_hash_rules() {
+        let entries = vec![
+            e("は", 4, 4, 1000, "は"),
+            e("あめ", 1, 1, 1000, "雨"),
+            e("ひどく", 2, 2, 1000, "酷く"),
+            e("ふる", 3, 3, 1000, "降る"),
+        ];
+        let scored = [
+            (LEX_TAG_NOUN, "雨"),
+            (LEX_TAG_ADV, "酷く"),
+            (LEX_TAG_ADV, "とても"),
+            (LEX_TAG_VERB, "降"),
+        ];
+        let mut lex = Vec::new();
+        for (i, &(tag1, stem1)) in scored.iter().enumerate() {
+            for &(tag2, stem2) in &scored {
+                lex.push((
+                    lex_pair_hash(tag1, stem1, tag2, stem2),
+                    (i as i32) * 13 + i32::from(tag2) * 7 - 40,
+                ));
+            }
+        }
+        let dict = make_dict(entries, lex);
+        let lex_tags = lex_tags_for(&dict);
+
+        let left_variants: Vec<(u8, [Option<StemCtx>; 2])> = vec![
+            (0, [None, None]),
+            (1, [Some(stem_ctx(LEX_TAG_NOUN, "雨")), None]),
+            (1, [Some(stem_ctx(LEX_TAG_ADV, "酷く")), None]),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_NOUN, "雨")),
+                    Some(stem_ctx(LEX_TAG_ADV, "酷く")),
+                ],
+            ),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_VERB, "降")),
+                    Some(stem_ctx(LEX_TAG_ADV, "とても")),
+                ],
+            ),
+        ];
+        let right_variants: Vec<(u8, [Option<StemCtx>; 2])> = vec![
+            (0, [None, None]),
+            (1, [Some(stem_ctx(LEX_TAG_NOUN, "雨")), None]),
+            (1, [Some(stem_ctx(LEX_TAG_ADV, "酷く")), None]),
+            (1, [Some(stem_ctx(LEX_TAG_VERB, "降")), None]),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_ADV, "酷く")),
+                    Some(stem_ctx(LEX_TAG_NOUN, "雨")),
+                ],
+            ),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_ADV, "とても")),
+                    Some(stem_ctx(LEX_TAG_VERB, "降")),
+                ],
+            ),
+        ];
+
+        // 0, 1, 2, and 3 content words (the last one contains an adverb that the
+        // skip rule must jump over).
+        for reading in ["は", "あめ", "あめふる", "あめひどくふる"] {
+            let (lattice, nodes) = best_path_nodes(&dict, reading);
+            let mut surf_cache = NodeSurfCache::default();
+            surf_cache.reset(lattice.node_count(), lattice.homophone_count());
+            let seg_words = segment_content_words(
+                &dict,
+                &lattice,
+                reading,
+                &nodes,
+                &lex_tags,
+                &mut surf_cache,
+            );
+            let expected_words = match reading {
+                "は" => 0,
+                "あめ" => 1,
+                "あめふる" => 2,
+                "あめひどくふる" => 3,
+                _ => unreachable!(),
+            };
+            assert_eq!(seg_words.len(), expected_words, "reading={reading:?}");
+            if reading == "あめひどくふる" {
+                assert!(
+                    seg_words.iter().any(|(tag, _)| *tag == LEX_TAG_ADV),
+                    "segment must contain an adverb: {seg_words:?}"
+                );
+            }
+
+            for (li, left) in left_variants.iter().enumerate() {
+                for (ri, right) in right_variants.iter().enumerate() {
+                    let ctx = SegmentLexContext {
+                        node_start: 0,
+                        node_end: nodes.len(),
+                        left_count: left.0,
+                        left: left.1.clone(),
+                        right_count: right.0,
+                        right: right.1.clone(),
+                    };
+                    let got = segment_lex_bonus(
+                        &dict,
+                        &lattice,
+                        reading,
+                        &nodes,
+                        &ctx,
+                        &lex_tags,
+                        &mut surf_cache,
+                    );
+                    let want = reference_segment_lex_bonus(&dict, &ctx, &seg_words);
+                    assert_eq!(
+                        got, want,
+                        "reading={reading:?} left={li} right={ri} seg_words={seg_words:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -75,7 +75,7 @@ impl Default for EngineConfig {
             today: None,
             fullwidth_digits: true,
             threads: 4,
-            parallel_min_chars: 24,
+            parallel_min_chars: 64,
             particle_omission_bonus: PARTICLE_OMISSION_BONUS,
             emoji_candidates_enabled: true,
         }
