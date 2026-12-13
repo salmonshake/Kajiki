@@ -53,25 +53,6 @@ struct InputView: View {
                 }
                 .accessibilityHint(viewModel.text(.spaceHalfwidthHelp))
             }
-
-            Section(viewModel.text(.inputSectionModes)) {
-                LabeledContent {
-                    HStack(spacing: Theme.spaceMD) {
-                        Toggle(viewModel.text(.inputModeKatakana), isOn: viewModel.binding(\.inputModes.katakana))
-                            .toggleStyle(.checkbox)
-                        Toggle(viewModel.text(.inputModeFullwidthRoman), isOn: viewModel.binding(\.inputModes.fullwidthRoman))
-                            .toggleStyle(.checkbox)
-                        Toggle(viewModel.text(.inputModeHalfwidthKatakana), isOn: viewModel.binding(\.inputModes.halfwidthKatakana))
-                            .toggleStyle(.checkbox)
-                    }
-                } label: {
-                    SettingRowLabel(
-                        title: viewModel.text(.inputModesLabel),
-                        subtitle: viewModel.text(.inputModesHelp)
-                    )
-                }
-                .accessibilityHint(viewModel.text(.inputModesHelp))
-            }
         }
         .formStyle(.grouped)
     }

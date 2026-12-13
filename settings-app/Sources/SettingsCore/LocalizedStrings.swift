@@ -33,12 +33,6 @@ public enum StringKey: String, CaseIterable, Sendable {
     case fullwidthDigitsHelp
     case spaceHalfwidthLabel
     case spaceHalfwidthHelp
-    case inputSectionModes
-    case inputModesLabel
-    case inputModesHelp
-    case inputModeKatakana
-    case inputModeFullwidthRoman
-    case inputModeHalfwidthKatakana
 
     case predictionSectionPredictions
     case predictionEnabledLabel
@@ -166,12 +160,6 @@ public enum LocalizedStrings {
         .fullwidthDigitsHelp: "オフにすると半角数字で入力します",
         .spaceHalfwidthLabel: "スペースを常に半角で入力",
         .spaceHalfwidthHelp: "Shift キーを押さずに半角スペースを入力します",
-        .inputSectionModes: "入力モード",
-        .inputModesLabel: "使用する入力モード",
-        .inputModesHelp: "ひらがな・英字に加えて入力メニューに表示するモード",
-        .inputModeKatakana: "カタカナ",
-        .inputModeFullwidthRoman: "全角英字",
-        .inputModeHalfwidthKatakana: "半角カナ",
 
         .predictionSectionPredictions: "予測候補",
         .predictionEnabledLabel: "予測候補を表示",
@@ -289,12 +277,6 @@ public enum LocalizedStrings {
         .fullwidthDigitsHelp: "When off, half-width numerals are entered.",
         .spaceHalfwidthLabel: "Always enter half-width space",
         .spaceHalfwidthHelp: "Enter a half-width space without holding the Shift key.",
-        .inputSectionModes: "Input Modes",
-        .inputModesLabel: "Input modes",
-        .inputModesHelp: "Modes shown in the input menu in addition to Hiragana and Alphanumeric.",
-        .inputModeKatakana: "Katakana",
-        .inputModeFullwidthRoman: "Full-width Roman",
-        .inputModeHalfwidthKatakana: "Half-width Katakana",
 
         .predictionSectionPredictions: "Predictions",
         .predictionEnabledLabel: "Show predictions",
