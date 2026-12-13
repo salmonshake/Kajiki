@@ -66,6 +66,8 @@ const TAG_LEXB: [u8; 4] = *b"LEXB";
 const TAG_SYMB: [u8; 4] = *b"SYMB";
 /// Optional: typing model costs (see [`crate::typing`]).
 const TAG_TYPO: [u8; 4] = *b"TYPO";
+/// Optional: Mozc zero-query table (see [`crate::zero_query`]).
+const TAG_ZQRY: [u8; 4] = *b"ZQRY";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -957,6 +959,8 @@ pub struct Dictionary {
     symb: Option<crate::symbols::SymbolTable>,
     /// Typing model costs, when present.
     typo: Option<crate::typing::TypingModel>,
+    /// Mozc zero-query table, when present.
+    zqry: Option<crate::zero_query::ZeroQueryTable>,
 }
 
 impl Dictionary {
@@ -1144,6 +1148,11 @@ impl Dictionary {
             Some(r) => Some(crate::typing::TypingModel::parse(b, r.clone())?),
         };
 
+        let zqry = match sections.get(&TAG_ZQRY) {
+            None => None,
+            Some(r) => Some(crate::zero_query::ZeroQueryTable::parse(b, r.clone())?),
+        };
+
         Ok(Dictionary {
             keys,
             posp: posp_sec.start + 4..posp_sec.end,
@@ -1162,6 +1171,7 @@ impl Dictionary {
             lexb,
             symb,
             typo,
+            zqry,
             data,
         })
     }
@@ -1286,6 +1296,50 @@ impl Dictionary {
             table.for_each_ref(self.bytes(), reading, |surface, kind| {
                 out.push(crate::symbols::SymbolEntry { surface, kind });
             });
+        }
+        out
+    }
+
+    /// Whether the dictionary carries a `ZQRY` section.
+    #[inline]
+    pub fn has_zero_query(&self) -> bool {
+        self.zqry.is_some()
+    }
+
+    /// Number of zero-query candidate values (0 when absent).
+    #[inline]
+    pub fn zero_query_count(&self) -> usize {
+        self.zqry.as_ref().map_or(0, |t| t.entry_count())
+    }
+
+    /// Longest `General` zero-query key in characters (0 when absent).
+    #[inline]
+    pub fn zero_query_max_key_chars(&self) -> usize {
+        self.zqry.as_ref().map_or(0, |t| t.max_general_key_chars())
+    }
+
+    /// Calls `f` with every zero-query value registered for `(kind, key)`.
+    #[inline]
+    pub fn for_each_zero_query(
+        &self,
+        kind: crate::zero_query::ZeroQueryKind,
+        key: &str,
+        mut f: impl FnMut(&str),
+    ) {
+        if let Some(table) = &self.zqry {
+            table.for_each(self.bytes(), kind, key, &mut f);
+        }
+    }
+
+    /// All zero-query values registered for `(kind, key)`, in stored order.
+    pub fn lookup_zero_query<'a>(
+        &'a self,
+        kind: crate::zero_query::ZeroQueryKind,
+        key: &str,
+    ) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        if let Some(table) = &self.zqry {
+            table.for_each_ref(self.bytes(), kind, key, |value| out.push(value));
         }
         out
     }
@@ -1866,6 +1920,7 @@ pub struct DictionaryBuilder {
     lex_bigrams: Option<(Vec<(u64, i32)>, i16)>,
     symbols: Vec<crate::symbols::RawSymbolEntry>,
     typing_model: Option<crate::typing::RawTypingModel>,
+    zero_query: Vec<crate::zero_query::RawZeroQueryEntry>,
 }
 
 impl DictionaryBuilder {
@@ -1907,6 +1962,10 @@ impl DictionaryBuilder {
 
     pub fn set_typing_model(&mut self, model: crate::typing::RawTypingModel) {
         self.typing_model = Some(model);
+    }
+
+    pub fn add_zero_query(&mut self, entries: Vec<crate::zero_query::RawZeroQueryEntry>) {
+        self.zero_query.extend(entries);
     }
 
     pub fn entry_count(&self) -> usize {
@@ -2440,6 +2499,8 @@ impl DictionaryBuilder {
             _ => Vec::new(),
         };
 
+        let zqry = crate::zero_query::encode_zero_query(&self.zero_query);
+
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys_bytes),
             (TAG_POSP, &posp),
@@ -2466,6 +2527,9 @@ impl DictionaryBuilder {
         }
         if !typo.is_empty() {
             sections.push((TAG_TYPO, &typo));
+        }
+        if zqry.len() >= 4 && read_u32(&zqry, 0) > 0 {
+            sections.push((TAG_ZQRY, &zqry));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
@@ -3007,6 +3071,122 @@ mod tests {
         let mut none = 0;
         dict.for_each_symbol("えがお", |_, _| none += 1);
         assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn zero_query_roundtrip_through_builder() {
+        use crate::zero_query::{RawZeroQueryEntry, ZeroQueryKind};
+
+        let build = |with_zero_query: bool| {
+            let mut b = DictionaryBuilder::new();
+            b.add_entries(vec![RawEntry {
+                reading: "あめ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 100,
+                surface: "雨".into(),
+            }]);
+            b.set_connection(ConnectionMatrix {
+                size: 2,
+                costs: vec![0; 4],
+            });
+            b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+            if with_zero_query {
+                b.add_zero_query(vec![
+                    RawZeroQueryEntry {
+                        kind: ZeroQueryKind::General,
+                        key: "きょう".into(),
+                        values: vec!["今日".into(), "京".into()],
+                    },
+                    RawZeroQueryEntry {
+                        kind: ZeroQueryKind::General,
+                        key: "きょう".into(),
+                        values: vec!["強".into(), "今日".into()],
+                    },
+                    RawZeroQueryEntry {
+                        kind: ZeroQueryKind::Number,
+                        key: "default".into(),
+                        values: vec!["個".into()],
+                    },
+                    RawZeroQueryEntry {
+                        kind: ZeroQueryKind::Number,
+                        key: "1".into(),
+                        values: vec!["月".into()],
+                    },
+                    RawZeroQueryEntry {
+                        kind: ZeroQueryKind::General,
+                        key: String::new(),
+                        values: vec!["invalid".into()],
+                    },
+                ]);
+            }
+            Dictionary::from_bytes(b.build().unwrap()).unwrap()
+        };
+
+        let dict = build(true);
+        assert!(dict.has_zero_query());
+        assert_eq!(dict.zero_query_count(), 5);
+        assert_eq!(dict.zero_query_max_key_chars(), 3);
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::General, "きょう"),
+            vec!["今日", "京", "強"]
+        );
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::Number, "default"),
+            vec!["個"]
+        );
+        assert_eq!(
+            dict.lookup_zero_query(ZeroQueryKind::Number, "1"),
+            vec!["月"]
+        );
+        assert!(
+            dict.lookup_zero_query(ZeroQueryKind::General, "default")
+                .is_empty()
+        );
+        assert!(
+            dict.lookup_zero_query(ZeroQueryKind::General, "missing")
+                .is_empty()
+        );
+        let mut seen = Vec::new();
+        dict.for_each_zero_query(ZeroQueryKind::General, "きょう", |value| {
+            seen.push(value.to_string())
+        });
+        assert_eq!(seen, vec!["今日", "京", "強"]);
+        let mut none = 0;
+        dict.for_each_zero_query(ZeroQueryKind::General, "missing", |_| none += 1);
+        assert_eq!(none, 0);
+
+        let dict = build(false);
+        assert!(!dict.has_zero_query());
+        assert_eq!(dict.zero_query_count(), 0);
+        assert_eq!(dict.zero_query_max_key_chars(), 0);
+        assert!(
+            dict.lookup_zero_query(ZeroQueryKind::General, "きょう")
+                .is_empty()
+        );
+        let mut none = 0;
+        dict.for_each_zero_query(ZeroQueryKind::General, "きょう", |_| none += 1);
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn empty_zero_query_is_not_written() {
+        use crate::zero_query::{RawZeroQueryEntry, ZeroQueryKind};
+
+        let mut b = DictionaryBuilder::new();
+        b.set_connection(ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        b.add_zero_query(vec![RawZeroQueryEntry {
+            kind: ZeroQueryKind::General,
+            key: String::new(),
+            values: vec!["invalid".into()],
+        }]);
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        assert!(!dict.has_zero_query());
+        assert_eq!(dict.zero_query_count(), 0);
     }
 
     #[test]

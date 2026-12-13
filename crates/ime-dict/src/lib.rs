@@ -14,6 +14,7 @@ pub mod segmenter;
 pub(crate) mod strings;
 pub mod symbols;
 pub mod typing;
+pub mod zero_query;
 
 pub use boundary::PenaltyTable;
 
@@ -30,3 +31,4 @@ pub use pos::PosClass;
 pub use segmenter::BoundaryTable;
 pub use symbols::{RawSymbolEntry, SymbolEntry, SymbolKind};
 pub use typing::{RawTypingEntry, RawTypingModel, TypingModel, parse_typing_tsv};
+pub use zero_query::{RawZeroQueryEntry, ZeroQueryKind, ZeroQueryTable, parse_zero_query_def};
