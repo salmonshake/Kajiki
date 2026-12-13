@@ -58,6 +58,15 @@ struct PredictionView: View {
                 }
                 .disabled(!viewModel.settings.predictionEnabled)
                 .accessibilityHint(viewModel.text(.typoCorrectionHelp))
+
+                Toggle(isOn: viewModel.binding(\.nextWordPredictionEnabled)) {
+                    SettingRowLabel(
+                        title: viewModel.text(.nextWordPredictionLabel),
+                        subtitle: viewModel.text(.nextWordPredictionHelp)
+                    )
+                }
+                .disabled(!viewModel.settings.predictionEnabled)
+                .accessibilityHint(viewModel.text(.nextWordPredictionHelp))
             }
 
             Section(viewModel.text(.predictionSectionCandidateWindow)) {

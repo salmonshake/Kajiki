@@ -45,6 +45,8 @@ public enum StringKey: String, CaseIterable, Sendable {
     case predictionCountUnit
     case typoCorrectionLabel
     case typoCorrectionHelp
+    case nextWordPredictionLabel
+    case nextWordPredictionHelp
     case predictionSectionCandidateWindow
     case candidateFontSizeLabel
     case candidateFontSizeSmall
@@ -172,6 +174,8 @@ public enum LocalizedStrings {
         .predictionCountUnit: "件",
         .typoCorrectionLabel: "ローマ字の打ち間違いを補正",
         .typoCorrectionHelp: "打ち間違いと思われる入力を修正した候補を出します",
+        .nextWordPredictionLabel: "確定後に次の言葉を予測",
+        .nextWordPredictionHelp: "確定した直後に続きそうな言葉を出します。Tab で選び、Enter で確定します",
         .predictionSectionCandidateWindow: "候補ウインドウ",
         .candidateFontSizeLabel: "候補の文字サイズ",
         .candidateFontSizeSmall: "小",
@@ -289,6 +293,8 @@ public enum LocalizedStrings {
         .predictionCountUnit: "items",
         .typoCorrectionLabel: "Correct Romaji typos",
         .typoCorrectionHelp: "Suggest candidates correcting likely typing mistakes.",
+        .nextWordPredictionLabel: "Predict the next word",
+        .nextWordPredictionHelp: "Suggests what may come next right after you commit text. Press Tab to choose and Return to enter.",
         .predictionSectionCandidateWindow: "Candidate Window",
         .candidateFontSizeLabel: "Candidate font size",
         .candidateFontSizeSmall: "Small",

@@ -33,6 +33,7 @@ do {
     expect(s.uiLanguage == .system, "default uiLanguage")
     expect(s.inputModes == InputModes(), "default inputModes")
     expect(s.typoCorrectionEnabled == true, "default typoCorrectionEnabled")
+    expect(s.nextWordPredictionEnabled == true, "default nextWordPredictionEnabled")
     do {
         var t = Settings()
         t.typoCorrectionEnabled = false

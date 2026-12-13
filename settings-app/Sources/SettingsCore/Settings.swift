@@ -106,6 +106,7 @@ public struct Settings: Codable, Sendable, Equatable {
     public var learningEnabled: Bool
     public var emojiCandidatesEnabled: Bool
     public var typoCorrectionEnabled: Bool
+    public var nextWordPredictionEnabled: Bool
     public var resetHistorySeq: UInt64
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
@@ -125,6 +126,7 @@ public struct Settings: Codable, Sendable, Equatable {
         case learningEnabled = "learning_enabled"
         case emojiCandidatesEnabled = "emoji_candidates_enabled"
         case typoCorrectionEnabled = "typo_correction_enabled"
+        case nextWordPredictionEnabled = "next_word_prediction_enabled"
         case resetHistorySeq = "reset_history_seq"
     }
 
@@ -145,6 +147,7 @@ public struct Settings: Codable, Sendable, Equatable {
         learningEnabled: Bool = true,
         emojiCandidatesEnabled: Bool = true,
         typoCorrectionEnabled: Bool = true,
+        nextWordPredictionEnabled: Bool = true,
         resetHistorySeq: UInt64 = 0
     ) {
         self.version = version
@@ -163,6 +166,7 @@ public struct Settings: Codable, Sendable, Equatable {
         self.learningEnabled = learningEnabled
         self.emojiCandidatesEnabled = emojiCandidatesEnabled
         self.typoCorrectionEnabled = typoCorrectionEnabled
+        self.nextWordPredictionEnabled = nextWordPredictionEnabled
         self.resetHistorySeq = resetHistorySeq
     }
 
@@ -185,6 +189,7 @@ public struct Settings: Codable, Sendable, Equatable {
         self.learningEnabled = try container.decodeIfPresent(Bool.self, forKey: .learningEnabled) ?? defaults.learningEnabled
         self.emojiCandidatesEnabled = try container.decodeIfPresent(Bool.self, forKey: .emojiCandidatesEnabled) ?? defaults.emojiCandidatesEnabled
         self.typoCorrectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .typoCorrectionEnabled) ?? defaults.typoCorrectionEnabled
+        self.nextWordPredictionEnabled = try container.decodeIfPresent(Bool.self, forKey: .nextWordPredictionEnabled) ?? defaults.nextWordPredictionEnabled
         self.resetHistorySeq = try container.decodeIfPresent(UInt64.self, forKey: .resetHistorySeq) ?? defaults.resetHistorySeq
     }
 
