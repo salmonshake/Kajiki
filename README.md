@@ -93,6 +93,15 @@ cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
 ```
 
+To try changes without touching the ReMozc you use every day, build and
+install the development build. It is a separate input source, “ReMozc Dev”,
+with its own learning history, settings, logs and keychain key:
+
+```sh
+scripts/bundle.sh --dev
+scripts/install.sh --dev           # scripts/install.sh --dev --remove to remove it
+```
+
 | Crate | What it does |
 |---|---|
 | `crates/ime-dict` | Mozc source parsers, the compact binary dictionary format and its mmap reader |

@@ -4,25 +4,32 @@
 # Sources (add it there yourself). Run again to update; the old process is
 # stopped and macOS starts the new one on the next key.
 #
-#   scripts/install.sh            # install
-#   scripts/install.sh --remove   # stop and remove
+#   scripts/install.sh                  # install ReMozc (the everyday build)
+#   scripts/install.sh --remove         # stop and remove it
+#   scripts/install.sh --dev [--remove] # the same for ReMozc Dev (scripts/bundle.sh --dev)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-APP=${CARGO_TARGET_DIR:-target}/dist/ReMozc.app
-DEST="$HOME/Library/Input Methods/ReMozc.app"
+NAME="ReMozc"
+if [ "${1:-}" = "--dev" ]; then
+  NAME="ReMozc Dev"
+  shift
+fi
+APP="${CARGO_TARGET_DIR:-target}/dist/$NAME.app"
+DEST="$HOME/Library/Input Methods/$NAME.app"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-pkill -f 'ReMozc.app/Contents/MacOS/ime-bridge' 2>/dev/null || true
+# Stop only this build's process (the other build keeps running).
+pkill -f "Input Methods/$NAME.app/Contents/MacOS/ime-bridge" 2>/dev/null || true
 
 if [ "${1:-}" = "--remove" ]; then
   "$LSREGISTER" -u "$DEST" 2>/dev/null || true
   rm -rf "$DEST"
-  echo "removed $DEST (remove ReMozc from Input Sources in System Settings)"
+  echo "removed $DEST (remove $NAME from Input Sources in System Settings)"
   exit 0
 fi
 
-[ -d "$APP" ] || { echo "build it first: scripts/bundle.sh" >&2; exit 1; }
+[ -d "$APP" ] || { echo "build it first: scripts/bundle.sh$([ "$NAME" = "ReMozc" ] || echo ' --dev')" >&2; exit 1; }
 mkdir -p "$HOME/Library/Input Methods"
 rm -rf "$DEST"
 cp -R "$APP" "$DEST"

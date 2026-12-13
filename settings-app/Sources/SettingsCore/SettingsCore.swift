@@ -7,12 +7,30 @@ public enum SettingsCore {
     public static let userDictionaryFileName = "user_dictionary.json"
     public static let userDictionaryTempFileName = "user_dictionary.json.tmp"
     public static let historyFileName = "history.json"
-    public static let settingsChangedNotification = Notification.Name("dev.remozc.inputmethod.ReMozc.SettingsChanged")
+    /// The input method this settings app belongs to: the everyday build or
+    /// the development build ("ReMozc Dev"). `scripts/build-settings-app.sh`
+    /// writes both values into Info.plist; without them (the checks, a bare
+    /// `swift run`) the everyday build's are used.
+    public static let inputMethodID = infoString("ReMozcInputMethodID", default: "dev.remozc.inputmethod.ReMozc") {
+        $0.hasPrefix("dev.remozc.inputmethod.ReMozc") && !$0.contains("/")
+    }
+    public static let dataName = infoString("ReMozcDataName", default: "ReMozc") {
+        !$0.isEmpty && $0.count <= 64 && $0 != "." && $0 != ".."
+            && !$0.contains("/") && !$0.contains(":") && !$0.contains("\0")
+    }
+    public static let settingsChangedNotification = Notification.Name("\(inputMethodID).SettingsChanged")
+
+    private static func infoString(_ key: String, default value: String, valid: (String) -> Bool) -> String {
+        guard let found = Bundle.main.object(forInfoDictionaryKey: key) as? String, valid(found) else {
+            return value
+        }
+        return found
+    }
 
     public static func defaultDirectoryURL(fileManager: FileManager = .default) -> URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return appSupport.appendingPathComponent("ReMozc", isDirectory: true)
+        return appSupport.appendingPathComponent(dataName, isDirectory: true)
     }
 
     /// Creates `dir` (user-only) if missing. An existing one must be a real

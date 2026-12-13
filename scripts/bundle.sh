@@ -3,6 +3,9 @@
 # hoc. Does not install; see scripts/install.sh.
 #
 #   scripts/bundle.sh            # -> target/dist/ReMozc.app (or $CARGO_TARGET_DIR/dist)
+#   scripts/bundle.sh --dev      # -> target/dist/ReMozc Dev.app: the development build,
+#                                #    a separate input source with its own learning
+#                                #    history, settings, logs and keychain key
 #
 # Needs data/mozc/remozc.dic (see README).
 set -euo pipefail
@@ -10,8 +13,16 @@ cd "$(dirname "$0")/.."
 
 TARGET=${CARGO_TARGET_DIR:-target}
 DIC=${REMOZC_DIC:-data/mozc/remozc.dic}
-APP=$TARGET/dist/ReMozc.app
-BUNDLE_ID=dev.remozc.inputmethod.ReMozc
+if [ "${1:-}" = "--dev" ]; then
+  NAME="ReMozc Dev"
+  BUNDLE_ID=dev.remozc.inputmethod.ReMozcDev
+  SETTINGS_FLAG=--dev
+else
+  NAME="ReMozc"
+  BUNDLE_ID=dev.remozc.inputmethod.ReMozc
+  SETTINGS_FLAG=
+fi
+APP="$TARGET/dist/$NAME.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 [ -f "$DIC" ] || { echo "missing dictionary: $DIC" >&2; exit 1; }
@@ -36,8 +47,9 @@ swift scripts/make-icon.swift "$APP/Contents/Resources/half_katakana.tiff" "ｱ"
 swift scripts/make-icon.swift "$APP/Contents/Resources/full_ascii.tiff" "Ａ"
 swift scripts/make-icon.swift "$APP/Contents/Resources/direct.tiff" "A"
 # The settings application, opened from the input menu ("ReMozc の設定…").
-scripts/build-settings-app.sh
-cp -R "$TARGET/dist/ReMozc 設定.app" "$APP/Contents/Resources/"
+scripts/build-settings-app.sh $SETTINGS_FLAG
+# Same file name in both builds (the input method opens it by this name).
+cp -R "$TARGET/dist/$NAME 設定.app" "$APP/Contents/Resources/ReMozc 設定.app"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -47,8 +59,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key><string>Japanese</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleName</key><string>ReMozc</string>
-  <key>CFBundleDisplayName</key><string>ReMozc</string>
+  <key>CFBundleName</key><string>$NAME</string>
+  <key>CFBundleDisplayName</key><string>$NAME</string>
+  <key>ReMozcDataName</key><string>$NAME</string>
   <key>CFBundleExecutable</key><string>ime-bridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -165,12 +178,12 @@ PLIST
 # input source ID and by mode name.
 mode_ids=("$BUNDLE_ID.base" "$BUNDLE_ID.Katakana" "$BUNDLE_ID.HalfWidthKana" "$BUNDLE_ID.FullWidthRoman" "$BUNDLE_ID.Roman")
 mode_keys=("com.apple.inputmethod.Japanese" "com.apple.inputmethod.Japanese.Katakana" "com.apple.inputmethod.Japanese.HalfWidthKana" "com.apple.inputmethod.Japanese.FullWidthRoman" "com.apple.inputmethod.Roman")
-names_ja=("ひらがな (ReMozc)" "カタカナ (ReMozc)" "半角カナ (ReMozc)" "全角英字 (ReMozc)" "英字 (ReMozc)")
-names_en=("Hiragana (ReMozc)" "Katakana (ReMozc)" "Half-width Katakana (ReMozc)" "Full-width Roman (ReMozc)" "Alphanumeric (ReMozc)")
+names_ja=("ひらがな ($NAME)" "カタカナ ($NAME)" "半角カナ ($NAME)" "全角英字 ($NAME)" "英字 ($NAME)")
+names_en=("Hiragana ($NAME)" "Katakana ($NAME)" "Half-width Katakana ($NAME)" "Full-width Roman ($NAME)" "Alphanumeric ($NAME)")
 for lang in ja en; do
   mkdir -p "$APP/Contents/Resources/$lang.lproj"
   out="$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
-  printf '"CFBundleName" = "ReMozc";\n"CFBundleDisplayName" = "ReMozc";\n"%s" = "ReMozc";\n' "$BUNDLE_ID" > "$out"
+  printf '"CFBundleName" = "%s";\n"CFBundleDisplayName" = "%s";\n"%s" = "%s";\n' "$NAME" "$NAME" "$BUNDLE_ID" "$NAME" > "$out"
   for i in 0 1 2 3 4; do
     if [ "$lang" = ja ]; then name=${names_ja[$i]}; else name=${names_en[$i]}; fi
     printf '"%s" = "%s";\n"%s" = "%s";\n' "${mode_ids[$i]}" "$name" "${mode_keys[$i]}" "$name" >> "$out"

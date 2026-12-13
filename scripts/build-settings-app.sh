@@ -2,13 +2,21 @@
 # Builds "ReMozc 設定.app" (the settings application) from settings-app/ and
 # signs it ad hoc. scripts/bundle.sh puts it inside ReMozc.app.
 #
-#   scripts/build-settings-app.sh   # -> target/dist/ReMozc 設定.app (or $CARGO_TARGET_DIR/dist)
+#   scripts/build-settings-app.sh         # -> target/dist/ReMozc 設定.app (or $CARGO_TARGET_DIR/dist)
+#   scripts/build-settings-app.sh --dev   # -> target/dist/ReMozc Dev 設定.app, for ReMozc Dev
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET=${CARGO_TARGET_DIR:-target}
-APP="$TARGET/dist/ReMozc 設定.app"
-BUNDLE_ID=dev.remozc.inputmethod.ReMozc.Settings
+if [ "${1:-}" = "--dev" ]; then
+  NAME="ReMozc Dev"
+  IME_ID=dev.remozc.inputmethod.ReMozcDev
+else
+  NAME="ReMozc"
+  IME_ID=dev.remozc.inputmethod.ReMozc
+fi
+APP="$TARGET/dist/$NAME 設定.app"
+BUNDLE_ID=$IME_ID.Settings
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 # The macOS 27 SDK makes SwiftUI's @State a macro whose plugin ships only with
@@ -31,8 +39,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleName</key><string>ReMozc 設定</string>
-  <key>CFBundleDisplayName</key><string>ReMozc 設定</string>
+  <key>CFBundleName</key><string>$NAME 設定</string>
+  <key>CFBundleDisplayName</key><string>$NAME 設定</string>
+  <key>ReMozcInputMethodID</key><string>$IME_ID</string>
+  <key>ReMozcDataName</key><string>$NAME</string>
   <key>CFBundleExecutable</key><string>ReMozcSettings</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -44,8 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 mkdir -p "$APP/Contents/Resources/ja.lproj" "$APP/Contents/Resources/en.lproj"
-printf '"CFBundleName" = "ReMozc 設定";\n"CFBundleDisplayName" = "ReMozc 設定";\n' > "$APP/Contents/Resources/ja.lproj/InfoPlist.strings"
-printf '"CFBundleName" = "ReMozc Settings";\n"CFBundleDisplayName" = "ReMozc Settings";\n' > "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
+printf '"CFBundleName" = "%s 設定";\n"CFBundleDisplayName" = "%s 設定";\n' "$NAME" "$NAME" > "$APP/Contents/Resources/ja.lproj/InfoPlist.strings"
+printf '"CFBundleName" = "%s Settings";\n"CFBundleDisplayName" = "%s Settings";\n' "$NAME" "$NAME" > "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 # Hardened runtime: no injected libraries (DYLD_* variables), no debugger

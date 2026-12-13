@@ -80,7 +80,7 @@ public final class SettingsViewModel {
     }
 
     public func checkInputSourceRegistration() {
-        let filter = [kTISPropertyInputSourceID as String: "dev.remozc.inputmethod.ReMozc"] as CFDictionary
+        let filter = [kTISPropertyInputSourceID as String: SettingsCore.inputMethodID] as CFDictionary
         let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource]
         isInputSourceRegistered = !(list?.isEmpty ?? true)
     }

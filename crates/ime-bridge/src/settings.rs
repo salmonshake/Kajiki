@@ -18,9 +18,6 @@ use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior, NSString,
 };
 
-/// Distributed notification posted by the settings application after it saves.
-pub(crate) const SETTINGS_NOTIFICATION: &str = "dev.remozc.inputmethod.ReMozc.SettingsChanged";
-
 /// Identity of the settings file at a point in time. Includes the inode so an
 /// atomic rename is noticed even when the size and mtime happen to match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,14 +235,15 @@ pub(crate) fn ui_language() -> UiLanguage {
 }
 
 fn default_settings_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/ReMozc/settings.json"))
+    crate::variant::current()
+        .data_dir()
+        .map(|dir| dir.join("settings.json"))
 }
 
 fn default_user_dict_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home).join("Library/Application Support/ReMozc/user_dictionary.json")
-    })
+    crate::variant::current()
+        .data_dir()
+        .map(|dir| dir.join("user_dictionary.json"))
 }
 
 fn store() -> &'static Mutex<SettingsStore> {
@@ -437,7 +435,10 @@ pub(crate) fn install_observer() -> Retained<SettingsObserver> {
         center.addObserver_selector_name_object_suspensionBehavior(
             &observer,
             sel!(settingsChanged:),
-            Some(&NSString::from_str(SETTINGS_NOTIFICATION)),
+            // Posted by this build's settings app after it saves.
+            Some(&NSString::from_str(
+                &crate::variant::current().settings_notification(),
+            )),
             None,
             NSNotificationSuspensionBehavior::DeliverImmediately,
         );

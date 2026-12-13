@@ -15,9 +15,7 @@ use std::io;
 
 use ime_core::history::HistoryCipher;
 
-const SERVICE: &str = "dev.remozc.inputmethod.ReMozc.history-key";
 const ACCOUNT: &str = "history";
-const LABEL: &str = "ReMozc learning history key";
 const KEY_LEN: usize = 64;
 const IV_LEN: usize = 16;
 const TAG_LEN: usize = 32;
@@ -208,7 +206,11 @@ fn copy_key(service: &str) -> Result<[u8; KEY_LEN], OSStatus> {
 fn add_key(service: &str, key: &[u8; KEY_LEN]) -> OSStatus {
     let service = cf_string(service);
     let account = cf_string(ACCOUNT);
-    let label = cf_string(LABEL);
+    // Shown in Keychain Access, e.g. "ReMozc learning history key".
+    let label = cf_string(&format!(
+        "{} learning history key",
+        crate::variant::current().data_name
+    ));
     let data = cf_data(key);
     // SAFETY: as in `copy_key`; every value is a live CF object.
     unsafe {
@@ -240,7 +242,8 @@ fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 /// be used (refused, locked keychain, damaged item); the existing key is never
 /// replaced then, so the history stays readable later.
 pub fn keychain_cipher() -> Result<KeychainCipher, OSStatus> {
-    keychain_cipher_for(SERVICE)
+    // `<bundle id>.history-key`: the development build has its own key.
+    keychain_cipher_for(&crate::variant::current().history_key_service())
 }
 
 fn keychain_cipher_for(service: &str) -> Result<KeychainCipher, OSStatus> {

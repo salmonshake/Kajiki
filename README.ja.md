@@ -79,6 +79,14 @@ cargo run --release -p ime-core --example evaluate -- data/mozc/remozc.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
 ```
 
+普段使っている ReMozc に影響を与えずに変更を試すには、開発版を作って入れます。開発版は「ReMozc Dev」という別の
+入力ソースで、学習履歴・設定・ログ・キーチェーンの鍵も別です:
+
+```sh
+scripts/bundle.sh --dev
+scripts/install.sh --dev           # 取り除くときは scripts/install.sh --dev --remove
+```
+
 | クレート | 内容 |
 |---|---|
 | `crates/ime-dict` | Mozc のソースのパーサ、小さなバイナリ辞書の形式と、mmap で読むリーダ |

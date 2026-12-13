@@ -345,4 +345,15 @@ do {
     expect(fileAttrs[.type] as? FileAttributeType == .typeRegular, "settings file is a regular file")
 }
 
-print("SettingsCoreCheck: all 14 check groups passed")
+// Without Info.plist keys the everyday build's folder and notification are used.
+do {
+    expect(SettingsCore.dataName == "ReMozc", "default data folder name")
+    expect(SettingsCore.inputMethodID == "dev.remozc.inputmethod.ReMozc", "default input method id")
+    expect(
+        SettingsCore.settingsChangedNotification.rawValue == "dev.remozc.inputmethod.ReMozc.SettingsChanged",
+        "default notification name"
+    )
+    expect(SettingsCore.defaultDirectoryURL().lastPathComponent == "ReMozc", "default directory")
+}
+
+print("SettingsCoreCheck: all 15 check groups passed")

@@ -12,6 +12,7 @@ mod history_key;
 mod keys;
 mod settings;
 mod ui;
+mod variant;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,15 +50,13 @@ fn private_dir(dir: &std::path::Path) {
 }
 
 /// Whether the diagnostic event log is on: only while
-/// ~/Library/Logs/ReMozc/debug exists (checked once at startup).
+/// ~/Library/Logs/<data name>/debug exists (checked once at startup).
 pub(crate) fn debug_log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("HOME").is_some_and(|home| {
-            PathBuf::from(home)
-                .join("Library/Logs/ReMozc/debug")
-                .exists()
-        })
+        variant::current()
+            .log_dir()
+            .is_some_and(|dir| dir.join("debug").exists())
     })
 }
 
@@ -72,10 +71,9 @@ pub(crate) fn debug_log(message: &str) {
 pub(crate) fn log_line(message: &str) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(dir) = variant::current().log_dir() else {
         return;
     };
-    let dir = PathBuf::from(home).join("Library/Logs/ReMozc");
     private_dir(&dir);
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -114,9 +112,9 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
                 log_line("no dictionary path (bundle resources not found); conversion is off");
                 return None;
             };
-            let history = std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join("Library/Application Support/ReMozc/history.json")
-            });
+            let history = variant::current()
+                .data_dir()
+                .map(|dir| dir.join("history.json"));
             if let Some(dir) = history.as_ref().and_then(|p| p.parent()) {
                 private_dir(dir);
             }
@@ -357,6 +355,8 @@ fn demo_panel(mtm: MainThreadMarker) {
 
 fn main() {
     install_panic_log();
+    // Read which build this is (everyday or Dev) on the main thread, first.
+    let _ = variant::current();
     let mtm = MainThreadMarker::new().expect("ime-bridge must start on the main thread");
     if std::env::args().any(|a| a == "--demo-panel") {
         demo_panel(mtm);
