@@ -497,6 +497,64 @@ impl<'a> ConnectionRowFast<'a> {
     }
 }
 
+/// Pre-sliced per-row arrays for the fast (single-summary, per-word) layout.
+#[derive(Clone, Copy)]
+pub struct ConnectionFastSlices<'a> {
+    defaults: &'a [[u8; 2]],
+    summary: &'a [[u8; 8]],
+    row_nz_start: &'a [[u8; 4]],
+    row_val_start: &'a [[u8; 4]],
+    nz_entries: &'a [[u8; 10]],
+    delta_table: &'a [[u8; 2]],
+    values: &'a [u8],
+}
+
+impl<'a> ConnectionFastSlices<'a> {
+    #[inline(always)]
+    pub fn cost_permuted(&self, rid: u16, nc: usize) -> i32 {
+        let r = rid as usize;
+        if r >= self.defaults.len() || nc >= self.defaults.len() {
+            return i16::MAX as i32;
+        }
+        let def = u16::from_le_bytes(self.defaults[r]);
+        let s0 = u64::from_le_bytes(self.summary[r]);
+        let bit_mask = 1u64 << (nc >> 6);
+        if (s0 & bit_mask) == 0 {
+            return def as i16 as i32;
+        }
+        let nz_idx = u32::from_le_bytes(self.row_nz_start[r]) as usize
+            + (s0 & (bit_mask - 1)).count_ones() as usize;
+        let entry = &self.nz_entries[nz_idx];
+        let word = u64::from_le_bytes([
+            entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+        ]);
+        let col_mask = 1u64 << (nc & 63);
+        if (word & col_mask) == 0 {
+            return def as i16 as i32;
+        }
+        let meta = u16::from_le_bytes([entry[8], entry[9]]) as usize;
+        let tag = meta >> 13;
+        let payload = meta & 0x1FFF;
+        let code = if tag == 0 {
+            payload
+        } else {
+            let before = (word & (col_mask - 1)).count_ones() as usize;
+            let bits = FAST_BITS_TABLE[tag] as usize;
+            let mask = FAST_MASK_TABLE[tag];
+            let row_byte_start = u32::from_le_bytes(self.row_val_start[r]) as usize;
+            let bit_pos = before * bits;
+            let rel = row_byte_start + payload + (bit_pos >> 3);
+            let Some(chunk) = self.values.get(rel..rel + 4) else {
+                return def as i16 as i32;
+            };
+            let w32 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            ((w32 >> (bit_pos & 7)) & mask) as usize
+        };
+        let delta = u16::from_le_bytes(self.delta_table[code]);
+        def.wrapping_add(delta) as i16 as i32
+    }
+}
+
 /// Pre-decoded per-row handle for general matrices.
 #[derive(Clone, Copy)]
 pub struct ConnectionRow<'a> {
@@ -801,6 +859,45 @@ impl ConnectionView {
         self.summary_words_per_row == 1 && self.is_fast_lut
     }
 
+    /// Pre-slices the per-row array sections, avoiding repeated offset calculations
+    /// in [`Self::cost_fast_permuted`].
+    #[inline]
+    pub fn fast_slices<'a>(&self, bytes: &'a [u8]) -> Option<ConnectionFastSlices<'a>> {
+        if !self.is_fast() || bytes.len() < self.end {
+            return None;
+        }
+        let n = self.size;
+        let defaults = bytes[self.defaults_off..self.defaults_off + n * 2]
+            .as_chunks::<2>()
+            .0;
+        let summary = bytes[self.summary_off..self.summary_off + n * 8]
+            .as_chunks::<8>()
+            .0;
+        let row_nz_start = bytes[self.row_nz_start_off..self.row_nz_start_off + (n + 1) * 4]
+            .as_chunks::<4>()
+            .0;
+        let row_val_start = bytes[self.row_val_start_off..self.row_val_start_off + (n + 1) * 4]
+            .as_chunks::<4>()
+            .0;
+        let nz_entries = bytes[self.nz_entries_off..self.values_off]
+            .as_chunks::<10>()
+            .0;
+        let delta_table =
+            bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
+                .as_chunks::<2>()
+                .0;
+        let values = &bytes[self.values_off..self.end];
+        Some(ConnectionFastSlices {
+            defaults,
+            summary,
+            row_nz_start,
+            row_val_start,
+            nz_entries,
+            delta_table,
+            values,
+        })
+    }
+
     #[inline(always)]
     pub fn row_fast<'a>(&'a self, bytes: &'a [u8], rid: u16) -> Option<ConnectionRowFast<'a>> {
         let r = rid as usize;
@@ -869,6 +966,82 @@ impl ConnectionView {
         };
         let delta = read_u16(bytes, self.delta_table_off + code * 2);
         def.wrapping_add(delta) as i16 as i32
+    }
+
+    /// Minimum connection cost over every column of row `rid`, including the row's
+    /// default cost. Returns `i16::MAX as i32` for an out-of-range row.
+    #[inline]
+    pub fn row_min_cost(&self, bytes: &[u8], rid: u16) -> i32 {
+        let r = rid as usize;
+        if r >= self.size || bytes.len() < self.end {
+            return i16::MAX as i32;
+        }
+        let def_u16 = read_u16(bytes, self.defaults_off + r * 2);
+        let mut min_cost = def_u16 as i16 as i32;
+        let nz_s = read_u32(bytes, self.row_nz_start_off + r * 4) as usize;
+        let nz_e = read_u32(bytes, self.row_nz_start_off + (r + 1) * 4) as usize;
+        let row_val_start = read_u32(bytes, self.row_val_start_off + r * 4) as usize;
+        for idx in nz_s..nz_e {
+            let off = self.nz_entries_off + idx * 10;
+            let word = read_u64(bytes, off);
+            let meta = read_u16(bytes, off + 8) as usize;
+            let count = word.count_ones() as usize;
+            if self.mode == MODE_PER_WORD {
+                let tag = meta >> 13;
+                let payload = meta & 0x1FFF;
+                if tag == 0 {
+                    let delta = self.delta_for_code(bytes, payload);
+                    let cost = def_u16.wrapping_add(delta) as i16 as i32;
+                    if cost < min_cost {
+                        min_cost = cost;
+                    }
+                } else {
+                    let bits = self.bits_table[tag] as usize;
+                    let mask = self.mask_table[tag];
+                    for j in 0..count {
+                        let bit_pos = j * bits;
+                        let byte_idx = row_val_start + payload + (bit_pos >> 3);
+                        if byte_idx + 4 > self.val_bytes_len {
+                            break;
+                        }
+                        let code = ((read_u32(bytes, self.values_off + byte_idx)
+                            >> (bit_pos & 7))
+                            & mask) as usize;
+                        let delta = self.delta_for_code(bytes, code);
+                        let cost = def_u16.wrapping_add(delta) as i16 as i32;
+                        if cost < min_cost {
+                            min_cost = cost;
+                        }
+                    }
+                }
+            } else {
+                let bits = self.code_bits as usize;
+                for j in 0..count {
+                    let bit_pos = (row_val_start + meta + j) * bits;
+                    let byte_idx = bit_pos >> 3;
+                    if byte_idx + 4 > self.val_bytes_len {
+                        break;
+                    }
+                    let code = ((read_u32(bytes, self.values_off + byte_idx) >> (bit_pos & 7))
+                        & self.code_mask) as usize;
+                    let delta = self.delta_for_code(bytes, code);
+                    let cost = def_u16.wrapping_add(delta) as i16 as i32;
+                    if cost < min_cost {
+                        min_cost = cost;
+                    }
+                }
+            }
+        }
+        min_cost
+    }
+
+    #[inline]
+    fn delta_for_code(&self, bytes: &[u8], code: usize) -> u16 {
+        if code < self.delta_count {
+            read_u16(bytes, self.delta_table_off + code * 2)
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -1080,5 +1253,197 @@ mod tests {
             ConnectionView::parse(&buf, 0..buf.len()),
             Err(DictError::Format(_))
         ));
+    }
+
+    #[test]
+    fn row_min_cost_matches_full_scan_per_word() {
+        #[rustfmt::skip]
+        let costs = vec![
+            0,         0,         0,         i16::MIN, 0,
+            -1,        -1,        i16::MAX,  -1,       42,
+            100,       200,       300,       400,      500,
+            i16::MAX,  i16::MAX,  0,         i16::MAX, -1,
+            0,         -1,        0,         -1,       10,
+        ];
+        let matrix = ConnectionMatrix { size: 5, costs };
+        let encoded = encode(&matrix);
+        let view = ConnectionView::parse(&encoded, 0..encoded.len()).unwrap();
+        assert_eq!(view.mode, MODE_PER_WORD);
+        check_row_min_matches_full_scan(&view, &encoded, 5);
+        assert_eq!(view.row_min_cost(&encoded, 5), i16::MAX as i32);
+        assert_eq!(
+            view.row_min_cost(&encoded[..encoded.len() - 1], 0),
+            i16::MAX as i32
+        );
+
+        // A larger matrix with many packed (tag > 0) words and negative costs.
+        let n = 130usize;
+        let mut costs = Vec::with_capacity(n * n);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for r in 0..n {
+            let row_default = ((r as i32 * 37) - 500) as i16;
+            for _ in 0..n {
+                let x = next_u64() >> 32;
+                if (x % 100) < 15 {
+                    let val = ((next_u64() >> 48) as i16).wrapping_add(1);
+                    costs.push(val);
+                } else {
+                    costs.push(row_default);
+                }
+            }
+        }
+        let matrix = ConnectionMatrix { size: n, costs };
+        let encoded = encode(&matrix);
+        let view = ConnectionView::parse(&encoded, 0..encoded.len()).unwrap();
+        assert_eq!(view.mode, MODE_PER_WORD);
+        check_row_min_matches_full_scan(&view, &encoded, n);
+    }
+
+    fn check_row_min_matches_full_scan(
+        view: &ConnectionView,
+        bytes: &[u8],
+        n: usize,
+    ) {
+        for r in 0..n as u16 {
+            let expected = (0..n as u16)
+                .map(|l| view.cost(bytes, r, l))
+                .min()
+                .unwrap();
+            assert_eq!(view.row_min_cost(bytes, r), expected, "row {r}");
+        }
+    }
+
+    /// Builds a small valid `MODE_FIXED` section. Every row has one nonzero word
+    /// covering columns `0..n-1` (in permuted order); the last column keeps the
+    /// row default.
+    fn build_fixed_section(
+        defaults: &[i16],
+        delta_table: &[u16],
+        rows: &[Vec<u32>],
+        code_bits: u8,
+    ) -> Vec<u8> {
+        let n = defaults.len();
+        assert_eq!(rows.len(), n);
+        let w = n.div_ceil(64);
+        assert_eq!(w, 1, "test helper only supports n <= 64");
+        let sw = 1usize;
+        let word = (1u64 << (n - 1)) - 1;
+        let codes_len = word.count_ones() as usize;
+        let mut all_codes = Vec::with_capacity(n * codes_len);
+        for codes in rows {
+            assert_eq!(codes.len(), codes_len);
+            all_codes.extend_from_slice(codes);
+        }
+        let mut values = Vec::new();
+        pack_word_codes(&mut values, &all_codes, code_bits);
+        values.resize(values.len() + VAL_PAD, 0);
+
+        let nz_count = n;
+        let mut out = Vec::new();
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        out.extend_from_slice(&(nz_count as u32).to_le_bytes());
+        out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(delta_table.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[MODE_FIXED, code_bits, 0]);
+        out.extend_from_slice(&[0u8; 7]);
+        out.extend_from_slice(&[0u8; 6]);
+        for c in 0..n {
+            out.extend_from_slice(&(c as u16).to_le_bytes());
+        }
+        for &d in defaults {
+            out.extend_from_slice(&(d as u16).to_le_bytes());
+        }
+        for &d in delta_table {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for _ in 0..(n * sw) {
+            out.extend_from_slice(&1u64.to_le_bytes());
+        }
+        for r in 0..=n {
+            out.extend_from_slice(&(r as u32).to_le_bytes());
+        }
+        for r in 0..=n {
+            out.extend_from_slice(&((r * codes_len) as u32).to_le_bytes());
+        }
+        for _ in 0..n {
+            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+        out.extend_from_slice(&values);
+        out
+    }
+
+    #[test]
+    fn row_min_cost_matches_full_scan_fixed() {
+        let defaults = [-50i16, 30, 0, -1, 100, 7];
+        let delta_table = [0u16, 10, 0xFFFD, 200];
+        let rows = vec![
+            vec![0u32, 1, 2, 3, 0],
+            vec![1, 1, 1, 1, 1],
+            vec![2, 2, 2, 2, 2],
+            vec![3, 3, 3, 3, 3],
+            vec![0, 3, 1, 2, 0],
+            vec![2, 0, 3, 1, 2],
+        ];
+        let encoded = build_fixed_section(&defaults, &delta_table, &rows, 4);
+        let view = ConnectionView::parse(&encoded, 0..encoded.len()).unwrap();
+        assert_eq!(view.mode, MODE_FIXED);
+        assert!(!view.is_non_negative());
+
+        for (r, codes) in rows.iter().enumerate() {
+            for c in 0..defaults.len() {
+                let want = if c < codes.len() {
+                    defaults[r].wrapping_add(delta_table[codes[c] as usize] as i16) as i32
+                } else {
+                    defaults[r] as i32
+                };
+                assert_eq!(
+                    view.cost(&encoded, r as u16, c as u16),
+                    want,
+                    "cost at ({r}, {c})"
+                );
+            }
+        }
+        check_row_min_matches_full_scan(&view, &encoded, defaults.len());
+        assert_eq!(view.row_min_cost(&encoded, 6), i16::MAX as i32);
+    }
+
+    #[test]
+    fn fast_slices_cost_permuted_matches_cost() {
+        // Half-default rows with 50 distinct positive exceptions per row produce
+        // >4096 distinct deltas, so `encode` keeps per-word packing and resizes the
+        // delta table to 8192 (the `is_fast` layout).
+        let n = 100usize;
+        let mut costs = vec![0i16; n * n];
+        for r in 0..n {
+            for c in 0..50 {
+                costs[r * n + c] = (r * 50 + c + 1) as i16;
+            }
+        }
+        let matrix = ConnectionMatrix { size: n, costs };
+        let encoded = encode(&matrix);
+        let view = ConnectionView::parse(&encoded, 0..encoded.len()).unwrap();
+        assert_eq!(view.mode, MODE_PER_WORD);
+        assert!(view.is_fast());
+        let slices = view.fast_slices(&encoded).expect("fast slices");
+        for r in 0..n as u16 {
+            for l in 0..n as u16 {
+                let nc = view.permute_col(&encoded, l);
+                assert_eq!(
+                    slices.cost_permuted(r, nc),
+                    view.cost(&encoded, r, l),
+                    "mismatch at ({r}, {l})"
+                );
+            }
+        }
+        assert_eq!(slices.cost_permuted(n as u16, 0), i16::MAX as i32);
+        assert_eq!(slices.cost_permuted(0, n), i16::MAX as i32);
+        assert!(view.fast_slices(&encoded[..encoded.len() - 1]).is_none());
     }
 }

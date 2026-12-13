@@ -418,7 +418,7 @@ impl ConnCost for FastConn<'_> {
                 false
             }
         });
-        if use_perm && cv.is_fast() && cv.is_non_negative() {
+        if use_perm && cv.is_fast() {
             let perms = &perm_buf[..n_lids];
             let mut min0_idx = 0usize;
             let mut min1_idx = usize::MAX;
@@ -443,13 +443,18 @@ impl ConnCost for FastConn<'_> {
                     return;
                 }
                 if let Some(row) = cv.row_fast(bytes, rid) {
+                    let r_min = self.connector.row_min_with(cv, bytes, rid);
+                    let r_floor = r_cost.saturating_add(r_min);
+                    if r_floor >= *max_b {
+                        return;
+                    }
                     let mut new_max = i32::MIN;
                     if bonus > 0 && self.connector.is_noun(rid) {
                         for ((&lid, &nc), best) in
                             unique_lids.iter().zip(perms).zip(local_best.iter_mut())
                         {
                             let mut b = *best;
-                            if r_cost < b {
+                            if r_floor < b {
                                 let raw = row.cost_permuted(nc as usize);
                                 let conn = if self.connector.is_conjugating(lid) {
                                     (raw - bonus).max(0)
@@ -469,7 +474,7 @@ impl ConnCost for FastConn<'_> {
                     } else {
                         for (&nc, best) in perms.iter().zip(local_best.iter_mut()) {
                             let mut b = *best;
-                            if r_cost < b {
+                            if r_floor < b {
                                 let c = r_cost.saturating_add(row.cost_permuted(nc as usize));
                                 if c < b {
                                     b = c;
@@ -614,6 +619,12 @@ impl ConnCost for FastConn<'_> {
                 }
             });
         let fast = cv.is_fast();
+        let min0_l = unique_lids
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &(_, min_bwd))| min_bwd)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         for (&rid, best) in unique_rids.iter().zip(local_best.iter_mut()) {
             let mut b = INF;
             let apply_bonus = bonus > 0 && self.connector.is_noun(rid);
@@ -627,7 +638,26 @@ impl ConnCost for FastConn<'_> {
                 }
             } else if fast {
                 if let Some(row) = cv.row_fast(bytes, rid) {
+                    let r_min = self.connector.row_min_with(cv, bytes, rid);
+                    if let Some(&(lid, min_bwd)) = unique_lids.get(min0_l) {
+                        let raw = row.cost_permuted(perm_buf[min0_l] as usize);
+                        let conn = if apply_bonus && self.connector.is_conjugating(lid) {
+                            (raw - bonus).max(0)
+                        } else {
+                            raw
+                        };
+                        let c = sat_add(conn, min_bwd);
+                        if c < b {
+                            b = c;
+                        }
+                    }
                     for (i, &(lid, min_bwd)) in unique_lids.iter().enumerate() {
+                        if i == min0_l {
+                            continue;
+                        }
+                        if r_min.saturating_add(min_bwd) >= b {
+                            continue;
+                        }
                         let raw = row.cost_permuted(perm_buf[i] as usize);
                         let conn = if apply_bonus && self.connector.is_conjugating(lid) {
                             (raw - bonus).max(0)
@@ -703,11 +733,11 @@ impl ConnCost for FastConn<'_> {
         let bytes = self.bytes;
         let cv = self.conn_view;
         let nc = cv.permute_col(bytes, lid);
-        let fast = cv.is_fast();
+        let slices = cv.fast_slices(bytes);
         for (off, g) in groups.iter().enumerate() {
             let group_id = rg_start + off as u32;
-            let raw = if fast {
-                cv.cost_fast_permuted(bytes, g.rid, nc)
+            let raw = if let Some(slices) = &slices {
+                slices.cost_permuted(g.rid, nc)
             } else {
                 cv.cost_with_permuted_col(bytes, g.rid, nc)
             };
@@ -2473,6 +2503,49 @@ mod fast_conn_tests {
         }
     }
 
+    /// Multipliers chosen so each row's `cost - row_min` deltas are distinct across
+    /// rows (primes larger than the row count), yielding >4096 distinct deltas while
+    /// keeping per-word packing (the `is_fast` layout).
+    const FAST_ROW_PRIMES: [i16; 44] = [
+        97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181,
+        191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281,
+        283, 293, 307, 311, 313, 317, 331, 337,
+    ];
+
+    fn negative_fast_dictionary() -> ime_dict::Dictionary {
+        let n = 96usize;
+        let mut costs = vec![0i16; n * n];
+        for r in 0..n {
+            let m = FAST_ROW_PRIMES[r % FAST_ROW_PRIMES.len()] as i32;
+            for c in 0..n {
+                costs[r * n + c] = (-16000 + c as i32 * m) as i16;
+            }
+        }
+        let mut pos_names: Vec<String> =
+            (0..n).map(|i| format!("名詞,一般,*,*,*,*,{i}")).collect();
+        pos_names[0] = "BOS/EOS,*,*,*,*,*,*".to_string();
+        pos_names[1] = "名詞,一般,*,*,*,*,1".to_string();
+        pos_names[2] = "動詞,自立,*,*,五段・カ行促音便,基本形,*".to_string();
+        pos_names[3] = "動詞,自立,*,*,一段,連用形,*".to_string();
+        pos_names[4] = "助詞,格助詞,*,*,*,*,*".to_string();
+        pos_names[5] = "名詞,固有名詞,*,*,*,*,*".to_string();
+        pos_names[6] = "形容詞,自立,*,*,形容詞・イイ,基本形,*".to_string();
+        pos_names[7] = "名詞,代名詞,*,*,*,*,*".to_string();
+
+        let mut b = ime_dict::DictionaryBuilder::new();
+        b.add_entries(vec![ime_dict::RawEntry {
+            reading: "あ".to_string(),
+            lid: 1,
+            rid: 1,
+            cost: 100,
+            surface: "あ".to_string(),
+        }]);
+        b.set_connection(ime_dict::ConnectionMatrix { size: n, costs });
+        b.set_pos_names(pos_names);
+        ime_dict::Dictionary::from_bytes(b.build().expect("build test dict"))
+            .expect("load test dict")
+    }
+
     #[test]
     fn fast_conn_matches_connector() {
         let dict = crate::testutil::subset_dictionary();
@@ -2555,6 +2628,89 @@ mod fast_conn_tests {
                 fn_scratch.bwd_after_cost(idx),
                 "bwd {idx}"
             );
+        }
+    }
+
+    #[test]
+    fn fast_conn_negative_matrix_matches_fn_conn() {
+        let dict = negative_fast_dictionary();
+        let view = dict.connection_view();
+        assert!(!view.is_non_negative());
+        assert!(view.is_fast(), "test dictionary must use the fast layout");
+
+        let connector = Connector::new(&dict, 1000);
+        // The cached row lower bound must never exceed an actual transition cost.
+        let bytes = dict.raw_bytes();
+        for rid in 0..view.size() as u16 {
+            let bound = connector.row_min_with(view, bytes, rid);
+            for lid in 0..view.size() as u16 {
+                assert!(
+                    bound <= connector.cost(&dict, rid, lid),
+                    "row {rid} bound {bound} lid {lid}"
+                );
+            }
+        }
+
+        let nodes = vec![
+            node(0, 2, 1, 1, 20, "あい"),
+            node(0, 3, 2, 5, 18, "あいう"),
+            node(0, 5, 1, 1, 90, "あいうえお"),
+            node(1, 2, 2, 3, 5, "い"),
+            node(1, 4, 1, 1, 3, "いうえ"),
+            node(2, 3, 2, 1, 6, "う"),
+            node(2, 4, 1, 7, 7, "うえ"),
+            node(2, 5, 2, 3, 11, "うえお"),
+            node(3, 4, 1, 1, 4, "え"),
+            node(3, 5, 2, 5, 8, "えお"),
+            node(4, 5, 1, 3, 9, "お"),
+            node(0, 2, 2, 5, 25, "あい"),
+            node(3, 4, 2, 1, 2, "え"),
+            node(2, 3, 1, 7, 3, "う"),
+            node(4, 5, 1, 5, 1, "お"),
+        ];
+        let lattice = Lattice::from_nodes("あいうえお", nodes);
+        let span = Span::whole(&lattice);
+
+        let mut fast = FastConn::new(&dict, &connector);
+        let fn_cost = |rid: u16, lid: u16| connector.cost(&dict, rid, lid);
+        let mut fn_conn = FnConn(&fn_cost);
+
+        let mut fast_scratch = ViterbiScratch::default();
+        let mut fn_scratch = ViterbiScratch::default();
+        fast_scratch.compute_forward(&lattice, span, &mut fast);
+        fn_scratch.compute_forward(&lattice, span, &mut fn_conn);
+        for idx in 0..lattice.node_count() as u32 {
+            assert_eq!(
+                fast_scratch.fwd_cost(idx),
+                fn_scratch.fwd_cost(idx),
+                "fwd {idx}"
+            );
+        }
+
+        let fast_best = fast_scratch.compute_backward_pruned(&lattice, span, &mut fast, 1000);
+        let fn_best = fn_scratch.compute_backward_pruned(&lattice, span, &mut fn_conn, 1000);
+        assert_eq!(fast_best, fn_best);
+        for idx in 0..lattice.node_count() as u32 {
+            assert_eq!(
+                fast_scratch.bwd_after_cost(idx),
+                fn_scratch.bwd_after_cost(idx),
+                "bwd {idx}"
+            );
+        }
+
+        fast_scratch.init_astar(&lattice, span, &mut fast);
+        fn_scratch.init_astar(&lattice, span, &mut fn_conn);
+        for rank in 0..40 {
+            let mut fast_nodes = Vec::new();
+            let mut fn_nodes = Vec::new();
+            let fast_path =
+                fast_scratch.next_path_into(&lattice, span, &mut fast, &mut fast_nodes);
+            let fn_path = fn_scratch.next_path_into(&lattice, span, &mut fn_conn, &mut fn_nodes);
+            assert_eq!(fast_path, fn_path, "n-best {rank}");
+            assert_eq!(fast_nodes, fn_nodes, "n-best nodes {rank}");
+            if fast_path.is_none() {
+                break;
+            }
         }
     }
 }

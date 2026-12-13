@@ -6,18 +6,39 @@
 //! or 金払って, can win (converter/caching_connector.h). The bonus is used by both the
 //! Viterbi search and the N-best generator, never below zero.
 
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use ime_dict::connection::ConnectionView;
 use ime_dict::Dictionary;
 
 /// Mozc's default `particle_omission_transition_cost_bonus`.
 pub const PARTICLE_OMISSION_BONUS: i32 = 1000;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Connector {
     /// By rid: 名詞,(一般|固有名詞|副詞可能|サ変接続) or 名詞,代名詞.
     noun: Vec<bool>,
     /// By lid: 動詞,自立,*,*,(五段|一段) or 形容詞,自立.
     conjugating: Vec<bool>,
     bonus: i32,
+    /// By rid: lazily computed exact lower bound of the connection cost
+    /// (`i32::MIN` = not computed yet).
+    row_min: Vec<AtomicI32>,
+}
+
+impl Clone for Connector {
+    fn clone(&self) -> Self {
+        Connector {
+            noun: self.noun.clone(),
+            conjugating: self.conjugating.clone(),
+            bonus: self.bonus,
+            row_min: self
+                .row_min
+                .iter()
+                .map(|v| AtomicI32::new(v.load(Ordering::Relaxed)))
+                .collect(),
+        }
+    }
 }
 
 impl Connector {
@@ -32,16 +53,27 @@ impl Connector {
                 conjugating[idx] = is_content_word_with_conjugation(name);
             }
         });
-        Connector { noun, conjugating, bonus }
+        Connector {
+            noun,
+            conjugating,
+            bonus,
+            row_min: std::iter::repeat_with(|| AtomicI32::new(i32::MIN))
+                .take(n)
+                .collect(),
+        }
     }
 
     /// Builds a connector from precomputed per-POS flags. `noun` is indexed by
     /// right id and `conjugating` by left id.
     pub(crate) fn from_flags(noun: Vec<bool>, conjugating: Vec<bool>, bonus: i32) -> Self {
+        let n = noun.len();
         Connector {
             noun,
             conjugating,
             bonus,
+            row_min: std::iter::repeat_with(|| AtomicI32::new(i32::MIN))
+                .take(n)
+                .collect(),
         }
     }
 
@@ -72,6 +104,36 @@ impl Connector {
     #[inline]
     pub(crate) fn is_conjugating(&self, lid: u16) -> bool {
         self.conjugating.get(lid as usize).copied().unwrap_or(false)
+    }
+
+    /// Exact lower bound of `self.cost(rid, lid)` over every `lid` for this row.
+    /// Cached per `rid` because the connection matrix is immutable.
+    #[inline]
+    pub(crate) fn row_min_with(
+        &self,
+        cv: &ConnectionView,
+        bytes: &[u8],
+        rid: u16,
+    ) -> i32 {
+        if cv.is_non_negative() {
+            return 0;
+        }
+        let idx = rid as usize;
+        if idx >= self.row_min.len() {
+            return i16::MAX as i32;
+        }
+        let cached = self.row_min[idx].load(Ordering::Relaxed);
+        if cached != i32::MIN {
+            return cached;
+        }
+        let raw = cv.row_min_cost(bytes, rid);
+        let eff = if self.bonus > 0 && self.is_noun(rid) && raw > 0 {
+            (raw - self.bonus).max(0)
+        } else {
+            raw
+        };
+        self.row_min[idx].store(eff, Ordering::Relaxed);
+        eff
     }
 }
 
