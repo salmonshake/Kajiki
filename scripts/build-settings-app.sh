@@ -48,5 +48,7 @@ printf '"CFBundleName" = "ReMozc 設定";\n"CFBundleDisplayName" = "ReMozc 設�
 printf '"CFBundleName" = "ReMozc Settings";\n"CFBundleDisplayName" = "ReMozc Settings";\n' > "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
-codesign --force --sign - "$APP"
+# Hardened runtime: no injected libraries (DYLD_* variables), no debugger
+# attach, library validation (only system frameworks are linked).
+codesign --force --options runtime --sign - "$APP"
 echo "built $APP"

@@ -175,6 +175,8 @@ for lang in ja en; do
 done
 
 plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
-codesign --force --sign - "$APP"
+# Hardened runtime: no injected libraries (DYLD_* variables), no debugger
+# attach, library validation (only system frameworks are linked).
+codesign --force --options runtime --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "built $APP"
