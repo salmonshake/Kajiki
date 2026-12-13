@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-use chrono::NaiveDate;
+use crate::date::NaiveDate;
 use ime_dict::lex::{LEX_TAG_IGNORE, lex_pos_tag};
 use ime_dict::{Dictionary, Kana2Cache, PosClass, SymbolKind, ZeroQueryKind};
 use rayon::prelude::*;
@@ -2178,11 +2178,11 @@ impl Engine {
             {
                 return d;
             }
-            let d = chrono::Local::now().date_naive();
+            let d = NaiveDate::today_local();
             *slot = Some((now, d));
             return d;
         }
-        chrono::Local::now().date_naive()
+        NaiveDate::today_local()
     }
 
     #[inline]

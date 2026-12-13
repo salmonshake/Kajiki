@@ -7,6 +7,7 @@
 pub mod candidate;
 pub mod collocation;
 pub mod connector;
+pub mod date;
 pub mod engine;
 pub mod history;
 pub mod kana;

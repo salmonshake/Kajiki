@@ -1,6 +1,6 @@
 //! Candidate rewriters for script conversion, numbers, single kanji, and dates.
 
-use chrono::{Datelike, Days, NaiveDate};
+use crate::date::NaiveDate;
 use ime_dict::Dictionary;
 use rustc_hash::FxHashSet;
 
@@ -172,11 +172,7 @@ pub fn date_candidates(reading: &str, today: NaiveDate) -> Vec<Candidate> {
         _ => return Vec::new(),
     };
 
-    let target = if offset >= 0 {
-        today.checked_add_days(Days::new(offset as u64))
-    } else {
-        today.checked_sub_days(Days::new((-offset) as u64))
-    };
+    let target = today.checked_add_days(offset);
     let Some(d) = target else {
         return Vec::new();
     };
@@ -204,7 +200,7 @@ pub fn date_candidates(reading: &str, today: NaiveDate) -> Vec<Candidate> {
     }
 
     const WEEKDAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
-    if let Some(&weekday) = WEEKDAYS.get(d.weekday().num_days_from_sunday() as usize) {
+    if let Some(&weekday) = WEEKDAYS.get(d.weekday_from_sunday() as usize) {
         surfaces.push(format!("{m}月{day}日({weekday})"));
     }
 
