@@ -6,7 +6,7 @@
 //! with a single relaxed atomic load instead of taking the store lock.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ime_core::settings::UiLanguage;
@@ -33,7 +33,11 @@ struct FileStamp {
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::metadata(path).ok()?;
-    Some(FileStamp { modified: m.modified().ok(), len: m.len(), ino: m.ino() })
+    Some(FileStamp {
+        modified: m.modified().ok(),
+        len: m.len(),
+        ino: m.ino(),
+    })
 }
 
 /// What a reload attempt found.
@@ -41,7 +45,10 @@ pub(crate) enum ReloadOutcome {
     /// The file is unchanged since the last load.
     Unchanged,
     /// The file was (re)read; `warning` describes a parse/read problem.
-    Reloaded { settings: Settings, warning: Option<String> },
+    Reloaded {
+        settings: Settings,
+        warning: Option<String>,
+    },
 }
 
 /// The settings file and the last settings read from it.
@@ -60,10 +67,23 @@ impl SettingsStore {
             Some(p) => {
                 let (settings, warning) = Settings::load_or_default(&p);
                 let stamp = file_stamp(&p);
-                (Self { path: Some(p), stamp, settings, generation: 1 }, warning)
+                (
+                    Self {
+                        path: Some(p),
+                        stamp,
+                        settings,
+                        generation: 1,
+                    },
+                    warning,
+                )
             }
             None => (
-                Self { path: None, stamp: None, settings: Settings::default(), generation: 1 },
+                Self {
+                    path: None,
+                    stamp: None,
+                    settings: Settings::default(),
+                    generation: 1,
+                },
                 None,
             ),
         }
@@ -97,7 +117,10 @@ impl SettingsStore {
             self.settings = new_settings;
             self.generation = self.generation.wrapping_add(1);
         }
-        ReloadOutcome::Reloaded { settings: self.settings, warning }
+        ReloadOutcome::Reloaded {
+            settings: self.settings,
+            warning,
+        }
     }
 }
 
@@ -106,7 +129,10 @@ pub(crate) enum UserDictReloadOutcome {
     /// The file is unchanged since the last load.
     Unchanged,
     /// The file was (re)read; `warning` describes a parse/read problem.
-    Reloaded { dict: UserDictionary, warning: Option<String> },
+    Reloaded {
+        dict: UserDictionary,
+        warning: Option<String>,
+    },
 }
 
 /// The user dictionary file and its last observed stamp.
@@ -124,9 +150,23 @@ impl UserDictStore {
             Some(p) => {
                 let (dict, warning) = UserDictionary::load_or_default(&p);
                 let stamp = file_stamp(&p);
-                (Self { path: Some(p), stamp }, dict, warning)
+                (
+                    Self {
+                        path: Some(p),
+                        stamp,
+                    },
+                    dict,
+                    warning,
+                )
             }
-            None => (Self { path: None, stamp: None }, UserDictionary::default(), None),
+            None => (
+                Self {
+                    path: None,
+                    stamp: None,
+                },
+                UserDictionary::default(),
+                None,
+            ),
         }
     }
 
@@ -198,9 +238,8 @@ pub(crate) fn ui_language() -> UiLanguage {
 }
 
 fn default_settings_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home).join("Library/Application Support/ReMozc/settings.json")
-    })
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support/ReMozc/settings.json"))
 }
 
 fn default_user_dict_path() -> Option<PathBuf> {
@@ -247,9 +286,13 @@ pub(crate) fn load_initial_user_dictionary() -> UserDictionary {
 }
 
 fn load_user_dict_from_store() -> UserDictionary {
-    let path = USER_DICT_STORE
-        .get()
-        .and_then(|store| store.lock().unwrap_or_else(PoisonError::into_inner).path.clone());
+    let path = USER_DICT_STORE.get().and_then(|store| {
+        store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .path
+            .clone()
+    });
     let (dict, warning) = match path {
         Some(p) => UserDictionary::load_or_default(&p),
         None => (UserDictionary::default(), None),
@@ -271,7 +314,10 @@ fn reload_user_dict_if_changed() {
     let Some(store) = USER_DICT_STORE.get() else {
         return;
     };
-    let outcome = store.lock().unwrap_or_else(PoisonError::into_inner).reload_if_changed();
+    let outcome = store
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reload_if_changed();
     let UserDictReloadOutcome::Reloaded { dict, warning } = outcome else {
         return;
     };
@@ -289,7 +335,10 @@ pub(crate) fn generation() -> u64 {
 }
 
 pub(crate) fn current() -> Settings {
-    store().lock().unwrap_or_else(PoisonError::into_inner).settings()
+    store()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .settings()
 }
 
 /// Current settings and their generation from a single lock acquisition.
@@ -334,7 +383,9 @@ pub(crate) fn reload_now() {
 }
 
 fn apply_to_engine(settings: Settings) {
-    let Some(engine) = crate::engine() else { return };
+    let Some(engine) = crate::engine() else {
+        return;
+    };
     engine.set_fullwidth_digits(settings.fullwidth_digits);
     engine.set_emoji_candidates_enabled(settings.emoji_candidates_enabled);
     if settings.reset_history_seq > 0 {
@@ -424,7 +475,10 @@ mod tests {
         assert_eq!(warning, None);
         assert_eq!(store.settings(), Settings::default());
         assert_eq!(store.generation(), 1);
-        assert!(matches!(store.reload_if_changed(), ReloadOutcome::Unchanged));
+        assert!(matches!(
+            store.reload_if_changed(),
+            ReloadOutcome::Unchanged
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -443,7 +497,10 @@ mod tests {
             ReloadOutcome::Unchanged => panic!("expected a reload"),
         }
         assert_eq!(store.generation(), 2);
-        assert!(matches!(store.reload_if_changed(), ReloadOutcome::Unchanged));
+        assert!(matches!(
+            store.reload_if_changed(),
+            ReloadOutcome::Unchanged
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -490,14 +547,12 @@ mod tests {
     #[test]
     fn next_word_prediction_setting_is_reloaded() {
         let path = temp_path("next-word-prediction");
-        std::fs::write(&path, r#"{"next_word_prediction_enabled":true}"#)
-            .expect("write settings");
+        std::fs::write(&path, r#"{"next_word_prediction_enabled":true}"#).expect("write settings");
         let (mut store, warning) = SettingsStore::new(Some(path.clone()));
         assert_eq!(warning, None);
         assert!(store.settings().next_word_prediction_enabled);
 
-        std::fs::write(&path, r#"{"next_word_prediction_enabled":false}"#)
-            .expect("write settings");
+        std::fs::write(&path, r#"{"next_word_prediction_enabled":false}"#).expect("write settings");
         match store.reload_if_changed() {
             ReloadOutcome::Reloaded { settings, warning } => {
                 assert!(!settings.next_word_prediction_enabled);
@@ -547,7 +602,10 @@ mod tests {
             ReloadOutcome::Unchanged => panic!("expected a reload"),
         }
         // The warning is not repeated while the file stays the same.
-        assert!(matches!(store.reload_if_changed(), ReloadOutcome::Unchanged));
+        assert!(matches!(
+            store.reload_if_changed(),
+            ReloadOutcome::Unchanged
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -571,9 +629,8 @@ mod tests {
     }
 
     fn write_user_dict(path: &Path, reading: &str, word: &str) {
-        let json = format!(
-            r#"{{"version":1,"entries":[{{"reading":"{reading}","word":"{word}"}}]}}"#
-        );
+        let json =
+            format!(r#"{{"version":1,"entries":[{{"reading":"{reading}","word":"{word}"}}]}}"#);
         std::fs::write(path, json).expect("write user dictionary");
     }
 
@@ -583,7 +640,10 @@ mod tests {
         let (mut store, dict, warning) = UserDictStore::new(Some(path.clone()));
         assert_eq!(warning, None);
         assert!(dict.is_empty());
-        assert!(matches!(store.reload_if_changed(), UserDictReloadOutcome::Unchanged));
+        assert!(matches!(
+            store.reload_if_changed(),
+            UserDictReloadOutcome::Unchanged
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -604,7 +664,10 @@ mod tests {
             }
             UserDictReloadOutcome::Unchanged => panic!("expected a reload"),
         }
-        assert!(matches!(store.reload_if_changed(), UserDictReloadOutcome::Unchanged));
+        assert!(matches!(
+            store.reload_if_changed(),
+            UserDictReloadOutcome::Unchanged
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -640,19 +703,31 @@ mod tests {
         assert_eq!(warning, None);
         assert!(dict.is_empty());
 
-        std::fs::write(&path, r#"{"version":1,"entries":[{"reading":"よみ","word":"単語"},]}"#)
-            .expect("write corrupt user dictionary");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"entries":[{"reading":"よみ","word":"単語"},]}"#,
+        )
+        .expect("write corrupt user dictionary");
         match store.reload_if_changed() {
             UserDictReloadOutcome::Reloaded { dict, warning } => {
                 assert!(dict.is_empty());
                 let warning = warning.expect("corrupt file should warn");
-                assert!(!warning.contains("よみ"), "warning must not include the reading");
-                assert!(!warning.contains("単語"), "warning must not include the word");
+                assert!(
+                    !warning.contains("よみ"),
+                    "warning must not include the reading"
+                );
+                assert!(
+                    !warning.contains("単語"),
+                    "warning must not include the word"
+                );
             }
             UserDictReloadOutcome::Unchanged => panic!("expected a reload"),
         }
         // The warning is not repeated while the file stays the same.
-        assert!(matches!(store.reload_if_changed(), UserDictReloadOutcome::Unchanged));
+        assert!(matches!(
+            store.reload_if_changed(),
+            UserDictReloadOutcome::Unchanged
+        ));
         let _ = std::fs::remove_file(path);
     }
 
@@ -677,8 +752,14 @@ mod tests {
     #[test]
     fn is_learning_active_with_checks_all_combinations() {
         let base = Settings::default();
-        let enabled = Settings { learning_enabled: true, ..base };
-        let disabled = Settings { learning_enabled: false, ..base };
+        let enabled = Settings {
+            learning_enabled: true,
+            ..base
+        };
+        let disabled = Settings {
+            learning_enabled: false,
+            ..base
+        };
 
         assert!(is_learning_active_with(enabled, false));
         assert!(!is_learning_active_with(enabled, true));

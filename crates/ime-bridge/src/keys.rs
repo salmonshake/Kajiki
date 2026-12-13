@@ -93,9 +93,21 @@ fn is_function_key(c: char) -> bool {
 mod tests {
     use super::*;
 
-    const NONE: Modifiers = Modifiers { shift: false, control: false, option: false, command: false };
-    const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
-    const CTRL_SHIFT: Modifiers = Modifiers { shift: true, control: true, ..NONE };
+    const NONE: Modifiers = Modifiers {
+        shift: false,
+        control: false,
+        option: false,
+        command: false,
+    };
+    const SHIFT: Modifiers = Modifiers {
+        shift: true,
+        ..NONE
+    };
+    const CTRL_SHIFT: Modifiers = Modifiers {
+        shift: true,
+        control: true,
+        ..NONE
+    };
 
     #[test]
     fn letters_and_symbols_are_chars() {
@@ -120,7 +132,10 @@ mod tests {
         assert_eq!(map_key(KEY_TAB, "\t", NONE), Some(Key::Tab));
         assert_eq!(map_key(KEY_DOWN, "\u{F701}", NONE), Some(Key::Down));
         assert_eq!(map_key(KEY_PAGE_UP, "\u{F72C}", NONE), Some(Key::PageUp));
-        assert_eq!(map_key(KEY_PAGE_DOWN, "\u{F72D}", NONE), Some(Key::PageDown));
+        assert_eq!(
+            map_key(KEY_PAGE_DOWN, "\u{F72D}", NONE),
+            Some(Key::PageDown)
+        );
     }
 
     #[test]
@@ -129,18 +144,45 @@ mod tests {
         assert_eq!(map_key(KEY_JIS_YEN, "\\", NONE), Some(Key::Yen));
         assert_eq!(map_key(KEY_JIS_YEN, "|", SHIFT), Some(Key::Char('|')));
         assert_eq!(
-            map_key(KEY_JIS_YEN, "\\", Modifiers { option: true, ..NONE }),
+            map_key(
+                KEY_JIS_YEN,
+                "\\",
+                Modifiers {
+                    option: true,
+                    ..NONE
+                }
+            ),
             Some(Key::Char('\\'))
         );
-        assert_eq!(map_key(KEY_JIS_YEN, "¥", Modifiers { command: true, ..NONE }), None);
+        assert_eq!(
+            map_key(
+                KEY_JIS_YEN,
+                "¥",
+                Modifiers {
+                    command: true,
+                    ..NONE
+                }
+            ),
+            None
+        );
     }
 
     #[test]
     fn us_backslash_key_follows_the_yen_setting() {
         assert_eq!(map_key(KEY_ANSI_BACKSLASH, "\\", NONE), Some(Key::Yen));
-        assert_eq!(map_key(KEY_ANSI_BACKSLASH, "|", SHIFT), Some(Key::Char('|')));
         assert_eq!(
-            map_key(KEY_ANSI_BACKSLASH, "«", Modifiers { option: true, ..NONE }),
+            map_key(KEY_ANSI_BACKSLASH, "|", SHIFT),
+            Some(Key::Char('|'))
+        );
+        assert_eq!(
+            map_key(
+                KEY_ANSI_BACKSLASH,
+                "«",
+                Modifiers {
+                    option: true,
+                    ..NONE
+                }
+            ),
             Some(Key::Char('«'))
         );
         // JIS keyboards: the same key code types "]".
@@ -153,16 +195,31 @@ mod tests {
         // code, not `characters`, decides the mode.
         assert_eq!(map_key(KEY_J, "\u{0}", CTRL_SHIFT), Some(Key::ModeHiragana));
         assert_eq!(map_key(KEY_K, "\u{0}", CTRL_SHIFT), Some(Key::ModeKatakana));
-        assert_eq!(map_key(KEY_L, "\u{0}", CTRL_SHIFT), Some(Key::ModeFullWidthRoman));
+        assert_eq!(
+            map_key(KEY_L, "\u{0}", CTRL_SHIFT),
+            Some(Key::ModeFullWidthRoman)
+        );
         assert_eq!(map_key(KEY_SEMICOLON, "\u{0}", CTRL_SHIFT), Some(Key::Eisu));
-        assert_eq!(map_key(KEY_QUOTE, "\u{0}", CTRL_SHIFT), Some(Key::ModeHalfWidthKatakana));
+        assert_eq!(
+            map_key(KEY_QUOTE, "\u{0}", CTRL_SHIFT),
+            Some(Key::ModeHalfWidthKatakana)
+        );
     }
 
     #[test]
     fn other_ctrl_shift_combinations_pass_through() {
-        let ctrl = Modifiers { control: true, ..NONE };
-        let ctrl_shift_command = Modifiers { command: true, ..CTRL_SHIFT };
-        let ctrl_shift_option = Modifiers { option: true, ..CTRL_SHIFT };
+        let ctrl = Modifiers {
+            control: true,
+            ..NONE
+        };
+        let ctrl_shift_command = Modifiers {
+            command: true,
+            ..CTRL_SHIFT
+        };
+        let ctrl_shift_option = Modifiers {
+            option: true,
+            ..CTRL_SHIFT
+        };
         for key_code in [KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_QUOTE] {
             assert_eq!(map_key(key_code, "\u{0}", ctrl), None);
             assert_eq!(map_key(key_code, "\u{0}", ctrl_shift_command), None);
@@ -172,8 +229,28 @@ mod tests {
 
     #[test]
     fn shortcuts_and_function_keys_pass_through() {
-        assert_eq!(map_key(8, "c", Modifiers { command: true, ..NONE }), None);
-        assert_eq!(map_key(0, "a", Modifiers { control: true, ..NONE }), None);
+        assert_eq!(
+            map_key(
+                8,
+                "c",
+                Modifiers {
+                    command: true,
+                    ..NONE
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            map_key(
+                0,
+                "a",
+                Modifiers {
+                    control: true,
+                    ..NONE
+                }
+            ),
+            None
+        );
         assert_eq!(map_key(122, "\u{F704}", NONE), None); // F1
         assert_eq!(map_key(0, "", NONE), None);
     }

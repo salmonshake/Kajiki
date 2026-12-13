@@ -1,8 +1,8 @@
 //! Reusable compact bit-level primitives: bit reader/writer, rank/select bitvectors,
 //! Elias-Fano monotone sequence index, and canonical Huffman coding (zero `unsafe`).
 
-use std::collections::BinaryHeap;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use crate::error::{DictError, Result};
 
@@ -192,7 +192,6 @@ impl<'a> BitReader<'a> {
         self.avail -= n;
         v
     }
-
 }
 
 /// Returns the bit position (`0..64`) of the `k`-th (0-indexed) set bit in `word`.
@@ -296,11 +295,8 @@ pub(crate) fn encode_bitvec_stride(
     }
 
     let flags = u8::from(with_rank) | (u8::from(with_select1) << 1) | (u8::from(with_select0) << 2);
-    let cap = 12
-        + w * 8
-        + rank_blocks.len() * 4
-        + select1_samples.len() * 4
-        + select0_samples.len() * 4;
+    let cap =
+        12 + w * 8 + rank_blocks.len() * 4 + select1_samples.len() * 4 + select0_samples.len() * 4;
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&(bit_len as u32).to_le_bytes());
     out.extend_from_slice(&ones.to_le_bytes());
@@ -356,7 +352,10 @@ impl BitVecMeta {
         let w = bit_len.div_ceil(64);
         let words_off = start + 12;
         let rank_off = words_off
-            .checked_add(w.checked_mul(8).ok_or_else(|| format_err("bitvec overflow"))?)
+            .checked_add(
+                w.checked_mul(8)
+                    .ok_or_else(|| format_err("bitvec overflow"))?,
+            )
             .ok_or_else(|| format_err("bitvec overflow"))?;
         let rank_len = if has_rank { w.div_ceil(4) + 1 } else { 0 };
         let sel1_off = rank_off
@@ -481,7 +480,11 @@ impl BitVecMeta {
 pub(crate) fn encode_elias_fano_stride(values: &[u32], select_shift: u8) -> Vec<u8> {
     let count = values.len();
     let min_gap = if count >= 2 {
-        values.windows(2).map(|w| w[1].saturating_sub(w[0])).min().unwrap_or(0)
+        values
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .min()
+            .unwrap_or(0)
     } else {
         0
     };
@@ -498,7 +501,11 @@ pub(crate) fn encode_elias_fano_stride(values: &[u32], select_shift: u8) -> Vec<
         (63 - avg.leading_zeros()).min(31)
     };
     let mut lower = BitWriter::with_capacity_bytes((count * low_bits as usize).div_ceil(8) + 8);
-    let low_mask = if low_bits == 0 { 0 } else { (1u64 << low_bits) - 1 };
+    let low_mask = if low_bits == 0 {
+        0
+    } else {
+        (1u64 << low_bits) - 1
+    };
     let upper_bits_len = count + ((max_val >> low_bits) as usize) + 1;
     let mut upper_words = vec![0u64; upper_bits_len.div_ceil(64)];
 
@@ -510,7 +517,14 @@ pub(crate) fn encode_elias_fano_stride(values: &[u32], select_shift: u8) -> Vec<
         upper_words[pos >> 6] |= 1u64 << (pos & 63);
     }
     let (lower_bytes, _) = lower.finish();
-    let upper_bytes = encode_bitvec_stride(&upper_words, upper_bits_len, false, true, false, select_shift);
+    let upper_bytes = encode_bitvec_stride(
+        &upper_words,
+        upper_bits_len,
+        false,
+        true,
+        false,
+        select_shift,
+    );
 
     let mut out = Vec::with_capacity(16 + lower_bytes.len() + upper_bytes.len());
     out.extend_from_slice(&(count as u32).to_le_bytes());
@@ -676,7 +690,10 @@ pub(crate) fn build_huffman_lengths(freqs: &[u64], max_bits: usize) -> Vec<u8> {
             .then(b.0.cmp(&a.0))
             .then(a.1.cmp(&b.1))
     });
-    let mut clamped: Vec<usize> = active.iter().map(|&(_, s)| (lens[s] as usize).min(max_bits)).collect();
+    let mut clamped: Vec<usize> = active
+        .iter()
+        .map(|&(_, s)| (lens[s] as usize).min(max_bits))
+        .collect();
     let target = 1u64 << max_bits;
     let mut kraft: u64 = clamped.iter().map(|&l| 1u64 << (max_bits - l)).sum();
     // Over-subscribed (kraft > target): lengthen shortest-eligible symbols (from the right / least frequent).
@@ -918,8 +935,8 @@ impl HuffDecoder {
     #[cold]
     fn decode_long(&self, reader: &mut BitReader<'_>, peek: u64) -> u16 {
         // Reverse the bottom MAX_HUFF_BITS bits into MSB-first order.
-        let rev15 = ((peek as u32) & ((1u32 << MAX_HUFF_BITS) - 1)).reverse_bits()
-            >> (32 - MAX_HUFF_BITS);
+        let rev15 =
+            ((peek as u32) & ((1u32 << MAX_HUFF_BITS) - 1)).reverse_bits() >> (32 - MAX_HUFF_BITS);
         for bits in (HUFF_LUT_BITS + 1)..=MAX_HUFF_BITS {
             let c = rev15 >> (MAX_HUFF_BITS - bits);
             if c < self.max_code[bits] {
@@ -940,7 +957,14 @@ mod tests {
     #[test]
     fn bit_writer_reader_roundtrip() {
         let mut w = BitWriter::default();
-        let items = [(0u64, 1u32), (1, 1), (0x15, 5), (0x1ABCD, 17), (0xDEAD_BEEF, 32), (3, 2)];
+        let items = [
+            (0u64, 1u32),
+            (1, 1),
+            (0x15, 5),
+            (0x1ABCD, 17),
+            (0xDEAD_BEEF, 32),
+            (3, 2),
+        ];
         for &(v, n) in &items {
             w.push_bits(v, n);
         }
@@ -1015,7 +1039,11 @@ mod tests {
             b = c;
         }
         let enc = HuffEncoder::from_freqs(&freqs);
-        assert!(enc.lengths.iter().all(|&l| l >= 1 && (l as usize) <= MAX_HUFF_BITS));
+        assert!(
+            enc.lengths
+                .iter()
+                .all(|&l| l >= 1 && (l as usize) <= MAX_HUFF_BITS)
+        );
         let tbl = enc.encode_table();
         let (dec, end) = HuffDecoder::parse(&tbl, 0, tbl.len()).unwrap();
         assert_eq!(end, tbl.len());

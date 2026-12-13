@@ -414,13 +414,37 @@ mod tests {
 
     #[test]
     fn stemming_and_tags() {
-        assert_eq!(lex_pos_tag(PosClass::Particle, "助詞,格助詞,一般,*"), LEX_TAG_IGNORE);
-        assert_eq!(lex_pos_tag(PosClass::Symbol, "記号,一般,*,*"), LEX_TAG_IGNORE);
-        assert_eq!(lex_pos_tag(PosClass::Other, "BOS/EOS,*,*,*"), LEX_TAG_IGNORE);
-        assert_eq!(lex_pos_tag(PosClass::Verb, "動詞,自立,*,*,一段,連用形"), LEX_TAG_VERB);
-        assert_eq!(lex_pos_tag(PosClass::Adjective, "形容詞,自立,*,*,形容詞・アウオ段,基本形"), LEX_TAG_ADJ);
-        assert_eq!(lex_pos_tag(PosClass::Adverb, "副詞,一般,*,*,*,*"), LEX_TAG_ADV);
-        assert_eq!(lex_pos_tag(PosClass::Noun, "名詞,一般,*,*,*,*"), LEX_TAG_NOUN);
+        assert_eq!(
+            lex_pos_tag(PosClass::Particle, "助詞,格助詞,一般,*"),
+            LEX_TAG_IGNORE
+        );
+        assert_eq!(
+            lex_pos_tag(PosClass::Symbol, "記号,一般,*,*"),
+            LEX_TAG_IGNORE
+        );
+        assert_eq!(
+            lex_pos_tag(PosClass::Other, "BOS/EOS,*,*,*"),
+            LEX_TAG_IGNORE
+        );
+        assert_eq!(
+            lex_pos_tag(PosClass::Verb, "動詞,自立,*,*,一段,連用形"),
+            LEX_TAG_VERB
+        );
+        assert_eq!(
+            lex_pos_tag(
+                PosClass::Adjective,
+                "形容詞,自立,*,*,形容詞・アウオ段,基本形"
+            ),
+            LEX_TAG_ADJ
+        );
+        assert_eq!(
+            lex_pos_tag(PosClass::Adverb, "副詞,一般,*,*,*,*"),
+            LEX_TAG_ADV
+        );
+        assert_eq!(
+            lex_pos_tag(PosClass::Noun, "名詞,一般,*,*,*,*"),
+            LEX_TAG_NOUN
+        );
 
         assert_eq!(lex_stem(LEX_TAG_VERB, "降って"), "降");
         assert_eq!(lex_stem(LEX_TAG_VERB, "する"), "する");
@@ -464,7 +488,13 @@ mod tests {
         let empty = encode_lex_bigrams(&[], 16);
         let t_empty = LexBigramTable::parse(&empty, 0..empty.len()).unwrap();
         assert_eq!(t_empty.count(), 0);
-        assert_eq!(t_empty.get(&empty, lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降")), 0);
+        assert_eq!(
+            t_empty.get(
+                &empty,
+                lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降")
+            ),
+            0
+        );
 
         let h1 = lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降");
         let h2 = lex_pair_hash(LEX_TAG_NOUN, "写真", LEX_TAG_VERB, "撮");
@@ -500,9 +530,15 @@ mod tests {
         let tsv = "# comment\n\nN\t雨\tV\t降\t-480\nA\t熱\tN\tスープ\t-320\n";
         let entries = parse_lex_bigrams_tsv(tsv).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0, lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降"));
+        assert_eq!(
+            entries[0].0,
+            lex_pair_hash(LEX_TAG_NOUN, "雨", LEX_TAG_VERB, "降")
+        );
         assert_eq!(entries[0].1, -480);
-        assert_eq!(entries[1].0, lex_pair_hash(LEX_TAG_ADJ, "熱", LEX_TAG_NOUN, "スープ"));
+        assert_eq!(
+            entries[1].0,
+            lex_pair_hash(LEX_TAG_ADJ, "熱", LEX_TAG_NOUN, "スープ")
+        );
         assert_eq!(entries[1].1, -320);
     }
 

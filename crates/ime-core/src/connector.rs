@@ -8,8 +8,8 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use ime_dict::connection::ConnectionView;
 use ime_dict::Dictionary;
+use ime_dict::connection::ConnectionView;
 
 /// Mozc's default `particle_omission_transition_cost_bonus`.
 pub const PARTICLE_OMISSION_BONUS: i32 = 1000;
@@ -109,12 +109,7 @@ impl Connector {
     /// Exact lower bound of `self.cost(rid, lid)` over every `lid` for this row.
     /// Cached per `rid` because the connection matrix is immutable.
     #[inline]
-    pub(crate) fn row_min_with(
-        &self,
-        cv: &ConnectionView,
-        bytes: &[u8],
-        rid: u16,
-    ) -> i32 {
+    pub(crate) fn row_min_with(&self, cv: &ConnectionView, bytes: &[u8], rid: u16) -> i32 {
         if cv.is_non_negative() {
             return 0;
         }
@@ -142,7 +137,10 @@ impl Connector {
 pub(crate) fn is_content_noun_or_pronoun(name: &str) -> bool {
     let mut f = name.split(',');
     f.next() == Some("名詞")
-        && matches!(f.next(), Some("一般" | "固有名詞" | "副詞可能" | "サ変接続" | "代名詞"))
+        && matches!(
+            f.next(),
+            Some("一般" | "固有名詞" | "副詞可能" | "サ変接続" | "代名詞")
+        )
         && f.next().is_some()
 }
 
@@ -174,11 +172,21 @@ mod tests {
         assert!(is_content_noun_or_pronoun("名詞,サ変接続,*,*,*,*,*"));
         assert!(!is_content_noun_or_pronoun("名詞,数,*,*,*,*,*"));
         assert!(!is_content_noun_or_pronoun("名詞,接尾,助数詞,*,*,*,*"));
-        assert!(is_content_word_with_conjugation("動詞,自立,*,*,五段・カ行促音便,基本形,*"));
-        assert!(is_content_word_with_conjugation("動詞,自立,*,*,一段,連用形,*"));
-        assert!(is_content_word_with_conjugation("形容詞,自立,*,*,形容詞・イイ,基本形,*"));
-        assert!(!is_content_word_with_conjugation("動詞,自立,*,*,サ変・スル,基本形,*"));
-        assert!(!is_content_word_with_conjugation("動詞,非自立,*,*,五段・ラ行,基本形,*"));
+        assert!(is_content_word_with_conjugation(
+            "動詞,自立,*,*,五段・カ行促音便,基本形,*"
+        ));
+        assert!(is_content_word_with_conjugation(
+            "動詞,自立,*,*,一段,連用形,*"
+        ));
+        assert!(is_content_word_with_conjugation(
+            "形容詞,自立,*,*,形容詞・イイ,基本形,*"
+        ));
+        assert!(!is_content_word_with_conjugation(
+            "動詞,自立,*,*,サ変・スル,基本形,*"
+        ));
+        assert!(!is_content_word_with_conjugation(
+            "動詞,非自立,*,*,五段・ラ行,基本形,*"
+        ));
     }
 
     #[test]
@@ -192,8 +200,17 @@ mod tests {
         let off = Connector::new(&dict, 0);
         let raw = dict.connection_cost(noun, verb);
         assert_eq!(off.cost(&dict, noun, verb), raw);
-        assert_eq!(on.cost(&dict, noun, verb), (raw - PARTICLE_OMISSION_BONUS).max(0));
-        assert_eq!(on.cost(&dict, particle, verb), dict.connection_cost(particle, verb));
-        assert_eq!(on.cost(&dict, noun, particle), dict.connection_cost(noun, particle));
+        assert_eq!(
+            on.cost(&dict, noun, verb),
+            (raw - PARTICLE_OMISSION_BONUS).max(0)
+        );
+        assert_eq!(
+            on.cost(&dict, particle, verb),
+            dict.connection_cost(particle, verb)
+        );
+        assert_eq!(
+            on.cost(&dict, noun, particle),
+            dict.connection_cost(noun, particle)
+        );
     }
 }

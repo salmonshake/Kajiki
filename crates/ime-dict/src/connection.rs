@@ -701,7 +701,9 @@ impl ConnectionView {
         }
         let n = read_u32(bytes, range.start) as usize;
         if n > u16::MAX as usize {
-            return Err(format_err(format!("connection matrix size {n} exceeds 65535")));
+            return Err(format_err(format!(
+                "connection matrix size {n} exceeds 65535"
+            )));
         }
         let nz_count = read_u32(bytes, range.start + 4) as usize;
         let val_bytes_len = read_u32(bytes, range.start + 8) as usize;
@@ -711,7 +713,9 @@ impl ConnectionView {
         let flags = bytes[range.start + 18];
         let non_negative = (flags & FLAG_NON_NEGATIVE) != 0;
 
-        if (mode != MODE_PER_WORD && mode != MODE_FIXED) || code_bits > 16 || val_bytes_len < VAL_PAD
+        if (mode != MODE_PER_WORD && mode != MODE_FIXED)
+            || code_bits > 16
+            || val_bytes_len < VAL_PAD
         {
             return Err(format_err("connection invalid header parameters"));
         }
@@ -726,17 +730,24 @@ impl ConnectionView {
             bits_table[i + 1] = b;
             mask_table[i + 1] = if b == 0 { 0 } else { (1u32 << b) - 1 };
         }
-        let is_fast_lut = mode == MODE_PER_WORD && bits_table == FAST_BITS_TABLE && delta_count >= 8192;
+        let is_fast_lut =
+            mode == MODE_PER_WORD && bits_table == FAST_BITS_TABLE && delta_count >= 8192;
 
         let w = n.div_ceil(64);
         let sw = w.div_ceil(64);
 
         let col_perm_off = range.start + HEADER_BYTES;
         let defaults_off = col_perm_off
-            .checked_add(n.checked_mul(2).ok_or_else(|| format_err("conn overflow"))?)
+            .checked_add(
+                n.checked_mul(2)
+                    .ok_or_else(|| format_err("conn overflow"))?,
+            )
             .ok_or_else(|| format_err("conn overflow"))?;
         let delta_table_off = defaults_off
-            .checked_add(n.checked_mul(2).ok_or_else(|| format_err("conn overflow"))?)
+            .checked_add(
+                n.checked_mul(2)
+                    .ok_or_else(|| format_err("conn overflow"))?,
+            )
             .ok_or_else(|| format_err("conn overflow"))?;
         let summary_off = delta_table_off
             .checked_add(
@@ -798,7 +809,9 @@ impl ConnectionView {
             prev_val = val;
         }
         if prev_nz as usize != nz_count {
-            return Err(format_err("connection row_nz_start does not end at nz_count"));
+            return Err(format_err(
+                "connection row_nz_start does not end at nz_count",
+            ));
         }
         if mode == MODE_PER_WORD && prev_val as usize > val_bytes_len - VAL_PAD {
             return Err(format_err("connection row_val_start exceeds values"));
@@ -882,10 +895,9 @@ impl ConnectionView {
         let nz_entries = bytes[self.nz_entries_off..self.values_off]
             .as_chunks::<10>()
             .0;
-        let delta_table =
-            bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
-                .as_chunks::<2>()
-                .0;
+        let delta_table = bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
+            .as_chunks::<2>()
+            .0;
         let values = &bytes[self.values_off..self.end];
         Some(ConnectionFastSlices {
             defaults,
@@ -912,10 +924,9 @@ impl ConnectionView {
         let nz_entries = bytes[self.nz_entries_off + nz_s * 10..self.nz_entries_off + nz_e * 10]
             .as_chunks::<10>()
             .0;
-        let delta_table =
-            bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
-                .as_chunks::<2>()
-                .0;
+        let delta_table = bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
+            .as_chunks::<2>()
+            .0;
         let values = &bytes[self.values_off..self.end];
         Some(ConnectionRowFast {
             default_cost,
@@ -1004,8 +1015,7 @@ impl ConnectionView {
                         if byte_idx + 4 > self.val_bytes_len {
                             break;
                         }
-                        let code = ((read_u32(bytes, self.values_off + byte_idx)
-                            >> (bit_pos & 7))
+                        let code = ((read_u32(bytes, self.values_off + byte_idx) >> (bit_pos & 7))
                             & mask) as usize;
                         let delta = self.delta_for_code(bytes, code);
                         let cost = def_u16.wrapping_add(delta) as i16 as i32;
@@ -1066,10 +1076,9 @@ impl ConnectionView {
         let nz_entries = bytes[self.nz_entries_off + nz_s * 10..self.nz_entries_off + nz_e * 10]
             .as_chunks::<10>()
             .0;
-        let delta_table =
-            bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
-                .as_chunks::<2>()
-                .0;
+        let delta_table = bytes[self.delta_table_off..self.delta_table_off + self.delta_count * 2]
+            .as_chunks::<2>()
+            .0;
         let col_perm = bytes[self.col_perm_off..self.col_perm_off + self.size * 2]
             .as_chunks::<2>()
             .0;
@@ -1242,7 +1251,10 @@ mod tests {
             Err(DictError::Format(_))
         ));
         let view = ConnectionView::parse(&encoded, 0..encoded.len()).unwrap();
-        assert_eq!(view.cost(&encoded[..encoded.len() - 1], 0, 0), i16::MAX as i32);
+        assert_eq!(
+            view.cost(&encoded[..encoded.len() - 1], 0, 0),
+            i16::MAX as i32
+        );
     }
 
     #[test]
@@ -1305,16 +1317,9 @@ mod tests {
         check_row_min_matches_full_scan(&view, &encoded, n);
     }
 
-    fn check_row_min_matches_full_scan(
-        view: &ConnectionView,
-        bytes: &[u8],
-        n: usize,
-    ) {
+    fn check_row_min_matches_full_scan(view: &ConnectionView, bytes: &[u8], n: usize) {
         for r in 0..n as u16 {
-            let expected = (0..n as u16)
-                .map(|l| view.cost(bytes, r, l))
-                .min()
-                .unwrap();
+            let expected = (0..n as u16).map(|l| view.cost(bytes, r, l)).min().unwrap();
             assert_eq!(view.row_min_cost(bytes, r), expected, "row {r}");
         }
     }

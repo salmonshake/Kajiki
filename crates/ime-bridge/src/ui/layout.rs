@@ -130,16 +130,26 @@ impl Metrics {
 
     /// Width a row needs, from its measured text and annotation widths.
     pub fn row_width(self, text_width: f64, annotation_width: Option<f64>) -> f64 {
-        let annotation = annotation_width.map_or(0.0, |w| ANNOTATION_GAP + w.min(self.annotation_max_width));
+        let annotation =
+            annotation_width.map_or(0.0, |w| ANNOTATION_GAP + w.min(self.annotation_max_width));
         PADDING * 2.0 + ROW_PADDING_X * 2.0 + self.index_width + INDEX_GAP + text_width + annotation
     }
 
     /// Candidate panel size for a page of `rows` (each the `row_width` of an item).
     pub fn candidate_size(self, row_widths: &[f64], footer: bool) -> (f64, f64) {
         let widest = row_widths.iter().copied().fold(0.0, f64::max);
-        let width = widest.clamp(self.candidate_min_width, self.candidate_max_width).ceil();
-        let footer = if footer { self.footer_height + PADDING } else { 0.0 };
-        (width, PADDING * 2.0 + row_widths.len() as f64 * self.row_height + footer)
+        let width = widest
+            .clamp(self.candidate_min_width, self.candidate_max_width)
+            .ceil();
+        let footer = if footer {
+            self.footer_height + PADDING
+        } else {
+            0.0
+        };
+        (
+            width,
+            PADDING * 2.0 + row_widths.len() as f64 * self.row_height + footer,
+        )
     }
 
     /// Width a grid cell needs, from its measured text and annotation widths.
@@ -154,23 +164,38 @@ impl Metrics {
     /// of an item).
     pub fn grid_layout(self, cell_widths: &[f64], footer: bool) -> GridGeometry {
         if cell_widths.is_empty() {
-            return GridGeometry { cols: 0, rows: 0, cell_width: 0.0, width: 0.0, height: 0.0 };
+            return GridGeometry {
+                cols: 0,
+                rows: 0,
+                cell_width: 0.0,
+                width: 0.0,
+                height: 0.0,
+            };
         }
         let cols = cell_widths.len().min(GRID_COLS);
         let rows = cell_widths.len().div_ceil(GRID_COLS);
         let widest = cell_widths.iter().copied().fold(0.0, f64::max);
-        let mut cell_width = widest.clamp(self.grid_cell_min_width, self.grid_cell_max_width).ceil();
-        let raw_width =
-            PADDING * 2.0 + cols as f64 * cell_width + (cols.saturating_sub(1) as f64) * GRID_COL_GAP;
-        let width = if footer { raw_width.max(self.candidate_min_width) } else { raw_width };
+        let mut cell_width = widest
+            .clamp(self.grid_cell_min_width, self.grid_cell_max_width)
+            .ceil();
+        let raw_width = PADDING * 2.0
+            + cols as f64 * cell_width
+            + (cols.saturating_sub(1) as f64) * GRID_COL_GAP;
+        let width = if footer {
+            raw_width.max(self.candidate_min_width)
+        } else {
+            raw_width
+        };
         if width > raw_width {
-            cell_width = ((width
-                - PADDING * 2.0
-                - (cols.saturating_sub(1) as f64) * GRID_COL_GAP)
+            cell_width = ((width - PADDING * 2.0 - (cols.saturating_sub(1) as f64) * GRID_COL_GAP)
                 / cols as f64)
                 .floor();
         }
-        let footer_h = if footer { self.footer_height + PADDING } else { 0.0 };
+        let footer_h = if footer {
+            self.footer_height + PADDING
+        } else {
+            0.0
+        };
         GridGeometry {
             cols,
             rows,
@@ -181,7 +206,13 @@ impl Metrics {
     }
 
     /// The grid cell under (`x`, `y`) (view coordinates, from the top), if any.
-    pub fn grid_cell_at(self, x: f64, y: f64, geom: GridGeometry, page_len: usize) -> Option<usize> {
+    pub fn grid_cell_at(
+        self,
+        x: f64,
+        y: f64,
+        geom: GridGeometry,
+        page_len: usize,
+    ) -> Option<usize> {
         if geom.cols == 0 || x < PADDING || y < PADDING {
             return None;
         }
@@ -202,8 +233,16 @@ impl Metrics {
     /// Prediction panel size. Rows have no index column.
     pub fn prediction_size(self, row_widths: &[f64]) -> (f64, f64) {
         let widest = row_widths.iter().copied().fold(0.0, f64::max) - self.index_width - INDEX_GAP;
-        let width = widest.clamp(self.prediction_min_width, self.prediction_max_width).ceil();
-        (width, PADDING * 2.0 + self.header_height + HEADER_GAP + row_widths.len() as f64 * self.row_height)
+        let width = widest
+            .clamp(self.prediction_min_width, self.prediction_max_width)
+            .ceil();
+        (
+            width,
+            PADDING * 2.0
+                + self.header_height
+                + HEADER_GAP
+                + row_widths.len() as f64 * self.row_height,
+        )
     }
 
     /// The prediction row under `y` (view y, from the top), if any: rows start
@@ -346,11 +385,19 @@ pub fn page(total: usize, selected: usize) -> Page {
 
 pub fn page_with_size(total: usize, selected: usize, page_size: usize) -> Page {
     if total == 0 || page_size == 0 {
-        return Page { first: 0, len: 0, selected_row: 0 };
+        return Page {
+            first: 0,
+            len: 0,
+            selected_row: 0,
+        };
     }
     let selected = selected.min(total - 1);
     let first = selected / page_size * page_size;
-    Page { first, len: (total - first).min(page_size), selected_row: selected - first }
+    Page {
+        first,
+        len: (total - first).min(page_size),
+        selected_row: selected - first,
+    }
 }
 
 pub fn page_for(layout: ime_core::CandidateLayout, total: usize, selected: usize) -> Page {
@@ -388,7 +435,12 @@ pub struct Rect {
 
 impl Rect {
     pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Rect { x, y, width, height }
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     fn max_x(&self) -> f64 {
@@ -437,7 +489,11 @@ pub fn place(anchor: Rect, width: f64, height: f64, visible: Rect) -> (f64, f64)
         below
     } else {
         let above = anchor.max_y() + ANCHOR_GAP;
-        if above + height <= visible.max_y() { above } else { visible.y.max(below) }
+        if above + height <= visible.max_y() {
+            above
+        } else {
+            visible.y.max(below)
+        }
     };
     let mut x = anchor.x;
     if x + width > visible.max_x() - EDGE_MARGIN {
@@ -455,11 +511,46 @@ mod tests {
 
     #[test]
     fn pages_hold_nine() {
-        assert_eq!(page(27, 0), Page { first: 0, len: 9, selected_row: 0 });
-        assert_eq!(page(27, 10), Page { first: 9, len: 9, selected_row: 1 });
-        assert_eq!(page(12, 11), Page { first: 9, len: 3, selected_row: 2 });
-        assert_eq!(page(3, 7), Page { first: 0, len: 3, selected_row: 2 });
-        assert_eq!(page(0, 0), Page { first: 0, len: 0, selected_row: 0 });
+        assert_eq!(
+            page(27, 0),
+            Page {
+                first: 0,
+                len: 9,
+                selected_row: 0
+            }
+        );
+        assert_eq!(
+            page(27, 10),
+            Page {
+                first: 9,
+                len: 9,
+                selected_row: 1
+            }
+        );
+        assert_eq!(
+            page(12, 11),
+            Page {
+                first: 9,
+                len: 3,
+                selected_row: 2
+            }
+        );
+        assert_eq!(
+            page(3, 7),
+            Page {
+                first: 0,
+                len: 3,
+                selected_row: 2
+            }
+        );
+        assert_eq!(
+            page(0, 0),
+            Page {
+                first: 0,
+                len: 0,
+                selected_row: 0
+            }
+        );
         assert!(show_footer(10) && !show_footer(9));
         assert_eq!(position_label(27, 2), "3/27");
     }
@@ -467,13 +558,62 @@ mod tests {
     #[test]
     fn grid_pages_hold_thirty_six() {
         use ime_core::CandidateLayout;
-        assert_eq!(page_for(CandidateLayout::Grid, 0, 0), Page { first: 0, len: 0, selected_row: 0 });
-        assert_eq!(page_for(CandidateLayout::Grid, 1, 0), Page { first: 0, len: 1, selected_row: 0 });
-        assert_eq!(page_for(CandidateLayout::Grid, 36, 35), Page { first: 0, len: 36, selected_row: 35 });
-        assert_eq!(page_for(CandidateLayout::Grid, 37, 0), Page { first: 0, len: 36, selected_row: 0 });
-        assert_eq!(page_for(CandidateLayout::Grid, 37, 36), Page { first: 36, len: 1, selected_row: 0 });
-        assert_eq!(page_for(CandidateLayout::Grid, 75, 74), Page { first: 72, len: 3, selected_row: 2 });
-        assert_eq!(page_for(CandidateLayout::Grid, 75, 40), Page { first: 36, len: 36, selected_row: 4 });
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 0, 0),
+            Page {
+                first: 0,
+                len: 0,
+                selected_row: 0
+            }
+        );
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 1, 0),
+            Page {
+                first: 0,
+                len: 1,
+                selected_row: 0
+            }
+        );
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 36, 35),
+            Page {
+                first: 0,
+                len: 36,
+                selected_row: 35
+            }
+        );
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 37, 0),
+            Page {
+                first: 0,
+                len: 36,
+                selected_row: 0
+            }
+        );
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 37, 36),
+            Page {
+                first: 36,
+                len: 1,
+                selected_row: 0
+            }
+        );
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 75, 74),
+            Page {
+                first: 72,
+                len: 3,
+                selected_row: 2
+            }
+        );
+        assert_eq!(
+            page_for(CandidateLayout::Grid, 75, 40),
+            Page {
+                first: 36,
+                len: 36,
+                selected_row: 4
+            }
+        );
     }
 
     #[test]
@@ -483,10 +623,22 @@ mod tests {
         assert!(show_footer_for(CandidateLayout::Grid, 37));
         assert!(!show_footer_for(CandidateLayout::List, 9));
         assert!(show_footer_for(CandidateLayout::List, 10));
-        assert_eq!(footer_hint_for(CandidateLayout::List, Locale::Ja), footer_hint(Locale::Ja));
-        assert_eq!(footer_hint_for(CandidateLayout::List, Locale::En), footer_hint(Locale::En));
-        assert_eq!(footer_hint_for(CandidateLayout::Grid, Locale::Ja), "Esc 閉じる · Space 次へ");
-        assert_eq!(footer_hint_for(CandidateLayout::Grid, Locale::En), "Esc Close · Space Next");
+        assert_eq!(
+            footer_hint_for(CandidateLayout::List, Locale::Ja),
+            footer_hint(Locale::Ja)
+        );
+        assert_eq!(
+            footer_hint_for(CandidateLayout::List, Locale::En),
+            footer_hint(Locale::En)
+        );
+        assert_eq!(
+            footer_hint_for(CandidateLayout::Grid, Locale::Ja),
+            "Esc 閉じる · Space 次へ"
+        );
+        assert_eq!(
+            footer_hint_for(CandidateLayout::Grid, Locale::En),
+            "Esc Close · Space Next"
+        );
     }
 
     #[test]
@@ -513,8 +665,14 @@ mod tests {
         let m = Metrics::for_size(CandidateFontSize::Medium);
         let narrow = m.row_width(28.0, None);
         let rows = |n: f64| PADDING * 2.0 + n * ROW_HEIGHT;
-        assert_eq!(m.candidate_size(&[narrow, narrow, narrow], false), (CANDIDATE_MIN_WIDTH, rows(3.0)));
-        assert_eq!(m.candidate_size(&[narrow; 9], true), (CANDIDATE_MIN_WIDTH, rows(9.0) + FOOTER_HEIGHT + PADDING));
+        assert_eq!(
+            m.candidate_size(&[narrow, narrow, narrow], false),
+            (CANDIDATE_MIN_WIDTH, rows(3.0))
+        );
+        assert_eq!(
+            m.candidate_size(&[narrow; 9], true),
+            (CANDIDATE_MIN_WIDTH, rows(9.0) + FOOTER_HEIGHT + PADDING)
+        );
         let wide = m.row_width(600.0, Some(200.0));
         assert_eq!(m.candidate_size(&[wide], false).0, CANDIDATE_MAX_WIDTH);
         // Annotations count at most ANNOTATION_MAX_WIDTH.
@@ -533,7 +691,10 @@ mod tests {
         let m = Metrics::for_size(CandidateFontSize::Medium);
         let base = GRID_CELL_PADDING_X * 2.0 + 50.0;
         assert_eq!(m.grid_cell_width(50.0, None), base);
-        assert_eq!(m.grid_cell_width(50.0, Some(10.0)), base + ANNOTATION_GAP / 2.0 + 10.0);
+        assert_eq!(
+            m.grid_cell_width(50.0, Some(10.0)),
+            base + ANNOTATION_GAP / 2.0 + 10.0
+        );
         // Annotations count at most the grid annotation limit.
         assert_eq!(
             m.grid_cell_width(50.0, Some(500.0)),
@@ -546,7 +707,13 @@ mod tests {
         let m = Metrics::for_size(CandidateFontSize::Medium);
         assert_eq!(
             m.grid_layout(&[], false),
-            GridGeometry { cols: 0, rows: 0, cell_width: 0.0, width: 0.0, height: 0.0 }
+            GridGeometry {
+                cols: 0,
+                rows: 0,
+                cell_width: 0.0,
+                width: 0.0,
+                height: 0.0
+            }
         );
         let cell = 140.0;
         let one = m.grid_layout(&[cell], false);
@@ -594,7 +761,10 @@ mod tests {
         assert_eq!(one.width, m.candidate_min_width);
         // The single cell is widened to fill the panel.
         assert_eq!(one.cell_width, m.candidate_min_width - PADDING * 2.0);
-        assert_eq!(one.height, PADDING * 2.0 + ROW_HEIGHT + m.footer_height + PADDING);
+        assert_eq!(
+            one.height,
+            PADDING * 2.0 + ROW_HEIGHT + m.footer_height + PADDING
+        );
     }
 
     #[test]
@@ -633,23 +803,26 @@ mod tests {
         assert_eq!(m.grid_cell_min_width, 124.0);
         assert_eq!(m.grid_cell_max_width, 192.0);
         assert_eq!(m.grid_annotation_max_width, 68.0);
-        assert_eq!(m, Metrics {
-            font_text: FONT_TEXT,
-            font_index: FONT_INDEX,
-            font_small: FONT_SMALL,
-            row_height: ROW_HEIGHT,
-            index_width: INDEX_WIDTH,
-            footer_height: FOOTER_HEIGHT,
-            header_height: HEADER_HEIGHT,
-            candidate_min_width: CANDIDATE_MIN_WIDTH,
-            candidate_max_width: CANDIDATE_MAX_WIDTH,
-            prediction_min_width: PREDICTION_MIN_WIDTH,
-            prediction_max_width: PREDICTION_MAX_WIDTH,
-            annotation_max_width: ANNOTATION_MAX_WIDTH,
-            grid_cell_min_width: 124.0,
-            grid_cell_max_width: 192.0,
-            grid_annotation_max_width: 68.0,
-        });
+        assert_eq!(
+            m,
+            Metrics {
+                font_text: FONT_TEXT,
+                font_index: FONT_INDEX,
+                font_small: FONT_SMALL,
+                row_height: ROW_HEIGHT,
+                index_width: INDEX_WIDTH,
+                footer_height: FOOTER_HEIGHT,
+                header_height: HEADER_HEIGHT,
+                candidate_min_width: CANDIDATE_MIN_WIDTH,
+                candidate_max_width: CANDIDATE_MAX_WIDTH,
+                prediction_min_width: PREDICTION_MIN_WIDTH,
+                prediction_max_width: PREDICTION_MAX_WIDTH,
+                annotation_max_width: ANNOTATION_MAX_WIDTH,
+                grid_cell_min_width: 124.0,
+                grid_cell_max_width: 192.0,
+                grid_annotation_max_width: 68.0,
+            }
+        );
     }
 
     #[test]
@@ -678,13 +851,19 @@ mod tests {
         let mut prev = small.candidate_size(&widths, true);
         for m in [medium, large] {
             let size = m.candidate_size(&widths, true);
-            assert!(size.0 > prev.0 && size.1 > prev.1, "{size:?} is not larger than {prev:?}");
+            assert!(
+                size.0 > prev.0 && size.1 > prev.1,
+                "{size:?} is not larger than {prev:?}"
+            );
             prev = size;
         }
         let mut prev = small.prediction_size(&widths);
         for m in [medium, large] {
             let size = m.prediction_size(&widths);
-            assert!(size.0 > prev.0 && size.1 > prev.1, "{size:?} is not larger than {prev:?}");
+            assert!(
+                size.0 > prev.0 && size.1 > prev.1,
+                "{size:?} is not larger than {prev:?}"
+            );
             prev = size;
         }
     }
@@ -693,7 +872,10 @@ mod tests {
         // A 1800x1169 primary screen with a 2560x1440 one above it (AppKit
         // coordinates), as on the machine this was tested on.
         [
-            Screen { frame: Rect::new(0.0, 0.0, 1800.0, 1169.0), visible: Rect::new(0.0, 0.0, 1800.0, 1130.0) },
+            Screen {
+                frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+                visible: Rect::new(0.0, 0.0, 1800.0, 1130.0),
+            },
             Screen {
                 frame: Rect::new(-273.0, 1169.0, 2560.0, 1440.0),
                 visible: Rect::new(-273.0, 1169.0, 2560.0, 1440.0),
@@ -704,9 +886,18 @@ mod tests {
     #[test]
     fn picks_the_caret_screen() {
         let s = screens();
-        assert_eq!(screen_for(&s, Rect::new(651.0, 1222.0, 1.0, 18.0)), Some(s[1].visible));
-        assert_eq!(screen_for(&s, Rect::new(100.0, 500.0, 1.0, 18.0)), Some(s[0].visible));
-        assert_eq!(screen_for(&s, Rect::new(1900.0, 300.0, 1.0, 18.0)), Some(s[0].visible));
+        assert_eq!(
+            screen_for(&s, Rect::new(651.0, 1222.0, 1.0, 18.0)),
+            Some(s[1].visible)
+        );
+        assert_eq!(
+            screen_for(&s, Rect::new(100.0, 500.0, 1.0, 18.0)),
+            Some(s[0].visible)
+        );
+        assert_eq!(
+            screen_for(&s, Rect::new(1900.0, 300.0, 1.0, 18.0)),
+            Some(s[0].visible)
+        );
         assert_eq!(screen_for(&[], Rect::new(0.0, 0.0, 1.0, 1.0)), None);
     }
 
@@ -715,14 +906,20 @@ mod tests {
         let s = screens();
         // Mid-screen: below the caret.
         let caret = Rect::new(300.0, 600.0, 1.0, 18.0);
-        assert_eq!(place(caret, 220.0, 100.0, s[0].visible), (300.0, 600.0 - ANCHOR_GAP - 100.0));
+        assert_eq!(
+            place(caret, 220.0, 100.0, s[0].visible),
+            (300.0, 600.0 - ANCHOR_GAP - 100.0)
+        );
         // Near the bottom of the upper screen: above, not on the lower screen.
         let low = Rect::new(651.0, 1180.0, 1.0, 18.0);
         let (_, y) = place(low, 220.0, 100.0, s[1].visible);
         assert_eq!(y, 1180.0 + 18.0 + 4.0);
         // Right edge: shifted left, 8 pt inside.
         let right = Rect::new(1750.0, 600.0, 1.0, 18.0);
-        assert_eq!(place(right, 220.0, 100.0, s[0].visible).0, 1800.0 - 8.0 - 220.0);
+        assert_eq!(
+            place(right, 220.0, 100.0, s[0].visible).0,
+            1800.0 - 8.0 - 220.0
+        );
         // Left edge: clamped 8 pt inside.
         let left = Rect::new(2.0, 600.0, 1.0, 18.0);
         assert_eq!(place(left, 220.0, 100.0, s[0].visible).0, 8.0);
@@ -733,8 +930,14 @@ mod tests {
         let m = Metrics::for_size(CandidateFontSize::Medium);
         assert_eq!(m.candidate_row_at(PADDING - 1.0, 3), None);
         assert_eq!(m.candidate_row_at(PADDING + 1.0, 3), Some(0));
-        assert_eq!(m.candidate_row_at(PADDING + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
-        assert_eq!(m.candidate_row_at(PADDING + ROW_HEIGHT * 3.0 + 1.0, 3), None);
+        assert_eq!(
+            m.candidate_row_at(PADDING + ROW_HEIGHT * 2.0 + 1.0, 3),
+            Some(2)
+        );
+        assert_eq!(
+            m.candidate_row_at(PADDING + ROW_HEIGHT * 3.0 + 1.0, 3),
+            None
+        );
     }
 
     #[test]
@@ -743,7 +946,10 @@ mod tests {
         let first = PADDING + HEADER_HEIGHT + HEADER_GAP;
         assert_eq!(m.prediction_row_at(PADDING + 1.0, 3), None);
         assert_eq!(m.prediction_row_at(first + 1.0, 3), Some(0));
-        assert_eq!(m.prediction_row_at(first + ROW_HEIGHT * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(
+            m.prediction_row_at(first + ROW_HEIGHT * 2.0 + 1.0, 3),
+            Some(2)
+        );
         assert_eq!(m.prediction_row_at(first + ROW_HEIGHT * 3.0 + 1.0, 3), None);
     }
 
@@ -754,7 +960,10 @@ mod tests {
         assert_eq!(small.candidate_row_at(PADDING, 3), Some(0));
         assert_eq!(small.candidate_row_at(PADDING + 28.0 - 0.1, 3), Some(0));
         assert_eq!(small.candidate_row_at(PADDING + 28.0, 3), Some(1));
-        assert_eq!(small.candidate_row_at(PADDING + 28.0 * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(
+            small.candidate_row_at(PADDING + 28.0 * 2.0 + 1.0, 3),
+            Some(2)
+        );
         assert_eq!(small.candidate_row_at(PADDING + 28.0 * 3.0, 3), None);
 
         let large = Metrics::for_size(CandidateFontSize::Large);
@@ -762,41 +971,76 @@ mod tests {
         assert_eq!(large.candidate_row_at(PADDING, 3), Some(0));
         assert_eq!(large.candidate_row_at(PADDING + 38.0 - 0.1, 3), Some(0));
         assert_eq!(large.candidate_row_at(PADDING + 38.0, 3), Some(1));
-        assert_eq!(large.candidate_row_at(PADDING + 38.0 * 2.0 + 1.0, 3), Some(2));
+        assert_eq!(
+            large.candidate_row_at(PADDING + 38.0 * 2.0 + 1.0, 3),
+            Some(2)
+        );
         assert_eq!(large.candidate_row_at(PADDING + 38.0 * 3.0, 3), None);
     }
 
     #[test]
     fn hit_tests_grid_cells() {
         let m = Metrics::for_size(CandidateFontSize::Medium);
-        let geom = GridGeometry { cols: 4, rows: 2, cell_width: 100.0, width: 0.0, height: 0.0 };
+        let geom = GridGeometry {
+            cols: 4,
+            rows: 2,
+            cell_width: 100.0,
+            width: 0.0,
+            height: 0.0,
+        };
         let stride = geom.cell_width + GRID_COL_GAP;
         let row_y = |row: usize| PADDING + row as f64 * m.row_height + 1.0;
         for row in 0..2 {
             for col in 0..4 {
                 let x = PADDING + col as f64 * stride + 10.0;
-                assert_eq!(m.grid_cell_at(x, row_y(row), geom, 8), Some(row * GRID_COLS + col));
+                assert_eq!(
+                    m.grid_cell_at(x, row_y(row), geom, 8),
+                    Some(row * GRID_COLS + col)
+                );
             }
         }
         // A partial last row leaves trailing cells empty.
-        assert_eq!(m.grid_cell_at(PADDING + stride + 10.0, row_y(1), geom, 6), Some(5));
-        assert_eq!(m.grid_cell_at(PADDING + 2.0 * stride + 10.0, row_y(1), geom, 6), None);
+        assert_eq!(
+            m.grid_cell_at(PADDING + stride + 10.0, row_y(1), geom, 6),
+            Some(5)
+        );
+        assert_eq!(
+            m.grid_cell_at(PADDING + 2.0 * stride + 10.0, row_y(1), geom, 6),
+            None
+        );
         // The gap between columns.
         assert_eq!(
-            m.grid_cell_at(PADDING + geom.cell_width + GRID_COL_GAP / 2.0, row_y(0), geom, 8),
+            m.grid_cell_at(
+                PADDING + geom.cell_width + GRID_COL_GAP / 2.0,
+                row_y(0),
+                geom,
+                8
+            ),
             None
         );
         // Outside the panel and its rows.
         assert_eq!(m.grid_cell_at(PADDING - 1.0, row_y(0), geom, 8), None);
         assert_eq!(m.grid_cell_at(PADDING + 10.0, PADDING - 1.0, geom, 8), None);
-        assert_eq!(m.grid_cell_at(PADDING + 4.0 * stride + 1.0, row_y(0), geom, 8), None);
-        assert_eq!(m.grid_cell_at(PADDING + 10.0, PADDING + 2.0 * m.row_height, geom, 8), None);
+        assert_eq!(
+            m.grid_cell_at(PADDING + 4.0 * stride + 1.0, row_y(0), geom, 8),
+            None
+        );
+        assert_eq!(
+            m.grid_cell_at(PADDING + 10.0, PADDING + 2.0 * m.row_height, geom, 8),
+            None
+        );
         // An empty page has no cells.
         assert_eq!(
             m.grid_cell_at(
                 PADDING + 10.0,
                 PADDING + 10.0,
-                GridGeometry { cols: 0, rows: 0, cell_width: 0.0, width: 0.0, height: 0.0 },
+                GridGeometry {
+                    cols: 0,
+                    rows: 0,
+                    cell_width: 0.0,
+                    width: 0.0,
+                    height: 0.0
+                },
                 8
             ),
             None

@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 
 use crate::connector::Connector;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
-use crate::viterbi::{ConnCost, FastConn, Span, ViterbiScratch, INF};
+use crate::viterbi::{ConnCost, FastConn, INF, Span, ViterbiScratch};
 
 /// Extra cost margin (on top of the Pass-1 best total) for keeping a node in the
 /// Pass-2 subgraph.
@@ -231,7 +231,10 @@ impl LexSearchScratch {
         lex_tags: &[u8],
         surf_cache: &mut NodeSurfCache,
     ) {
-        let lex_tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+        let lex_tag = lex_tags
+            .get(node.lid as usize)
+            .copied()
+            .unwrap_or(LEX_TAG_IGNORE);
         let mut stem_id = 0u16;
         if lex_tag != LEX_TAG_IGNORE {
             let surf = surf_cache.get_or_decode(dict, lattice, reading, node_idx, node);
@@ -330,7 +333,8 @@ impl LexSearchScratch {
                     if sat_add(fwd, bwd) > threshold {
                         continue;
                     }
-                    let key = (u64::from(u.end) << 32) | (u64::from(u.lid) << 16) | u64::from(u.rid);
+                    let key =
+                        (u64::from(u.end) << 32) | (u64::from(u.lid) << 16) | u64::from(u.rid);
                     let g = if let Some(&g) = self.tmp_group_map.get(&key) {
                         g
                     } else {
@@ -461,33 +465,35 @@ impl LexSearchScratch {
                         continue;
                     }
 
-                    let (next_prev, next_non_adv, lex_delta) =
-                        if v.lex_tag == LEX_TAG_IGNORE {
-                            (st.prev_stem, st.prev_non_adv, 0)
+                    let (next_prev, next_non_adv, lex_delta) = if v.lex_tag == LEX_TAG_IGNORE {
+                        (st.prev_stem, st.prev_non_adv, 0)
+                    } else {
+                        let d1 = if st.prev_stem != 0 {
+                            self.lookup_pair(st.prev_stem, v.stem_id, scorer)
                         } else {
-                            let d1 = if st.prev_stem != 0 {
-                                self.lookup_pair(st.prev_stem, v.stem_id, scorer)
-                            } else {
-                                0
-                            };
-                            let prev_is_adv = st.prev_stem != 0
-                                && self.local_stems[(st.prev_stem - 1) as usize].tag == LEX_TAG_ADV;
-                            let d2 = if prev_is_adv && st.prev_non_adv != 0 {
-                                self.lookup_pair(st.prev_non_adv, v.stem_id, scorer)
-                            } else {
-                                0
-                            };
-                            let lex_delta = d1.saturating_add(d2);
-                            let (np, nna) = if v_is_adv {
-                                let next_prev = v.stem_id;
-                                let next_non_adv =
-                                    if prev_is_adv { st.prev_non_adv } else { st.prev_stem };
-                                (next_prev, next_non_adv)
-                            } else {
-                                (v.stem_id, 0)
-                            };
-                            (np, nna, lex_delta)
+                            0
                         };
+                        let prev_is_adv = st.prev_stem != 0
+                            && self.local_stems[(st.prev_stem - 1) as usize].tag == LEX_TAG_ADV;
+                        let d2 = if prev_is_adv && st.prev_non_adv != 0 {
+                            self.lookup_pair(st.prev_non_adv, v.stem_id, scorer)
+                        } else {
+                            0
+                        };
+                        let lex_delta = d1.saturating_add(d2);
+                        let (np, nna) = if v_is_adv {
+                            let next_prev = v.stem_id;
+                            let next_non_adv = if prev_is_adv {
+                                st.prev_non_adv
+                            } else {
+                                st.prev_stem
+                            };
+                            (next_prev, next_non_adv)
+                        } else {
+                            (v.stem_id, 0)
+                        };
+                        (np, nna, lex_delta)
+                    };
 
                     let edge_cost = c_conn
                         .saturating_add(v.wcost)
@@ -658,7 +664,10 @@ pub(crate) fn extract_segment_contexts(
     let mut words: Vec<Cw> = Vec::new();
     for (ord, &idx) in best_nodes.iter().enumerate() {
         let node = lattice.node(idx);
-        let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+        let tag = lex_tags
+            .get(node.lid as usize)
+            .copied()
+            .unwrap_or(LEX_TAG_IGNORE);
         if tag == LEX_TAG_IGNORE {
             continue;
         }
@@ -876,7 +885,10 @@ where
     // Segment content words, in order.
     for &idx in seg_nodes {
         let node = lattice.node(idx);
-        let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+        let tag = lex_tags
+            .get(node.lid as usize)
+            .copied()
+            .unwrap_or(LEX_TAG_IGNORE);
         if tag == LEX_TAG_IGNORE {
             continue;
         }
@@ -889,13 +901,7 @@ where
     if ctx.right_count >= 1
         && let Some(ref s) = ctx.right[0]
     {
-        step(
-            s.tag,
-            &s.stem,
-            Some(s.prefix_hash),
-            2,
-            ctx.right_count == 2,
-        );
+        step(s.tag, &s.stem, Some(s.prefix_hash), 2, ctx.right_count == 2);
     }
     if ctx.right_count == 2
         && let Some(ref s) = ctx.right[1]
@@ -953,7 +959,10 @@ pub(crate) fn segment_lex_bonus_cached(
     let mut only_idx = None;
     for &idx in seg_nodes {
         let node = lattice.node(idx);
-        let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+        let tag = lex_tags
+            .get(node.lid as usize)
+            .copied()
+            .unwrap_or(LEX_TAG_IGNORE);
         if tag == LEX_TAG_IGNORE {
             continue;
         }
@@ -1079,7 +1088,8 @@ impl LexTrainWorkspace {
             right_lid: 0,
         };
 
-        self.viterbi.compute_forward(&self.lattice, whole, &mut conn);
+        self.viterbi
+            .compute_forward(&self.lattice, whole, &mut conn);
         let best_p1 =
             self.viterbi
                 .compute_backward_pruned(&self.lattice, whole, &mut conn, PRUNE_MARGIN)?;
@@ -1105,9 +1115,9 @@ impl LexTrainWorkspace {
         }
         if total_cost.is_none() {
             self.viterbi.init_astar(&self.lattice, whole, &mut conn);
-            total_cost =
-                self.viterbi
-                    .next_path_into(&self.lattice, whole, &mut conn, &mut nodes);
+            total_cost = self
+                .viterbi
+                .next_path_into(&self.lattice, whole, &mut conn, &mut nodes);
         }
         let total_cost = total_cost?;
 
@@ -1284,26 +1294,32 @@ impl LexTrainWorkspace {
 
     /// Lex bigram total (2-gram + adverb skip) over a decoded path, matching
     /// Pass 2 exactly.
-    pub fn path_lex_bonus<S: LexScorer>(&self, nodes: &[DecodedNode], lex_tags: &[u8], scorer: &S) -> i32 {
+    pub fn path_lex_bonus<S: LexScorer>(
+        &self,
+        nodes: &[DecodedNode],
+        lex_tags: &[u8],
+        scorer: &S,
+    ) -> i32 {
         let mut total = 0i32;
         let mut prev: Option<(u8, &str)> = None;
         let mut prev_non_adv: Option<(u8, &str)> = None;
         for node in nodes {
-            let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+            let tag = lex_tags
+                .get(node.lid as usize)
+                .copied()
+                .unwrap_or(LEX_TAG_IGNORE);
             if tag == LEX_TAG_IGNORE {
                 continue;
             }
             let stem = lex_stem(tag, self.surface_of(node));
             if let Some((ptag, pstem)) = prev {
-                total = total.saturating_add(scorer.score_hash(lex_pair_hash(
-                    ptag, pstem, tag, stem,
-                )));
+                total =
+                    total.saturating_add(scorer.score_hash(lex_pair_hash(ptag, pstem, tag, stem)));
                 if ptag == LEX_TAG_ADV
                     && let Some((natag, nastem)) = prev_non_adv
                 {
-                    total = total.saturating_add(scorer.score_hash(lex_pair_hash(
-                        natag, nastem, tag, stem,
-                    )));
+                    total = total
+                        .saturating_add(scorer.score_hash(lex_pair_hash(natag, nastem, tag, stem)));
                 }
             }
             if prev.is_none_or(|(pt, _)| pt != LEX_TAG_ADV) {
@@ -1318,9 +1334,7 @@ impl LexTrainWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ime_dict::lex::{
-        LEX_TAG_ADV, LEX_TAG_NOUN, LEX_TAG_VERB, lex_pos_tag,
-    };
+    use ime_dict::lex::{LEX_TAG_ADV, LEX_TAG_NOUN, LEX_TAG_VERB, lex_pos_tag};
     use ime_dict::{ConnectionMatrix, DictionaryBuilder, RawEntry};
 
     type PathDesc = Vec<(usize, usize, u16, u16, String)>;
@@ -1371,11 +1385,7 @@ mod tests {
         o
     }
 
-    fn build_lattice(
-        dict: &Dictionary,
-        reading: &str,
-        parallel: bool,
-    ) -> FastLattice {
+    fn build_lattice(dict: &Dictionary, reading: &str, parallel: bool) -> FastLattice {
         let o = opts(dict);
         if parallel {
             FastLattice::build_parallel(dict, reading, &o)
@@ -1417,16 +1427,7 @@ mod tests {
         let mut lex = LexSearchScratch::default();
         assert!(
             lex.run(
-                dict,
-                lattice,
-                reading,
-                whole,
-                viterbi,
-                best_p1,
-                conn,
-                lex_tags,
-                surf_cache,
-                dict,
+                dict, lattice, reading, whole, viterbi, best_p1, conn, lex_tags, surf_cache, dict,
             ),
             "pass2 run"
         );
@@ -1550,7 +1551,10 @@ mod tests {
                 .saturating_add(c_conn)
                 .saturating_add(node.wcost)
                 .min(INF);
-            let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+            let tag = lex_tags
+                .get(node.lid as usize)
+                .copied()
+                .unwrap_or(LEX_TAG_IGNORE);
             let mut new_prev = prev.clone();
             let mut new_prev_non_adv = prev_non_adv.clone();
             let mut new_lex = lex_total;
@@ -1558,15 +1562,14 @@ mod tests {
                 let surf = surf_cache.get_or_decode(dict, lattice, reading, idx, node);
                 let stem = lex_stem(tag, surf).to_string();
                 if let Some((ptag, pstem)) = &prev {
-                    new_lex = new_lex.saturating_add(dict.score_hash(lex_pair_hash(
-                        *ptag, pstem, tag, &stem,
-                    )));
+                    new_lex = new_lex
+                        .saturating_add(dict.score_hash(lex_pair_hash(*ptag, pstem, tag, &stem)));
                     if *ptag == LEX_TAG_ADV
                         && let Some((natag, nastem)) = &prev_non_adv
                     {
-                        new_lex = new_lex.saturating_add(dict.score_hash(lex_pair_hash(
-                            *natag, nastem, tag, &stem,
-                        )));
+                        new_lex = new_lex.saturating_add(
+                            dict.score_hash(lex_pair_hash(*natag, nastem, tag, &stem)),
+                        );
                     }
                 }
                 if prev.as_ref().is_none_or(|(pt, _)| *pt != LEX_TAG_ADV) {
@@ -1679,14 +1682,7 @@ mod tests {
             &mut surf_cache,
         );
         let want = brute_paths(
-            &dict,
-            &lattice,
-            reading,
-            whole,
-            &viterbi,
-            best_p1,
-            &mut conn,
-            &lex_tags,
+            &dict, &lattice, reading, whole, &viterbi, best_p1, &mut conn, &lex_tags,
         );
 
         // Costs must come out in non-decreasing order.
@@ -1780,7 +1776,10 @@ mod tests {
         assert_eq!(base2, base, "forced_align base cost matches Pass-2 base");
         assert_eq!(aligned.len(), best.len());
         for (a, b) in aligned.iter().zip(best.iter()) {
-            assert_eq!((a.begin, a.end, a.lid, a.rid), (b.begin, b.end, b.lid, b.rid));
+            assert_eq!(
+                (a.begin, a.end, a.lid, a.rid),
+                (b.begin, b.end, b.lid, b.rid)
+            );
             assert_eq!(ws.surface_of(a), ws.surface_of(b));
         }
 
@@ -1853,9 +1852,8 @@ mod tests {
         let mut prev_non_adv: Option<&Entry> = None;
         for cur in &entries {
             if let Some(p) = prev {
-                let d1 = dict.lex_bigram_cost_by_hash(lex_pair_hash(
-                    p.tag, &p.stem, cur.tag, &cur.stem,
-                ));
+                let d1 =
+                    dict.lex_bigram_cost_by_hash(lex_pair_hash(p.tag, &p.stem, cur.tag, &cur.stem));
                 if p.region == 1 || cur.region == 1 {
                     total = total.saturating_add(d1);
                 }
@@ -1863,10 +1861,7 @@ mod tests {
                     && let Some(pna) = prev_non_adv
                 {
                     let d2 = dict.lex_bigram_cost_by_hash(lex_pair_hash(
-                        pna.tag,
-                        &pna.stem,
-                        cur.tag,
-                        &cur.stem,
+                        pna.tag, &pna.stem, cur.tag, &cur.stem,
                     ));
                     if pna.region == 1 || cur.region == 1 || p.region == 1 {
                         total = total.saturating_add(d2);
@@ -1901,7 +1896,10 @@ mod tests {
             .iter()
             .filter_map(|&idx| {
                 let node = lattice.node(idx);
-                let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+                let tag = lex_tags
+                    .get(node.lid as usize)
+                    .copied()
+                    .unwrap_or(LEX_TAG_IGNORE);
                 if tag == LEX_TAG_IGNORE {
                     return None;
                 }
@@ -2006,14 +2004,8 @@ mod tests {
             let (lattice, nodes) = best_path_nodes(&dict, reading);
             let mut surf_cache = NodeSurfCache::default();
             surf_cache.reset(lattice.node_count(), lattice.homophone_count());
-            let seg_words = segment_content_words(
-                &dict,
-                &lattice,
-                reading,
-                &nodes,
-                &lex_tags,
-                &mut surf_cache,
-            );
+            let seg_words =
+                segment_content_words(&dict, &lattice, reading, &nodes, &lex_tags, &mut surf_cache);
             let expected_words = match reading {
                 "は" => 0,
                 "あめ" => 1,
@@ -2131,14 +2123,8 @@ mod tests {
             let (lattice, nodes) = best_path_nodes(&dict, reading);
             let mut surf_cache = NodeSurfCache::default();
             surf_cache.reset(lattice.node_count(), lattice.homophone_count());
-            let seg_words = segment_content_words(
-                &dict,
-                &lattice,
-                reading,
-                &nodes,
-                &lex_tags,
-                &mut surf_cache,
-            );
+            let seg_words =
+                segment_content_words(&dict, &lattice, reading, &nodes, &lex_tags, &mut surf_cache);
             let expected_words = match reading {
                 "は" => 0,
                 "あめ" => 1,

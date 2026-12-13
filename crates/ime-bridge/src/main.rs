@@ -41,7 +41,10 @@ fn resource_path(name: &str) -> Option<PathBuf> {
 /// only, also when it already existed with looser permissions.
 fn private_dir(dir: &std::path::Path) {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 }
 
@@ -50,8 +53,11 @@ fn private_dir(dir: &std::path::Path) {
 pub(crate) fn debug_log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("HOME")
-            .is_some_and(|home| PathBuf::from(home).join("Library/Logs/ReMozc/debug").exists())
+        std::env::var_os("HOME").is_some_and(|home| {
+            PathBuf::from(home)
+                .join("Library/Logs/ReMozc/debug")
+                .exists()
+        })
     })
 }
 
@@ -66,7 +72,9 @@ pub(crate) fn debug_log(message: &str) {
 pub(crate) fn log_line(message: &str) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let Some(home) = std::env::var_os("HOME") else { return };
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
     let dir = PathBuf::from(home).join("Library/Logs/ReMozc");
     private_dir(&dir);
     let secs = std::time::SystemTime::now()
@@ -102,13 +110,13 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
             let override_dic = cfg!(debug_assertions)
                 .then(|| std::env::var_os("REMOZC_DIC").map(PathBuf::from))
                 .flatten();
-            let Some(dic) = override_dic.or_else(|| resource_path("remozc.dic"))
-            else {
+            let Some(dic) = override_dic.or_else(|| resource_path("remozc.dic")) else {
                 log_line("no dictionary path (bundle resources not found); conversion is off");
                 return None;
             };
-            let history = std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("Library/Application Support/ReMozc/history.json"));
+            let history = std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join("Library/Application Support/ReMozc/history.json")
+            });
             if let Some(dir) = history.as_ref().and_then(|p| p.parent()) {
                 private_dir(dir);
             }
@@ -140,7 +148,10 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
                     Some(engine)
                 }
                 Err(e) => {
-                    log_line(&format!("could not open the dictionary {} ({e}); conversion is off", dic.display()));
+                    log_line(&format!(
+                        "could not open the dictionary {} ({e}); conversion is off",
+                        dic.display()
+                    ));
                     None
                 }
             }
@@ -189,18 +200,19 @@ pub(crate) fn save_history_soon() {
         PENDING.store(false, Ordering::Release);
         return;
     };
-    let spawned = std::thread::Builder::new().name("save-history".into()).spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        PENDING.store(false, Ordering::Release);
-        if let Err(e) = engine.save_history() {
-            log_line(&format!("could not save the history ({e})"));
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name("save-history".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            PENDING.store(false, Ordering::Release);
+            if let Err(e) = engine.save_history() {
+                log_line(&format!("could not save the history ({e})"));
+            }
+        });
     if spawned.is_err() {
         PENDING.store(false, Ordering::Release);
     }
 }
-
 
 /// Opens ReMozc's settings application without blocking the input method.
 pub(crate) fn open_settings_app() {
@@ -217,7 +229,10 @@ pub(crate) fn open_settings_app() {
         log_line(&format!("settings app not found at {}", path.display()));
         return;
     }
-    match std::process::Command::new("/usr/bin/open").arg(&path).spawn() {
+    match std::process::Command::new("/usr/bin/open")
+        .arg(&path)
+        .spawn()
+    {
         Ok(mut child) => {
             // Reap the helper so no zombie stays behind.
             let _ = std::thread::Builder::new()
@@ -257,7 +272,6 @@ pub(crate) fn locale() -> Locale {
     }
 }
 
-
 /// Logs panics to ~/Library/Logs/ReMozc/bridge.log: an input method has no
 /// terminal, and a panic inside an Objective-C callback aborts the process.
 /// Only the location and a backtrace (function names) are written: a panic
@@ -265,8 +279,13 @@ pub(crate) fn locale() -> Locale {
 fn install_panic_log() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let location = info.location().map_or_else(|| "unknown location".to_string(), |l| l.to_string());
-        log_line(&format!("panic at {location}\n{}", std::backtrace::Backtrace::force_capture()));
+        let location = info
+            .location()
+            .map_or_else(|| "unknown location".to_string(), |l| l.to_string());
+        log_line(&format!(
+            "panic at {location}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        ));
         // The default hook prints the panic message to stderr, and a message
         // can quote the text being processed: only debug builds call it.
         if cfg!(debug_assertions) {
@@ -284,15 +303,34 @@ fn demo_panel(mtm: MainThreadMarker) {
     let _app = NSApplication::sharedApplication(mtm);
     let panel = Panel::new(mtm);
     let anchor = Rect::new(300.0, 700.0, 1.0, 18.0);
-    let item = |t: &str, a: Option<Annotation>| Item { text: t.to_string(), annotation: a };
-    let mut candidates: Vec<Item> =
-        ["記者", "汽車", "帰社", "貴社", "喜捨", "騎射", "キシャ", "きしゃ"].iter().map(|t| item(t, None)).collect();
+    let item = |t: &str, a: Option<Annotation>| Item {
+        text: t.to_string(),
+        annotation: a,
+    };
+    let mut candidates: Vec<Item> = [
+        "記者",
+        "汽車",
+        "帰社",
+        "貴社",
+        "喜捨",
+        "騎射",
+        "キシャ",
+        "きしゃ",
+    ]
+    .iter()
+    .map(|t| item(t, None))
+    .collect();
     candidates.push(item("ｷｼｬ", Some(Annotation::HalfWidth)));
     candidates.extend((10..=12).map(|i| item(&format!("候補{i}"), None)));
-    let predictions = ["ありがとう", "ありがとうございます", "有難う", "国際連合教育科学文化機関憲章第一条に基づく"]
-        .iter()
-        .map(|t| item(t, None))
-        .collect();
+    let predictions = [
+        "ありがとう",
+        "ありがとうございます",
+        "有難う",
+        "国際連合教育科学文化機関憲章第一条に基づく",
+    ]
+    .iter()
+    .map(|t| item(t, None))
+    .collect();
     let font_size = settings::current().candidate_font_size;
     let steps = [
         Content::Candidates {
@@ -302,7 +340,12 @@ fn demo_panel(mtm: MainThreadMarker) {
             font_size,
             layout: settings::current().candidate_layout,
         },
-        Content::Prediction { items: predictions, selected: Some(1), locale: Locale::En, font_size },
+        Content::Prediction {
+            items: predictions,
+            selected: Some(1),
+            locale: Locale::En,
+            font_size,
+        },
         Content::Hud { symbol: "あ" },
     ];
     for content in steps {

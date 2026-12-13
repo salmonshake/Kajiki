@@ -6,13 +6,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use ime_dict::boundary::parse_boundary_def;
 use ime_dict::lex::parse_lex_bigrams_tsv;
 use ime_dict::mozc::{ConnectionMatrix, parse_connection_single_column, parse_dictionary_tsv};
 use ime_dict::mozc_extra::{
     aux_entries, filter_entries, manual_entries, parse_collocations, reading_correction_entries,
 };
 use ime_dict::pos::parse_id_def;
-use ime_dict::boundary::parse_boundary_def;
 use ime_dict::segmenter::{compile_boundaries, parse_segmenter_def};
 use ime_dict::symbols::{parse_emoji_tsv, parse_emoticon_tsv, parse_symbol_tsv};
 use ime_dict::zero_query::{ZeroQueryKind, parse_zero_query_def};
@@ -87,7 +87,10 @@ enum Command {
     /// Print a summary of a binary dictionary.
     Info { dictionary: PathBuf },
     /// Look up a reading (exact match and common prefixes).
-    Lookup { dictionary: PathBuf, reading: String },
+    Lookup {
+        dictionary: PathBuf,
+        reading: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -201,7 +204,9 @@ fn build(
     let connection = connection
         .or_else(|| from_dir("connection_single_column.txt"))
         .context("missing --connection")?;
-    let id_def = id_def.or_else(|| from_dir("id.def")).context("missing --id-def")?;
+    let id_def = id_def
+        .or_else(|| from_dir("id.def"))
+        .context("missing --id-def")?;
     let segmenter = segmenter.or_else(|| {
         mozc_dir
             .map(|d| d.join("../rules/segmenter.def"))
@@ -237,7 +242,11 @@ fn build(
             "{}: {} entries{}",
             path.display(),
             entries.len(),
-            if skipped > 0 { format!(", {skipped} lines skipped") } else { String::new() }
+            if skipped > 0 {
+                format!(", {skipped} lines skipped")
+            } else {
+                String::new()
+            }
         );
         base.append(&mut entries);
     }
@@ -256,7 +265,10 @@ fn build(
         eprintln!("{}: {} entries", path.display(), aux.len());
         added.extend(aux);
     }
-    for name in ["../dictionary_manual/places.tsv", "../dictionary_manual/words.tsv"] {
+    for name in [
+        "../dictionary_manual/places.tsv",
+        "../dictionary_manual/words.tsv",
+    ] {
         if let Some(path) = extra(name) {
             let words = manual_entries(&base, &added, &read(&path)?, &pos_names)?;
             eprintln!("{}: {} entries", path.display(), words.len());
@@ -290,7 +302,12 @@ fn build(
         let adjusted = apply_conn_deltas(&mut matrix, conn_deltas)?;
         eprintln!("conn-deltas: {} cells adjusted", adjusted);
     }
-    eprintln!("connection: {}x{}, pos: {}", matrix.size, matrix.size, pos_names.len());
+    eprintln!(
+        "connection: {}x{}, pos: {}",
+        matrix.size,
+        matrix.size,
+        pos_names.len()
+    );
     if let Some(path) = &segmenter {
         let rules = parse_segmenter_def(&read(path)?)?;
         let table = compile_boundaries(&rules, &pos_names)?;
@@ -300,7 +317,11 @@ fn build(
         let boundary = path.with_file_name("boundary.def");
         if boundary.exists() {
             let table = parse_boundary_def(&read(&boundary)?, &pos_names)?;
-            eprintln!("{}: penalties for {} pos ids", boundary.display(), table.prefix.len());
+            eprintln!(
+                "{}: penalties for {} pos ids",
+                boundary.display(),
+                table.prefix.len()
+            );
             builder.set_penalties(table);
         }
     }
@@ -384,7 +405,11 @@ fn apply_cost_deltas(
             }
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() < 5 {
-                bail!("{}:{}: expected reading\\tlid\\trid\\tsurface\\tdelta", path.display(), idx + 1);
+                bail!(
+                    "{}:{}: expected reading\\tlid\\trid\\tsurface\\tdelta",
+                    path.display(),
+                    idx + 1
+                );
             }
             let reading = cols[0];
             let lid: u16 = cols[1]
@@ -458,8 +483,8 @@ fn apply_conn_deltas(matrix: &mut ConnectionMatrix, paths: &[PathBuf]) -> Result
                 );
             }
             let cell = &mut matrix.costs[rid * matrix.size + lid];
-            *cell = (i32::from(*cell) + delta)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            *cell =
+                (i32::from(*cell) + delta).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             adjusted += 1;
         }
     }
@@ -471,9 +496,19 @@ fn info(path: &Path) -> Result<()> {
     println!("entries:    {}", dict.entry_count());
     println!("readings:   {}", dict.key_count());
     println!("pos ids:    {}", dict.pos_count());
-    println!("connection: {}x{}", dict.connection_size(), dict.connection_size());
-    println!("segmenter:  {}", if dict.has_segmenter() { "yes" } else { "no" });
-    println!("penalties:  {}", if dict.has_penalties() { "yes" } else { "no" });
+    println!(
+        "connection: {}x{}",
+        dict.connection_size(),
+        dict.connection_size()
+    );
+    println!(
+        "segmenter:  {}",
+        if dict.has_segmenter() { "yes" } else { "no" }
+    );
+    println!(
+        "penalties:  {}",
+        if dict.has_penalties() { "yes" } else { "no" }
+    );
     println!("lex_bigrams: {}", dict.lex_bigram_count());
     println!("symbols:    {}", dict.symbol_count());
     println!("typing:     {}", dict.typing_model_count());

@@ -8,7 +8,9 @@ use ime_core::{Engine, EngineConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let dict = args.next().ok_or("usage: convert <dictionary> <romaji-or-kana>...")?;
+    let dict = args
+        .next()
+        .ok_or("usage: convert <dictionary> <romaji-or-kana>...")?;
     let engine = Engine::open(dict.as_ref(), EngineConfig::default())?;
     for input in args {
         let start = Instant::now();
@@ -23,7 +25,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  {i:>2}. {}  [{:?} {}]", c.surface, c.source, c.cost);
         }
         for s in &conv.segments {
-            let top: Vec<&str> = s.candidates.iter().take(8).map(|c| c.surface.as_str()).collect();
+            let top: Vec<&str> = s
+                .candidates
+                .iter()
+                .take(8)
+                .map(|c| c.surface.as_str())
+                .collect();
             println!("  [{}] {}", s.reading, top.join(" / "));
         }
     }

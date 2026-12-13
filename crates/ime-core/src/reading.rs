@@ -53,7 +53,8 @@ pub fn extract_clean_sentences(text: &str, opts: &CleanOptions, out: &mut Vec<St
             if cleaned.is_empty() {
                 continue;
             }
-            if cleaned.contains("、、") || cleaned.starts_with('、') || cleaned.ends_with('、') {
+            if cleaned.contains("、、") || cleaned.starts_with('、') || cleaned.ends_with('、')
+            {
                 continue;
             }
             if !cleaned.chars().all(is_allowed_char) {
@@ -535,7 +536,9 @@ impl ReverseDict {
             let node = scratch.nodes[idx as usize];
             let start = node.reading_off as usize;
             let end = start + node.reading_len as usize;
-            scratch.best_reading.push_str(&self.reading_blob[start..end]);
+            scratch
+                .best_reading
+                .push_str(&self.reading_blob[start..end]);
             scratch.boundary_read_off[node.end] = Some(scratch.best_reading.len());
         }
 
@@ -666,8 +669,7 @@ impl ReverseDict {
 }
 
 fn is_reverse_reading(reading: &str) -> bool {
-    !reading.is_empty()
-        && (reading == "、" || reading.chars().all(|c| is_hiragana(c) || c == 'ー'))
+    !reading.is_empty() && (reading == "、" || reading.chars().all(|c| is_hiragana(c) || c == 'ー'))
 }
 
 #[cfg(test)]

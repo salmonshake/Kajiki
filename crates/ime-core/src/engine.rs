@@ -416,7 +416,9 @@ impl HistoryStore {
     /// Finishes `body` (checksum, then encryption if there is a cipher) and
     /// writes it. Call with the store locked and the history lock released.
     fn write(&self, body: Vec<u8>) -> std::io::Result<()> {
-        let Some(path) = self.writable_path() else { return Ok(()) };
+        let Some(path) = self.writable_path() else {
+            return Ok(());
+        };
         let snapshot = UserHistory::finish_snapshot(body);
         let snapshot = match &self.cipher {
             Some(cipher) => encrypt_snapshot(&snapshot, cipher.as_ref())?,
@@ -534,7 +536,11 @@ impl Engine {
                 )
             }
             None => (
-                ResolvedUserDict::resolve(&UserDictionary::default(), &dict, lattice_opts.unknown_id),
+                ResolvedUserDict::resolve(
+                    &UserDictionary::default(),
+                    &dict,
+                    lattice_opts.unknown_id,
+                ),
                 None,
             ),
         };
@@ -561,11 +567,7 @@ impl Engine {
                 f
             })
             .collect();
-        let connector = Connector::from_flags(
-            conn_noun,
-            conn_conj,
-            config.particle_omission_bonus,
-        );
+        let connector = Connector::from_flags(conn_noun, conn_conj, config.particle_omission_bonus);
         Ok(Engine {
             engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             connector,
@@ -640,9 +642,7 @@ impl Engine {
     }
 
     #[inline]
-    pub(crate) fn typing_step_table(
-        &self,
-    ) -> Option<&[u16; ime_dict::typing::TYPO_TABLE_LEN]> {
+    pub(crate) fn typing_step_table(&self) -> Option<&[u16; ime_dict::typing::TYPO_TABLE_LEN]> {
         self.typing_table
             .get_or_init(|| self.dict.build_typing_step_table())
             .as_deref()
@@ -665,13 +665,13 @@ impl Engine {
             return None;
         }
         CONVERT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut scratch) => {
-                self.viterbi_best_path_bounded_with(reading, max_cost, &mut scratch)
-            }
+            Ok(mut scratch) => self.viterbi_best_path_bounded_with(reading, max_cost, &mut scratch),
             // Re-entered on this thread: use a fresh scratch.
-            Err(_) => {
-                self.viterbi_best_path_bounded_with(reading, max_cost, &mut ConvertScratch::default())
-            }
+            Err(_) => self.viterbi_best_path_bounded_with(
+                reading,
+                max_cost,
+                &mut ConvertScratch::default(),
+            ),
         })
     }
 
@@ -701,9 +701,12 @@ impl Engine {
         scratch
             .viterbi
             .compute_forward(&scratch.lattice, whole, &mut conn);
-        let best_cost = scratch
-            .viterbi
-            .best_path_1best(&scratch.lattice, whole, &mut conn, &mut scratch.best_nodes)?;
+        let best_cost = scratch.viterbi.best_path_1best(
+            &scratch.lattice,
+            whole,
+            &mut conn,
+            &mut scratch.best_nodes,
+        )?;
         if best_cost > max_cost {
             return None;
         }
@@ -776,11 +779,7 @@ impl Engine {
         })
     }
 
-    fn viterbi_best_cost_with(
-        &self,
-        reading: &str,
-        scratch: &mut ConvertScratch,
-    ) -> Option<i32> {
+    fn viterbi_best_cost_with(&self, reading: &str, scratch: &mut ConvertScratch) -> Option<i32> {
         let user_dict = self.active_user_dict();
         scratch.kana2_cache.prepare(self.engine_id);
         scratch.lattice.build_with_user_dict(
@@ -1124,9 +1123,7 @@ impl Engine {
             if seg_has_hist || seg_cands.is_empty() {
                 self.finish_assemble(&seg_ctx, &span_reading, &mut bufs, &mut seg_cands);
             } else if seg_cands.len() < collocation::MAX_CANDIDATES {
-                let elig_max = seg_cands[0]
-                    .cost
-                    .saturating_add(collocation::MAX_COST_DIFF);
+                let elig_max = seg_cands[0].cost.saturating_add(collocation::MAX_COST_DIFF);
                 self.finish_assemble_eligible(
                     &seg_ctx,
                     &span_reading,
@@ -1351,7 +1348,13 @@ impl Engine {
             if sent_limit <= seg_limit && candidates.len() >= seg_cands.len().min(3) {
                 // Fast shared path: top-3 candidates and reading are identical for both lists,
                 // so run number/date/script rewrites once and avoid rebuilding `SeenSet` for `candidates`.
-                self.finish_single_seg_pair(&ctx, reading, &mut bufs, &mut seg_cands, &mut candidates);
+                self.finish_single_seg_pair(
+                    &ctx,
+                    reading,
+                    &mut bufs,
+                    &mut seg_cands,
+                    &mut candidates,
+                );
             } else {
                 // Finish segment candidates first (reusing `bufs.seen` when `seg_limit >= sent_limit`).
                 if sent_limit <= seg_limit {
@@ -1571,8 +1574,7 @@ impl Engine {
                 viterbi.compute_forward(&lattice, whole, &mut conn);
             }
             viterbi.init_astar(&lattice, whole, &mut conn);
-            let Some(cost) =
-                viterbi.next_path_into(&lattice, whole, &mut conn, &mut best_nodes)
+            let Some(cost) = viterbi.next_path_into(&lattice, whole, &mut conn, &mut best_nodes)
             else {
                 let mut candidates = rewriter::script_candidates(reading);
                 history.rerank(&mut candidates);
@@ -1642,12 +1644,7 @@ impl Engine {
                 },
                 pass1_initialized: !lex_active,
             };
-            self.assemble_stream(
-                &ctx,
-                &mut stream,
-                Some((&best_nodes, best_cost)),
-                &mut bufs,
-            )
+            self.assemble_stream(&ctx, &mut stream, Some((&best_nodes, best_cost)), &mut bufs)
         };
         let segment = |span: &Span, context: Option<&SegmentLexContext>| {
             let mut seg_vit = ViterbiScratch::default();
@@ -1869,7 +1866,12 @@ impl Engine {
                 if !history_seen.insert(surface.clone()) {
                     continue;
                 }
-                results.push(Candidate::new(surface, reading, 0, CandidateSource::History));
+                results.push(Candidate::new(
+                    surface,
+                    reading,
+                    0,
+                    CandidateSource::History,
+                ));
             }
         }
         if results.len() >= limit {
@@ -1885,30 +1887,33 @@ impl Engine {
         };
         let prefix_chars = prefix.chars().count();
         let mut surface_buf = String::new();
-        self.dict.for_each_predictive(prefix, 1000, |reading, first| {
-            let reading_chars = reading.chars().count();
-            if reading_chars <= prefix_chars {
-                return true;
-            }
-            // Longer completions are less likely to be what is being typed.
-            let extra_cost = PREDICT_EXTRA_CHAR_COST * (reading_chars - prefix_chars - 1) as i32;
-            self.dict.for_each_group_entry_while(first, |e| {
-                let cand_cost = i32::from(e.cost) + extra_cost;
-                // Entries of a group are stored in non-decreasing cost order, so
-                // neither this entry nor any later one can enter the Top-K.
-                if top.is_full_at(cand_cost) {
-                    return false;
-                }
-                if !self.predict_ok(e.lid) {
+        self.dict
+            .for_each_predictive(prefix, 1000, |reading, first| {
+                let reading_chars = reading.chars().count();
+                if reading_chars <= prefix_chars {
                     return true;
                 }
-                surface_buf.clear();
-                self.dict.push_entry_surface(reading, e.tail, &mut surface_buf);
-                top.consider_cand(&history_seen, cand_cost, &surface_buf, reading);
+                // Longer completions are less likely to be what is being typed.
+                let extra_cost =
+                    PREDICT_EXTRA_CHAR_COST * (reading_chars - prefix_chars - 1) as i32;
+                self.dict.for_each_group_entry_while(first, |e| {
+                    let cand_cost = i32::from(e.cost) + extra_cost;
+                    // Entries of a group are stored in non-decreasing cost order, so
+                    // neither this entry nor any later one can enter the Top-K.
+                    if top.is_full_at(cand_cost) {
+                        return false;
+                    }
+                    if !self.predict_ok(e.lid) {
+                        return true;
+                    }
+                    surface_buf.clear();
+                    self.dict
+                        .push_entry_surface(reading, e.tail, &mut surface_buf);
+                    top.consider_cand(&history_seen, cand_cost, &surface_buf, reading);
+                    true
+                });
                 true
             });
-            true
-        });
 
         if let Some(ud) = self.active_user_dict() {
             ud.for_each_completion(prefix, |reading, entry| {
@@ -2066,7 +2071,10 @@ impl Engine {
 
     /// Whether saves reach the history file.
     pub fn history_persisted(&self) -> bool {
-        let store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         store.path.is_some() && store.persist
     }
 
@@ -2079,10 +2087,17 @@ impl Engine {
         path: PathBuf,
         cipher: Option<Arc<dyn HistoryCipher>>,
     ) -> Option<String> {
-        let mut store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut store = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let outcome = load_for_engine(&path, cipher.as_deref());
         *self.history.write().unwrap_or_else(PoisonError::into_inner) = outcome.history;
-        *store = HistoryStore { path: Some(path), cipher, persist: outcome.persist };
+        *store = HistoryStore {
+            path: Some(path),
+            cipher,
+            persist: outcome.persist,
+        };
         outcome.note
     }
 
@@ -2134,13 +2149,17 @@ impl Engine {
     /// Changes the emoji/symbol/emoticon candidate setting without rebuilding
     /// the engine.
     pub fn set_emoji_candidates_enabled(&self, enabled: bool) {
-        self.emoji_candidates_enabled.store(enabled, Ordering::Relaxed);
+        self.emoji_candidates_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     /// Clears the history when `seq` is newer than the last applied reset and
     /// persists the result. Replaying an old `seq` keeps what was learned since.
     pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
-        let store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let body = {
             let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
             if !history.reset_if_newer(seq) {
@@ -2169,12 +2188,18 @@ impl Engine {
     /// both in chars summing to `reading.chars().count()`).
     /// Number of learned segment-boundary entries (diagnostics).
     pub fn boundary_count(&self) -> usize {
-        self.history.read().unwrap_or_else(PoisonError::into_inner).boundary_len()
+        self.history
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .boundary_len()
     }
 
     /// Number of words with learned next words (diagnostics).
     pub fn bigram_key_count(&self) -> usize {
-        self.history.read().unwrap_or_else(PoisonError::into_inner).bigram_key_len()
+        self.history
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bigram_key_len()
     }
 
     /// Text that looks secret (`is_sensitive_text`) is not learned.
@@ -2198,7 +2223,10 @@ impl Engine {
     /// after it is released, so a concurrent `learn` does not wait for disk I/O.
     /// `save_lock` keeps concurrent saves and resets in order.
     pub fn save_history(&self) -> std::io::Result<()> {
-        let store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if store.writable_path().is_none() {
             return Ok(());
         }
@@ -2227,7 +2255,10 @@ impl Engine {
         std::hint::black_box(acc);
     }
 
-    fn today_cached(&self, cache: Option<&mut Option<(std::time::Instant, NaiveDate)>>) -> NaiveDate {
+    fn today_cached(
+        &self,
+        cache: Option<&mut Option<(std::time::Instant, NaiveDate)>>,
+    ) -> NaiveDate {
         if let Some(d) = self.config.today {
             return d;
         }
@@ -2747,12 +2778,13 @@ impl Engine {
         seen_count: &mut usize,
         out: &mut Vec<Candidate>,
     ) -> bool {
-        let span_reading = ctx.lattice.reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        let span_reading = ctx
+            .lattice
+            .reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
         if nodes.len() == 1 {
             let idx = nodes[0];
             let n = ctx.lattice.node(idx);
-            let has_dict_number =
-                n.is_dictionary() && (self.pos_flags_of(n.lid) & POS_NUMBER != 0);
+            let has_dict_number = n.is_dictionary() && (self.pos_flags_of(n.lid) & POS_NUMBER != 0);
             let is_fw_num = ctx.fullwidth_digits && n.is_number();
             let surf: &str = if n.is_reading_surface() {
                 span_reading
@@ -2833,13 +2865,8 @@ impl Engine {
             }
         }
 
-        let (has_dict_number, content_nodes) = self.build_path_surface(
-            ctx.lattice,
-            ctx.reading,
-            ctx.fullwidth_digits,
-            nodes,
-            bufs,
-        );
+        let (has_dict_number, content_nodes) =
+            self.build_path_surface(ctx.lattice, ctx.reading, ctx.fullwidth_digits, nodes, bufs);
         match bufs.seen.mark_primary(bufs.surface_buf) {
             None => {
                 let surface = bufs.surface_buf.clone();
@@ -2917,7 +2944,12 @@ impl Engine {
                 SymbolKind::Emoji => CandidateSource::Emoji,
                 SymbolKind::Emoticon => CandidateSource::Emoticon,
             };
-            out.push(Candidate::new(surface, span_reading, SYMBOL_COST + idx, source));
+            out.push(Candidate::new(
+                surface,
+                span_reading,
+                SYMBOL_COST + idx,
+                source,
+            ));
             idx += 1;
         });
     }
@@ -3058,7 +3090,8 @@ impl Engine {
             let group_first = if !ctx.lattice.is_digit_at(ctx.span.begin)
                 && ctx.lattice.has_recorded_prefix_groups()
             {
-                ctx.lattice.lookup_recorded_group(ctx.span.begin, ctx.span.end)
+                ctx.lattice
+                    .lookup_recorded_group(ctx.span.begin, ctx.span.end)
             } else {
                 self.dict.lookup_group(span_reading)
             };
@@ -3214,7 +3247,8 @@ impl Engine {
             let group_first = if !ctx.lattice.is_digit_at(ctx.span.begin)
                 && ctx.lattice.has_recorded_prefix_groups()
             {
-                ctx.lattice.lookup_recorded_group(ctx.span.begin, ctx.span.end)
+                ctx.lattice
+                    .lookup_recorded_group(ctx.span.begin, ctx.span.end)
             } else {
                 self.dict.lookup_group(span_reading)
             };
@@ -3299,7 +3333,9 @@ impl Engine {
         first_path: Option<(&[u32], i32)>,
         bufs: &mut AssembleBuffers<'_>,
     ) -> Vec<Candidate> {
-        let span_reading = ctx.lattice.reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        let span_reading = ctx
+            .lattice
+            .reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
         let mut out = self.collect_stream_paths(ctx, stream, first_path, bufs);
         self.finish_assemble(ctx, span_reading, bufs, &mut out);
         out
@@ -3320,8 +3356,7 @@ impl Engine {
 
         if let Some((nodes, cost)) = first_path {
             taken = 1;
-            let done =
-                self.push_assembled_path(ctx, nodes, cost, bufs, &mut seen_count, &mut out);
+            let done = self.push_assembled_path(ctx, nodes, cost, bufs, &mut seen_count, &mut out);
             if done {
                 return out;
             }
@@ -3333,8 +3368,7 @@ impl Engine {
             };
             taken += 1;
             let nodes = std::mem::take(bufs.path_nodes);
-            let done =
-                self.push_assembled_path(ctx, &nodes, cost, bufs, &mut seen_count, &mut out);
+            let done = self.push_assembled_path(ctx, &nodes, cost, bufs, &mut seen_count, &mut out);
             *bufs.path_nodes = nodes;
             if done {
                 break;
@@ -3377,9 +3411,7 @@ impl Engine {
         paths.push(base.saturating_add(bonus), true, best_seg_nodes);
 
         for _ in 0..self.config.nbest_paths {
-            let Some(cost) =
-                viterbi.next_path_into(lattice, span, conn, bufs.path_nodes)
-            else {
+            let Some(cost) = viterbi.next_path_into(lattice, span, conn, bufs.path_nodes) else {
                 break;
             };
             if bufs.path_nodes.as_slice() == best_seg_nodes {
@@ -3395,7 +3427,11 @@ impl Engine {
                 bufs.surf_cache,
                 &mut paths.lex_cache,
             );
-            paths.push(cost.saturating_add(bonus), false, bufs.path_nodes.as_slice());
+            paths.push(
+                cost.saturating_add(bonus),
+                false,
+                bufs.path_nodes.as_slice(),
+            );
         }
 
         paths.paths.sort_by_key(|p| (p.cost, !p.is_best, p.order));
@@ -3432,9 +3468,9 @@ impl Engine {
         paths: &mut SegPathScratch,
         bufs: &mut AssembleBuffers<'_>,
     ) -> Vec<Candidate> {
-        let span_reading =
-            ctx.lattice
-                .reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
+        let span_reading = ctx
+            .lattice
+            .reading_slice(ctx.reading, ctx.span.begin, ctx.span.end);
         let mut out =
             self.collect_segment_lex_paths(ctx, best_nodes, context, viterbi, conn, paths, bufs);
         self.finish_assemble(ctx, span_reading, bufs, &mut out);
@@ -3512,7 +3548,8 @@ fn compose_segments(
     let Some(first) = candidates.first() else {
         return;
     };
-    if segments.is_empty() || (!forced_boundaries && history.get(reading, &first.surface).is_some()) {
+    if segments.is_empty() || (!forced_boundaries && history.get(reading, &first.surface).is_some())
+    {
         return;
     }
     // Fast zero-allocation check: in the common case, concatenating segment tops equals `first.surface`.
@@ -3547,8 +3584,6 @@ fn compose_segments(
     candidates.insert(0, composed);
     dedup_candidates(candidates);
 }
-
-
 
 /// Number rewrites of `top`: the half-width form of typed full-width digits and the
 /// digit-run variants of each candidate.
@@ -3663,8 +3698,14 @@ mod tests {
         assert_eq!(s[0], "今日はいい天気です");
         assert!(s.contains(&"今日は良い天気です"), "{s:?}");
         assert!(s.contains(&"京はいい天気です"), "{s:?}");
-        assert!(s.contains(&"きょうはいいてんきです"), "hiragana rewriter: {s:?}");
-        assert!(s.contains(&"キョウハイイテンキデス"), "katakana rewriter: {s:?}");
+        assert!(
+            s.contains(&"きょうはいいてんきです"),
+            "hiragana rewriter: {s:?}"
+        );
+        assert!(
+            s.contains(&"キョウハイイテンキデス"),
+            "katakana rewriter: {s:?}"
+        );
         assert!(conv.candidates.len() > 5);
     }
 
@@ -3846,14 +3887,24 @@ mod tests {
             ..EngineConfig::default()
         };
         let e = Engine::new(subset_dictionary(), config.clone()).expect("engine");
-        e.learn(&Candidate::new("教", "きょう", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "教",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         assert_eq!(e.history.read().unwrap().len(), 1);
 
         assert!(e.apply_history_reset(1).expect("reset"));
         assert!(e.history.read().unwrap().is_empty());
         assert!(UserHistory::load(&path).expect("load").is_empty());
 
-        e.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "京",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         e.save_history().expect("save");
         assert_eq!(e.history.read().unwrap().len(), 1);
         // Replaying the same reset must not discard what was learned since.
@@ -3864,7 +3915,14 @@ mod tests {
         let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
         assert!(!reloaded.apply_history_reset(1).expect("reset"));
         assert_eq!(reloaded.history.read().unwrap().len(), 1);
-        assert!(reloaded.history.read().unwrap().get("きょう", "京").is_some());
+        assert!(
+            reloaded
+                .history
+                .read()
+                .unwrap()
+                .get("きょう", "京")
+                .is_some()
+        );
 
         // A reset requested while the engine was not running clears the rest.
         assert!(reloaded.apply_history_reset(2).expect("reset"));
@@ -3923,7 +3981,12 @@ mod tests {
                 .is_none()
         );
 
-        e.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "京",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         assert!(e.history.read().unwrap().get("きょう", "京").is_some());
 
         e.learn_next_word("今日", "1234");
@@ -3962,7 +4025,12 @@ mod tests {
             ..EngineConfig::default()
         };
         let e = Engine::new(subset_dictionary(), config.clone()).expect("engine");
-        e.learn(&Candidate::new("教", "きょう", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "教",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         e.save_history().expect("save");
         let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
         assert_eq!(reloaded.convert("きょう").candidates[0].surface, "教");
@@ -3980,7 +4048,12 @@ mod tests {
         };
         let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
         assert!(engine.apply_history_reset(5).expect("reset"));
-        engine.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        engine.learn(&Candidate::new(
+            "今日",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         engine.save_history().expect("save");
 
         let bytes = std::fs::read(&path).expect("snapshot");
@@ -4001,7 +4074,14 @@ mod tests {
         );
 
         let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
-        assert!(reloaded.history.read().unwrap().get("きょう", "今日").is_some());
+        assert!(
+            reloaded
+                .history
+                .read()
+                .unwrap()
+                .get("きょう", "今日")
+                .is_some()
+        );
         assert!(reloaded.history_persisted());
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
@@ -4026,7 +4106,14 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = Engine::new(subset_dictionary(), config).expect("engine");
-        assert!(engine.history.read().unwrap().get("きょう", "今日").is_some());
+        assert!(
+            engine
+                .history
+                .read()
+                .unwrap()
+                .get("きょう", "今日")
+                .is_some()
+        );
         engine.save_history().expect("encrypted save");
 
         let bytes = std::fs::read(&path).expect("encrypted snapshot");
@@ -4053,7 +4140,12 @@ mod tests {
             ..EngineConfig::default()
         };
         let encrypted = Engine::new(subset_dictionary(), encrypted_config).expect("engine");
-        encrypted.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        encrypted.learn(&Candidate::new(
+            "今日",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         encrypted.save_history().expect("save");
         let before = std::fs::read(&path).expect("snapshot");
 
@@ -4082,7 +4174,12 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
-        engine.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        engine.learn(&Candidate::new(
+            "今日",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         engine.save_history().expect("save");
 
         let mut bytes = std::fs::read(&path).expect("snapshot");
@@ -4119,22 +4216,47 @@ mod tests {
             },
         )
         .expect("engine");
-        first.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        first.learn(&Candidate::new(
+            "今日",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         first.save_history().expect("save");
 
         // Opened without a history (the key was not available yet).
         let engine = Engine::new(subset_dictionary(), EngineConfig::default()).expect("engine");
         assert!(!engine.history_persisted());
-        engine.learn(&Candidate::new("強", "きょう", 0, CandidateSource::Conversion));
+        engine.learn(&Candidate::new(
+            "強",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         engine.save_history().expect("no file yet");
-        assert!(engine.attach_history(path.clone(), Some(Arc::new(XorCipher))).is_none());
+        assert!(
+            engine
+                .attach_history(path.clone(), Some(Arc::new(XorCipher)))
+                .is_none()
+        );
         assert!(engine.history_persisted());
         {
             let history = engine.history.read().unwrap();
-            assert!(history.get("きょう", "今日").is_some(), "the file's history is loaded");
-            assert!(history.get("きょう", "強").is_none(), "it replaces the interim one");
+            assert!(
+                history.get("きょう", "今日").is_some(),
+                "the file's history is loaded"
+            );
+            assert!(
+                history.get("きょう", "強").is_none(),
+                "it replaces the interim one"
+            );
         }
-        engine.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        engine.learn(&Candidate::new(
+            "京",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         engine.save_history().expect("save after attach");
         let reloaded = UserHistory::load_with(&path, Some(&XorCipher)).expect("encrypted file");
         assert!(reloaded.get("きょう", "京").is_some());
@@ -4160,7 +4282,12 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = Engine::new(subset_dictionary(), config).expect("engine");
-        engine.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        engine.learn(&Candidate::new(
+            "今日",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         engine.save_history().expect("save");
 
         let mut bytes = std::fs::read(&path).expect("snapshot");
@@ -4267,7 +4394,12 @@ mod tests {
     #[test]
     fn convert_best_matches_convert_after_history_reset() {
         let e = engine();
-        e.learn(&Candidate::new("教", "きょう", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "教",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         assert!(e.apply_history_reset(1).expect("reset"));
         assert_eq!(
             e.convert_best("きょう"),
@@ -4336,9 +4468,17 @@ mod tests {
         // 一人-style words: number lid, counter rid; only the numeral changes.
         let e = engine();
         let s = |r: &str| -> Vec<String> {
-            e.convert(r).candidates.iter().map(|c| c.surface.clone()).collect()
+            e.convert(r)
+                .candidates
+                .iter()
+                .map(|c| c.surface.clone())
+                .collect()
         };
-        assert!(s("いちえん").contains(&"1円".to_string()), "{:?}", s("いちえん"));
+        assert!(
+            s("いちえん").contains(&"1円".to_string()),
+            "{:?}",
+            s("いちえん")
+        );
         let hitori = s("ひとり");
         assert_eq!(hitori[0], "一人");
         assert!(hitori.contains(&"1人".to_string()), "{hitori:?}");
@@ -4469,7 +4609,12 @@ mod tests {
     #[test]
     fn predict_puts_history_first() {
         let e = engine();
-        e.learn(&Candidate::new("転機", "てんき", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "転機",
+            "てんき",
+            0,
+            CandidateSource::Conversion,
+        ));
         let cands = e.predict("てん", 10);
         assert_eq!(surfaces(&cands), vec!["転機", "天気"]);
         assert_eq!(cands[0].source, CandidateSource::History);
@@ -4601,14 +4746,47 @@ mod tests {
         ];
         let mut b = DictionaryBuilder::new();
         b.add_entries(vec![
-            RawEntry { reading: "あめ".into(), lid: 1, rid: 1, cost: 1000, surface: "雨".into() },
-            RawEntry { reading: "が".into(), lid: 2, rid: 2, cost: 500, surface: "が".into() },
-            RawEntry { reading: "よく".into(), lid: 3, rid: 3, cost: 1000, surface: "よく".into() },
-            RawEntry { reading: "ふる".into(), lid: 4, rid: 4, cost: 1000, surface: "振る".into() },
-            RawEntry { reading: "ふる".into(), lid: 4, rid: 4, cost: 1200, surface: "降る".into() },
+            RawEntry {
+                reading: "あめ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 1000,
+                surface: "雨".into(),
+            },
+            RawEntry {
+                reading: "が".into(),
+                lid: 2,
+                rid: 2,
+                cost: 500,
+                surface: "が".into(),
+            },
+            RawEntry {
+                reading: "よく".into(),
+                lid: 3,
+                rid: 3,
+                cost: 1000,
+                surface: "よく".into(),
+            },
+            RawEntry {
+                reading: "ふる".into(),
+                lid: 4,
+                rid: 4,
+                cost: 1000,
+                surface: "振る".into(),
+            },
+            RawEntry {
+                reading: "ふる".into(),
+                lid: 4,
+                rid: 4,
+                cost: 1200,
+                surface: "降る".into(),
+            },
         ]);
         let n = pos_names.len();
-        b.set_connection(ConnectionMatrix { size: n, costs: vec![100; n * n] });
+        b.set_connection(ConnectionMatrix {
+            size: n,
+            costs: vec![100; n * n],
+        });
         // Segment boundaries: split after 助詞(2)->動詞(4), 助詞(2)->副詞(3), 副詞(3)->動詞(4).
         let mut bits = vec![0u8; (n * n).div_ceil(8)];
         for (r, l) in [(2, 4), (2, 3), (3, 4)] {
@@ -4633,12 +4811,28 @@ mod tests {
         assert!(lex_engine.dictionary().has_lex_bigrams());
 
         // Without LEXB: "振る" (cost 1000) beats "降る" (cost 1200).
-        assert_eq!(base_engine.convert("あめがふる").best().unwrap().surface, "雨が振る");
-        assert_eq!(base_engine.convert("あめがよくふる").best().unwrap().surface, "雨がよく振る");
+        assert_eq!(
+            base_engine.convert("あめがふる").best().unwrap().surface,
+            "雨が振る"
+        );
+        assert_eq!(
+            base_engine
+                .convert("あめがよくふる")
+                .best()
+                .unwrap()
+                .surface,
+            "雨がよく振る"
+        );
 
         // With LEXB: (N,"雨") -> (V,"降") (-800) flips both direct and adverb-skipped cases.
-        assert_eq!(lex_engine.convert("あめがふる").best().unwrap().surface, "雨が降る");
-        assert_eq!(lex_engine.convert("あめがよくふる").best().unwrap().surface, "雨がよく降る");
+        assert_eq!(
+            lex_engine.convert("あめがふる").best().unwrap().surface,
+            "雨が降る"
+        );
+        assert_eq!(
+            lex_engine.convert("あめがよくふる").best().unwrap().surface,
+            "雨がよく降る"
+        );
     }
 
     fn entry(reading: &str, lid: u16, rid: u16, cost: i32, surface: &str) -> ime_dict::RawEntry {
@@ -4719,7 +4913,11 @@ mod tests {
 
         let reading = "あいうえおかきくへい";
         let base = base_engine.convert(reading);
-        assert!(base.candidates[0].surface.ends_with('瓶'), "{:?}", surfaces(&base.candidates));
+        assert!(
+            base.candidates[0].surface.ends_with('瓶'),
+            "{:?}",
+            surfaces(&base.candidates)
+        );
         // With 2^8 paths before the 便 branch, neither the old top-12 nor top-60
         // rerank ever sees it.
         assert!(
@@ -4734,7 +4932,11 @@ mod tests {
         let last = conv.segments.last().expect("last segment");
         assert_eq!(last.reading, "へい");
         assert_eq!(last.candidates[0].surface, "便");
-        assert!(last.candidates.iter().any(|c| c.surface == "瓶"), "{:?}", surfaces(&last.candidates));
+        assert!(
+            last.candidates.iter().any(|c| c.surface == "瓶"),
+            "{:?}",
+            surfaces(&last.candidates)
+        );
     }
 
     #[test]
@@ -4763,15 +4965,20 @@ mod tests {
             EngineConfig::default(),
         )
         .expect("base engine");
-        let lex_engine =
-            Engine::new(build_engine_dict(entries, Some(lex), pos_names), EngineConfig::default())
-                .expect("lex engine");
+        let lex_engine = Engine::new(
+            build_engine_dict(entries, Some(lex), pos_names),
+            EngineConfig::default(),
+        )
+        .expect("lex engine");
 
         let reading = "きかいがとまる";
         let base = base_engine.convert(reading);
         assert_eq!(base.candidates[0].surface, "機械が止まる");
         assert_eq!(
-            base.segments.iter().map(|s| s.reading.as_str()).collect::<Vec<_>>(),
+            base.segments
+                .iter()
+                .map(|s| s.reading.as_str())
+                .collect::<Vec<_>>(),
             ["きかいが", "とまる"]
         );
 
@@ -4780,7 +4987,10 @@ mod tests {
         let conv = lex_engine.convert(reading);
         assert_eq!(conv.candidates[0].surface, "木絵画が止まる");
         assert_eq!(
-            conv.segments.iter().map(|s| s.reading.as_str()).collect::<Vec<_>>(),
+            conv.segments
+                .iter()
+                .map(|s| s.reading.as_str())
+                .collect::<Vec<_>>(),
             ["き", "かいが", "とまる"]
         );
         assert_eq!(conv.segments[0].candidates[0].surface, "木");
@@ -4804,22 +5014,27 @@ mod tests {
             entry("ふる", 3, 3, 1000, "降る"),
             entry("ふる", 3, 3, 1200, "振る"),
         ];
-        let lex = vec![(
-            lex_pair_hash(LEX_TAG_NOUN, "飴", LEX_TAG_VERB, "降"),
-            800,
-        )];
+        let lex = vec![(lex_pair_hash(LEX_TAG_NOUN, "飴", LEX_TAG_VERB, "降"), 800)];
         let base_engine = Engine::new(
             build_engine_dict(entries.clone(), None, pos_names.clone()),
             EngineConfig::default(),
         )
         .expect("base engine");
-        let lex_engine =
-            Engine::new(build_engine_dict(entries, Some(lex), pos_names), EngineConfig::default())
-                .expect("lex engine");
+        let lex_engine = Engine::new(
+            build_engine_dict(entries, Some(lex), pos_names),
+            EngineConfig::default(),
+        )
+        .expect("lex engine");
 
         let reading = "あめがふる";
-        assert_eq!(base_engine.convert(reading).candidates[0].surface, "飴が降る");
-        assert_eq!(lex_engine.convert(reading).candidates[0].surface, "雨が降る");
+        assert_eq!(
+            base_engine.convert(reading).candidates[0].surface,
+            "飴が降る"
+        );
+        assert_eq!(
+            lex_engine.convert(reading).candidates[0].surface,
+            "雨が降る"
+        );
     }
 
     #[test]
@@ -4851,7 +5066,12 @@ mod tests {
         )
         .expect("lex engine");
         assert_eq!(e.convert("あめがふる").candidates[0].surface, "雨が降る");
-        e.learn(&Candidate::new("振る", "ふる", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "振る",
+            "ふる",
+            0,
+            CandidateSource::Conversion,
+        ));
         assert_eq!(e.convert("あめがふる").candidates[0].surface, "雨が振る");
 
         // (b): learning the 機会が segment reranks it ahead of the competing 機械が
@@ -4866,11 +5086,25 @@ mod tests {
             lex_pair_hash(LEX_TAG_NOUN, "機械", LEX_TAG_VERB, "止"),
             -2000,
         )];
-        let e = Engine::new(build_engine_dict(entries, Some(lex), pos_names), EngineConfig::default())
-            .expect("lex engine");
-        assert_eq!(e.convert("きかいがとまる").candidates[0].surface, "機械が止まる");
-        e.learn(&Candidate::new("機会が", "きかいが", 0, CandidateSource::Conversion));
-        assert_eq!(e.convert("きかいがとまる").candidates[0].surface, "機会が止まる");
+        let e = Engine::new(
+            build_engine_dict(entries, Some(lex), pos_names),
+            EngineConfig::default(),
+        )
+        .expect("lex engine");
+        assert_eq!(
+            e.convert("きかいがとまる").candidates[0].surface,
+            "機械が止まる"
+        );
+        e.learn(&Candidate::new(
+            "機会が",
+            "きかいが",
+            0,
+            CandidateSource::Conversion,
+        ));
+        assert_eq!(
+            e.convert("きかいがとまる").candidates[0].surface,
+            "機会が止まる"
+        );
     }
 
     #[test]
@@ -4913,10 +5147,7 @@ mod tests {
             entry("ふる", 3, 3, 1000, "降る"),
             entry("ふる", 3, 3, 1200, "振る"),
         ];
-        let lex = vec![(
-            lex_pair_hash(LEX_TAG_NOUN, "飴", LEX_TAG_VERB, "降"),
-            800,
-        )];
+        let lex = vec![(lex_pair_hash(LEX_TAG_NOUN, "飴", LEX_TAG_VERB, "降"), 800)];
         // No boundaries at all: the whole reading is one bunsetsu.
         let n = pos_names.len();
         let boundaries = BoundaryTable {
@@ -5009,7 +5240,12 @@ mod tests {
         }
 
         let seg = &conv.segments[0].candidates;
-        assert_eq!(seg[0].surface, "笑顔", "best candidate changed: {:?}", surfaces(seg));
+        assert_eq!(
+            seg[0].surface,
+            "笑顔",
+            "best candidate changed: {:?}",
+            surfaces(seg)
+        );
         let last_conversion = seg
             .iter()
             .rposition(|c| {
@@ -5155,16 +5391,18 @@ mod tests {
                     "{pos:?}"
                 );
                 assert!(
-                    engine
-                        .convert("きょうはいいてんきです")
-                        .candidates[0]
+                    engine.convert("きょうはいいてんきです").candidates[0]
                         .surface
                         .starts_with(word),
                     "{pos:?}"
                 );
                 let long_surface = &engine.convert(&long).candidates[0].surface;
                 assert!(long_surface.starts_with(word), "{pos:?}");
-                assert_eq!(long_surface.matches(word).count(), 2, "{pos:?}: {long_surface}");
+                assert_eq!(
+                    long_surface.matches(word).count(),
+                    2,
+                    "{pos:?}: {long_surface}"
+                );
             }
         }
     }
@@ -5187,9 +5425,7 @@ mod tests {
         let conv = e.convert("いいてんきです");
         assert_eq!(conv.candidates[0].surface, "いい天気です");
         assert!(!surfaces(&conv.candidates).contains(&"info@example.com"));
-        assert!(
-            !surfaces(&conv.segments[0].candidates).contains(&"info@example.com")
-        );
+        assert!(!surfaces(&conv.segments[0].candidates).contains(&"info@example.com"));
     }
 
     #[test]
@@ -5284,7 +5520,8 @@ mod tests {
                     return;
                 }
                 surface.clear();
-                e.dict.push_entry_surface(&reading, entry.tail, &mut surface);
+                e.dict
+                    .push_entry_surface(&reading, entry.tail, &mut surface);
                 dict_cands.push(Candidate::new(
                     surface.as_str(),
                     reading.as_str(),
@@ -5352,8 +5589,18 @@ mod tests {
         let e = predict_scenario_engine();
         // Two readings of the same surface exercise history dedup; the newer
         // one must win.
-        e.learn(&Candidate::new("愛", "あい", 0, CandidateSource::Conversion));
-        e.learn(&Candidate::new("愛", "あめ", 0, CandidateSource::Conversion));
+        e.learn(&Candidate::new(
+            "愛",
+            "あい",
+            0,
+            CandidateSource::Conversion,
+        ));
+        e.learn(&Candidate::new(
+            "愛",
+            "あめ",
+            0,
+            CandidateSource::Conversion,
+        ));
         e.set_user_dictionary(user_dictionary(vec![
             // Cheaper duplicate of a dictionary surface.
             user_entry("あい", "藍", UserPos::Noun),
@@ -5464,7 +5711,14 @@ mod tests {
 
         // The learn raced with the snapshot; it stays in memory and the next
         // save persists it without losing the 5,000 pre-existing entries.
-        assert!(engine.history.read().unwrap().get("がくしゅう", "学習").is_some());
+        assert!(
+            engine
+                .history
+                .read()
+                .unwrap()
+                .get("がくしゅう", "学習")
+                .is_some()
+        );
         engine.save_history().expect("second save");
         assert_eq!(
             UserHistory::load(&path).expect("load"),
@@ -5554,7 +5808,12 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
-        engine.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        engine.learn(&Candidate::new(
+            "京",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
         engine.save_history().expect("save");
 
         assert!(engine.apply_history_reset(7).expect("reset"));

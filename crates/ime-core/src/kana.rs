@@ -40,7 +40,8 @@ const KATAKANA_HW_TABLE: [&str; 84] = [
     "ｻ", "ｻﾞ", "ｼ", "ｼﾞ", "ｽ", "ｽﾞ", "ｾ", "ｾﾞ", "ｿ", "ｿﾞ", // サ..ゾ (30B5..30BE)
     "ﾀ", "ﾀﾞ", "ﾁ", "ﾁﾞ", "ｯ", "ﾂ", "ﾂﾞ", "ﾃ", "ﾃﾞ", "ﾄ", "ﾄﾞ", // タ..ド (30BF..30C9)
     "ﾅ", "ﾆ", "ﾇ", "ﾈ", "ﾉ", // ナ..ノ (30CA..30CE)
-    "ﾊ", "ﾊﾞ", "ﾊﾟ", "ﾋ", "ﾋﾞ", "ﾋﾟ", "ﾌ", "ﾌﾞ", "ﾌﾟ", "ﾍ", "ﾍﾞ", "ﾍﾟ", "ﾎ", "ﾎﾞ", "ﾎﾟ", // ハ..ポ (30CF..30DD)
+    "ﾊ", "ﾊﾞ", "ﾊﾟ", "ﾋ", "ﾋﾞ", "ﾋﾟ", "ﾌ", "ﾌﾞ", "ﾌﾟ", "ﾍ", "ﾍﾞ", "ﾍﾟ", "ﾎ", "ﾎﾞ",
+    "ﾎﾟ", // ハ..ポ (30CF..30DD)
     "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", // マ..モ (30DE..30E2)
     "ｬ", "ﾔ", "ｭ", "ﾕ", "ｮ", "ﾖ", // ャ..ヨ (30E3..30E8)
     "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", // ラ..ロ (30E9..30ED)
@@ -153,8 +154,22 @@ pub(crate) fn scan_number_chars(s: &str) -> u8 {
 pub(crate) fn is_kanji_numeral(c: char) -> bool {
     matches!(
         c,
-        '〇' | '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'
-            | '千' | '万' | '億' | '兆'
+        '〇' | '零'
+            | '一'
+            | '二'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '百'
+            | '千'
+            | '万'
+            | '億'
+            | '兆'
     )
 }
 
@@ -475,7 +490,10 @@ mod tests {
         assert_eq!(parse_kanji_number("万"), Some(10_000));
         assert_eq!(parse_kanji_number("十万"), Some(100_000));
         assert_eq!(parse_kanji_number("一億二千万"), Some(120_000_000));
-        assert_eq!(parse_kanji_number("三百四十五万六千七百八十九"), Some(3_456_789));
+        assert_eq!(
+            parse_kanji_number("三百四十五万六千七百八十九"),
+            Some(3_456_789)
+        );
         assert_eq!(parse_kanji_number("零"), Some(0));
     }
 
@@ -493,6 +511,9 @@ mod tests {
         assert_eq!(parse_kanji_number("一緒"), None);
         assert_eq!(parse_kanji_number("二三百"), None);
         assert_eq!(parse_kanji_number("abc"), None);
-        assert_eq!(parse_kanji_number("九九九九九九九九九九九九九九九九九九九九九"), None);
+        assert_eq!(
+            parse_kanji_number("九九九九九九九九九九九九九九九九九九九九九"),
+            None
+        );
     }
 }

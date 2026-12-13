@@ -75,6 +75,7 @@ pub fn dedup_candidates(candidates: &mut Vec<Candidate>) {
     if candidates.len() <= 1 {
         return;
     }
-    let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(candidates.len(), Default::default());
+    let mut seen: FxHashSet<String> =
+        FxHashSet::with_capacity_and_hasher(candidates.len(), Default::default());
     candidates.retain(|c| seen.insert(c.surface.clone()));
 }

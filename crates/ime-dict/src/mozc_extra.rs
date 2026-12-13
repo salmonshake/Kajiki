@@ -86,22 +86,14 @@ pub fn aux_entries(base: &[RawEntry], aux_tsv: &str) -> Result<Vec<RawEntry>> {
 
     for (line_no, line) in iter_lines(aux_tsv) {
         let mut fields = line.split('\t');
-        let (
-            Some(key),
-            Some(value),
-            Some(base_key),
-            Some(base_value),
-            Some(cost_offset_str),
-            None,
-        ) = (
+        let (Some(key), Some(value), Some(base_key), Some(base_value), Some(cost_offset_str), None) = (
             fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
-        )
-        else {
+        ) else {
             return Err(DictError::Parse {
                 line: line_no,
                 msg: format!("expected 5 fields in aux line: '{line}'"),

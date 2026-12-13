@@ -2176,5 +2176,8 @@ fn composition_stops_growing_at_the_limit() {
     }
     let resp = s.handle(Key::Char('a'));
     assert!(resp.handled);
-    assert_eq!(resp.preedit.text().chars().count(), crate::MAX_COMPOSING_CHARS);
+    assert_eq!(
+        resp.preedit.text().chars().count(),
+        crate::MAX_COMPOSING_CHARS
+    );
 }

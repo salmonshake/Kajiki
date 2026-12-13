@@ -11,12 +11,12 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
-    NSPanel, NSParagraphStyleAttributeName, NSPopUpMenuWindowLevel, NSScreen,
-    NSAttributedStringNSStringDrawing as _, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAttributedStringNSStringDrawing as _, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSBezierPath, NSColor, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSLineBreakMode, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
+    NSPopUpMenuWindowLevel, NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDictionary, NSObjectNSDelayedPerforming as _,
@@ -38,8 +38,15 @@ pub enum Content {
         font_size: CandidateFontSize,
         layout: CandidateLayout,
     },
-    Prediction { items: Vec<Item>, selected: Option<usize>, locale: Locale, font_size: CandidateFontSize },
-    Hud { symbol: &'static str },
+    Prediction {
+        items: Vec<Item>,
+        selected: Option<usize>,
+        locale: Locale,
+        font_size: CandidateFontSize,
+    },
+    Hud {
+        symbol: &'static str,
+    },
 }
 
 /// A page's layout depends on these, but not on which item is selected
@@ -54,14 +61,24 @@ enum PageLayoutKey {
         font_size: CandidateFontSize,
         layout: CandidateLayout,
     },
-    Prediction { items: Vec<Item>, locale: Locale, font_size: CandidateFontSize },
+    Prediction {
+        items: Vec<Item>,
+        locale: Locale,
+        font_size: CandidateFontSize,
+    },
     Hud,
 }
 
 impl PageLayoutKey {
     fn from_content(content: &Content) -> Self {
         match content {
-            Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
+            Content::Candidates {
+                items,
+                selected,
+                locale,
+                font_size,
+                layout: candidate_layout,
+            } => {
                 let page = layout::page_for(*candidate_layout, items.len(), *selected);
                 PageLayoutKey::Candidates {
                     page_first: page.first,
@@ -72,7 +89,12 @@ impl PageLayoutKey {
                     layout: *candidate_layout,
                 }
             }
-            Content::Prediction { items, locale, font_size, .. } => PageLayoutKey::Prediction {
+            Content::Prediction {
+                items,
+                locale,
+                font_size,
+                ..
+            } => PageLayoutKey::Prediction {
                 items: items.clone(),
                 locale: *locale,
                 font_size: *font_size,
@@ -114,7 +136,11 @@ impl StyleCache {
         StyleCache {
             font_size,
             text_normal: attributes(&text, &NSColor::labelColor(), &paragraph),
-            text_selected: attributes(&text, &NSColor::alternateSelectedControlTextColor(), &paragraph),
+            text_selected: attributes(
+                &text,
+                &NSColor::alternateSelectedControlTextColor(),
+                &paragraph,
+            ),
             index_normal: attributes(&index, &NSColor::secondaryLabelColor(), &paragraph),
             index_selected: attributes(
                 &index,
@@ -234,7 +260,11 @@ impl PanelView {
 
     /// Runs `f` with the style cache for `font_size`, rebuilding it only when
     /// the size changed.
-    fn with_style_cache<R>(&self, font_size: CandidateFontSize, f: impl FnOnce(&StyleCache) -> R) -> R {
+    fn with_style_cache<R>(
+        &self,
+        font_size: CandidateFontSize,
+        f: impl FnOnce(&StyleCache) -> R,
+    ) -> R {
         let mut cache = self.ivars().style_cache.borrow_mut();
         if cache.as_ref().is_none_or(|c| c.font_size != font_size) {
             *cache = Some(StyleCache::new(font_size));
@@ -245,9 +275,17 @@ impl PanelView {
     fn draw(&self) {
         let bounds = self.bounds();
         let content = self.ivars().content.borrow();
-        let Some(content) = content.as_ref() else { return };
+        let Some(content) = content.as_ref() else {
+            return;
+        };
         match content {
-            Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
+            Content::Candidates {
+                items,
+                selected,
+                locale,
+                font_size,
+                layout: candidate_layout,
+            } => {
                 let metrics = layout::Metrics::for_size(*font_size);
                 self.with_style_cache(*font_size, |styles| match candidate_layout {
                     CandidateLayout::List => {
@@ -255,12 +293,19 @@ impl PanelView {
                     }
                     CandidateLayout::Grid => {
                         if let Some(geom) = self.ivars().grid_geom.get() {
-                            draw_candidates_grid(bounds, items, *selected, *locale, metrics, geom, styles);
+                            draw_candidates_grid(
+                                bounds, items, *selected, *locale, metrics, geom, styles,
+                            );
                         }
                     }
                 });
             }
-            Content::Prediction { items, selected, locale, font_size } => {
+            Content::Prediction {
+                items,
+                selected,
+                locale,
+                font_size,
+            } => {
                 let metrics = layout::Metrics::for_size(*font_size);
                 self.with_style_cache(*font_size, |styles| {
                     draw_prediction(bounds, items, *selected, *locale, metrics, styles);
@@ -275,8 +320,11 @@ impl PanelView {
         }
         // Hairline border inside the rounded panel edge.
         let edge = inset(bounds, 0.5);
-        let outline =
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(edge, layout::PANEL_RADIUS, layout::PANEL_RADIUS);
+        let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            edge,
+            layout::PANEL_RADIUS,
+            layout::PANEL_RADIUS,
+        );
         outline.setLineWidth(1.0);
         NSColor::separatorColor().setStroke();
         outline.stroke();
@@ -288,7 +336,12 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 
 fn inset(r: NSRect, d: f64) -> NSRect {
-    rect(r.origin.x + d, r.origin.y + d, r.size.width - 2.0 * d, r.size.height - 2.0 * d)
+    rect(
+        r.origin.x + d,
+        r.origin.y + d,
+        r.size.width - 2.0 * d,
+        r.size.height - 2.0 * d,
+    )
 }
 
 fn text_font(m: layout::Metrics) -> Retained<NSFont> {
@@ -304,10 +357,19 @@ fn small_font(m: layout::Metrics) -> Retained<NSFont> {
 }
 
 /// Attributes for `font` and `color`, truncated with "…" in a narrower rect.
-fn attributes(font: &NSFont, color: &NSColor, paragraph: &NSMutableParagraphStyle) -> TextAttributes {
+fn attributes(
+    font: &NSFont,
+    color: &NSColor,
+    paragraph: &NSMutableParagraphStyle,
+) -> TextAttributes {
     // SAFETY: these are AppKit's attribute-key constants.
-    let keys: [&NSAttributedStringKey; 3] =
-        unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
+    let keys: [&NSAttributedStringKey; 3] = unsafe {
+        [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ]
+    };
     let values: [&AnyObject; 3] = [font, color, paragraph];
     NSDictionary::from_slices(&keys, &values)
 }
@@ -333,7 +395,12 @@ fn styled_ns(
 /// at most `width` wide.
 fn draw_in_row(s: &NSAttributedString, x: f64, top: f64, band: f64, width: f64) {
     let size = s.size();
-    s.drawInRect(rect(x, top + (band - size.height) / 2.0, width, size.height));
+    s.drawInRect(rect(
+        x,
+        top + (band - size.height) / 2.0,
+        width,
+        size.height,
+    ));
 }
 
 /// Draws `s` right-aligned to `right`, at most `max_width` wide; returns the
@@ -347,13 +414,30 @@ fn draw_right(s: &NSAttributedString, right: f64, top: f64, band: f64, max_width
 
 /// Draws `s` with an already measured `size`, vertically centered in the row
 /// band starting at `top`, from `x`, at most `width` wide.
-fn draw_in_row_sized(s: &NSAttributedString, size: NSSize, x: f64, top: f64, band: f64, width: f64) {
-    s.drawInRect(rect(x, top + (band - size.height) / 2.0, width, size.height));
+fn draw_in_row_sized(
+    s: &NSAttributedString,
+    size: NSSize,
+    x: f64,
+    top: f64,
+    band: f64,
+    width: f64,
+) {
+    s.drawInRect(rect(
+        x,
+        top + (band - size.height) / 2.0,
+        width,
+        size.height,
+    ));
 }
 
 fn fill_row(r: NSRect) {
     NSColor::selectedContentBackgroundColor().setFill();
-    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, layout::ROW_RADIUS, layout::ROW_RADIUS).fill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        r,
+        layout::ROW_RADIUS,
+        layout::ROW_RADIUS,
+    )
+    .fill();
 }
 
 fn divider(y: f64, width: f64) {
@@ -378,13 +462,22 @@ fn draw_candidates(
         let top = PADDING + row as f64 * metrics.row_height;
         let is_selected = row == page.selected_row;
         let (text_attrs, small_attrs) = if is_selected {
-            fill_row(rect(PADDING, top, width - 2.0 * PADDING, metrics.row_height));
+            fill_row(rect(
+                PADDING,
+                top,
+                width - 2.0 * PADDING,
+                metrics.row_height,
+            ));
             (&styles.text_selected, &styles.small_selected)
         } else {
             (&styles.text_normal, &styles.small_secondary)
         };
         let index_right = PADDING + ROW_PADDING_X + metrics.index_width;
-        let index_attrs = if is_selected { &styles.index_selected } else { &styles.index_normal };
+        let index_attrs = if is_selected {
+            &styles.index_selected
+        } else {
+            &styles.index_normal
+        };
         draw_right(
             &styled_ns(&styles.numbers[row], index_attrs),
             index_right,
@@ -395,8 +488,13 @@ fn draw_candidates(
         let mut text_right = width - PADDING - ROW_PADDING_X;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -=
-                draw_right(&label, text_right, top, metrics.row_height, metrics.annotation_max_width) + ANNOTATION_GAP;
+            text_right -= draw_right(
+                &label,
+                text_right,
+                top,
+                metrics.row_height,
+                metrics.annotation_max_width,
+            ) + ANNOTATION_GAP;
         }
         let x = index_right + INDEX_GAP;
         draw_in_row(
@@ -418,9 +516,17 @@ fn draw_candidates(
             metrics.footer_height,
             width / 2.0,
         );
-        let position =
-            styled_with_attrs(&layout::position_label(items.len(), selected), &styles.small_secondary);
-        draw_right(&position, width - x, top, metrics.footer_height, width / 2.0);
+        let position = styled_with_attrs(
+            &layout::position_label(items.len(), selected),
+            &styles.small_secondary,
+        );
+        draw_right(
+            &position,
+            width - x,
+            top,
+            metrics.footer_height,
+            width / 2.0,
+        );
     }
 }
 
@@ -433,7 +539,9 @@ fn draw_candidates_grid(
     geom: layout::GridGeometry,
     styles: &StyleCache,
 ) {
-    use layout::{ANNOTATION_GAP, GRID_CELL_PADDING_X, GRID_COLS, GRID_COL_GAP, PADDING, ROW_PADDING_X};
+    use layout::{
+        ANNOTATION_GAP, GRID_CELL_PADDING_X, GRID_COL_GAP, GRID_COLS, PADDING, ROW_PADDING_X,
+    };
     let width = bounds.size.width;
     let page = layout::page_for(CandidateLayout::Grid, items.len(), selected);
     for idx in 0..page.len {
@@ -482,9 +590,17 @@ fn draw_candidates_grid(
             metrics.footer_height,
             width / 2.0,
         );
-        let position =
-            styled_with_attrs(&layout::position_label(items.len(), selected), &styles.small_secondary);
-        draw_right(&position, width - x, top, metrics.footer_height, width / 2.0);
+        let position = styled_with_attrs(
+            &layout::position_label(items.len(), selected),
+            &styles.small_secondary,
+        );
+        draw_right(
+            &position,
+            width - x,
+            top,
+            metrics.footer_height,
+            width / 2.0,
+        );
     }
 }
 
@@ -510,12 +626,23 @@ fn draw_prediction(
         layout::prediction_hint(locale, selected.is_some()),
         &styles.small_secondary,
     );
-    draw_right(&hint, width - x, PADDING, metrics.header_height, width / 2.0);
+    draw_right(
+        &hint,
+        width - x,
+        PADDING,
+        metrics.header_height,
+        width / 2.0,
+    );
     divider(PADDING + metrics.header_height + 1.0, width);
     for (row, item) in items.iter().enumerate() {
         let top = PADDING + metrics.header_height + HEADER_GAP + row as f64 * metrics.row_height;
         let (text_attrs, small_attrs) = if selected == Some(row) {
-            fill_row(rect(PADDING, top, width - 2.0 * PADDING, metrics.row_height));
+            fill_row(rect(
+                PADDING,
+                top,
+                width - 2.0 * PADDING,
+                metrics.row_height,
+            ));
             (&styles.text_selected, &styles.small_selected)
         } else {
             (&styles.text_normal, &styles.small_secondary)
@@ -523,8 +650,13 @@ fn draw_prediction(
         let mut text_right = width - x;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -=
-                draw_right(&label, text_right, top, metrics.row_height, metrics.annotation_max_width) + ANNOTATION_GAP;
+            text_right -= draw_right(
+                &label,
+                text_right,
+                top,
+                metrics.row_height,
+                metrics.annotation_max_width,
+            ) + ANNOTATION_GAP;
         }
         draw_in_row(
             &styled_with_attrs(&item.text, text_attrs),
@@ -549,56 +681,105 @@ fn draw_hud(bounds: NSRect, symbol: &str, styles: &StyleCache) {
 }
 
 /// Width each row of `items` needs (for sizing the panel).
-fn row_widths(items: &[Item], locale: Locale, metrics: layout::Metrics, styles: &StyleCache) -> Vec<f64> {
+fn row_widths(
+    items: &[Item],
+    locale: Locale,
+    metrics: layout::Metrics,
+    styles: &StyleCache,
+) -> Vec<f64> {
     items
         .iter()
         .map(|item| {
-            let text = styled_with_attrs(&item.text, &styles.text_normal).size().width;
-            let annotation = item
-                .annotation
-                .map(|a| styled_with_attrs(a.label(locale), &styles.small_normal).size().width);
+            let text = styled_with_attrs(&item.text, &styles.text_normal)
+                .size()
+                .width;
+            let annotation = item.annotation.map(|a| {
+                styled_with_attrs(a.label(locale), &styles.small_normal)
+                    .size()
+                    .width
+            });
             metrics.row_width(text, annotation)
         })
         .collect()
 }
 
 /// Width each grid page's cells need (for sizing the panel).
-fn grid_widths(items: &[Item], locale: Locale, metrics: layout::Metrics, styles: &StyleCache) -> Vec<f64> {
+fn grid_widths(
+    items: &[Item],
+    locale: Locale,
+    metrics: layout::Metrics,
+    styles: &StyleCache,
+) -> Vec<f64> {
     items
         .iter()
         .map(|item| {
-            let text = styled_with_attrs(&item.text, &styles.text_normal).size().width;
-            let annotation = item
-                .annotation
-                .map(|a| styled_with_attrs(a.label(locale), &styles.small_normal).size().width);
+            let text = styled_with_attrs(&item.text, &styles.text_normal)
+                .size()
+                .width;
+            let annotation = item.annotation.map(|a| {
+                styled_with_attrs(a.label(locale), &styles.small_normal)
+                    .size()
+                    .width
+            });
             metrics.grid_cell_width(text, annotation)
         })
         .collect()
 }
 
-fn content_layout(content: &Content, styles: &StyleCache) -> ((f64, f64), Option<layout::GridGeometry>) {
+fn content_layout(
+    content: &Content,
+    styles: &StyleCache,
+) -> ((f64, f64), Option<layout::GridGeometry>) {
     match content {
-        Content::Candidates { items, selected, locale, font_size, layout: candidate_layout } => {
+        Content::Candidates {
+            items,
+            selected,
+            locale,
+            font_size,
+            layout: candidate_layout,
+        } => {
             let metrics = layout::Metrics::for_size(*font_size);
             match candidate_layout {
                 CandidateLayout::List => {
                     let page = layout::page(items.len(), *selected);
-                    let widths = row_widths(&items[page.first..page.first + page.len], *locale, metrics, styles);
-                    (metrics.candidate_size(&widths, layout::show_footer(items.len())), None)
+                    let widths = row_widths(
+                        &items[page.first..page.first + page.len],
+                        *locale,
+                        metrics,
+                        styles,
+                    );
+                    (
+                        metrics.candidate_size(&widths, layout::show_footer(items.len())),
+                        None,
+                    )
                 }
                 CandidateLayout::Grid => {
                     let page = layout::page_for(CandidateLayout::Grid, items.len(), *selected);
-                    let widths =
-                        grid_widths(&items[page.first..page.first + page.len], *locale, metrics, styles);
-                    let geom =
-                        metrics.grid_layout(&widths, layout::show_footer_for(CandidateLayout::Grid, items.len()));
+                    let widths = grid_widths(
+                        &items[page.first..page.first + page.len],
+                        *locale,
+                        metrics,
+                        styles,
+                    );
+                    let geom = metrics.grid_layout(
+                        &widths,
+                        layout::show_footer_for(CandidateLayout::Grid, items.len()),
+                    );
                     ((geom.width, geom.height), Some(geom))
                 }
             }
         }
-        Content::Prediction { items, locale, font_size, .. } => {
+        Content::Prediction {
+            items,
+            locale,
+            font_size,
+            ..
+        } => {
             let metrics = layout::Metrics::for_size(*font_size);
-            (metrics.prediction_size(&row_widths(items, *locale, metrics, styles)), None)
+            (
+                metrics.prediction_size(&row_widths(items, *locale, metrics, styles)),
+                None,
+            )
         }
         Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
     }
@@ -608,7 +789,10 @@ fn screens(mtm: MainThreadMarker) -> Vec<layout::Screen> {
     let to_rect = |r: NSRect| Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
     NSScreen::screens(mtm)
         .iter()
-        .map(|s| layout::Screen { frame: to_rect(s.frame()), visible: to_rect(s.visibleFrame()) })
+        .map(|s| layout::Screen {
+            frame: to_rect(s.frame()),
+            visible: to_rect(s.visibleFrame()),
+        })
         .collect()
 }
 
@@ -668,7 +852,10 @@ impl Panel {
         }
 
         let view = PanelView::new(mtm, frame);
-        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         background.addSubview(&view);
         window.setContentView(Some(&background));
         Panel {
@@ -709,9 +896,10 @@ impl Panel {
             None => {
                 let layout = match &content {
                     Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
-                    Content::Candidates { font_size, .. } | Content::Prediction { font_size, .. } => {
-                        self.view.with_style_cache(*font_size, |styles| content_layout(&content, styles))
-                    }
+                    Content::Candidates { font_size, .. }
+                    | Content::Prediction { font_size, .. } => self
+                        .view
+                        .with_style_cache(*font_size, |styles| content_layout(&content, styles)),
                 };
                 *self.last_page_layout.borrow_mut() = Some((page_key, layout));
                 layout
@@ -721,12 +909,16 @@ impl Panel {
         let (x, y) = layout::place(anchor, width, height, visible);
         let new_frame = Rect::new(x, y, width, height);
         let frame_changed = self.last_frame.get() != Some(new_frame);
-        let size_changed = self.last_frame.get().is_none_or(|f| f.width != width || f.height != height);
+        let size_changed = self
+            .last_frame
+            .get()
+            .is_none_or(|f| f.width != width || f.height != height);
         let was_visible = showing;
         self.view.ivars().grid_geom.set(grid_geom);
         *self.view.ivars().content.borrow_mut() = Some(content);
         if frame_changed || !was_visible {
-            self.window.setFrame_display(rect(x, y, width, height), false);
+            self.window
+                .setFrame_display(rect(x, y, width, height), false);
         }
         self.view.setNeedsDisplay(true);
         if size_changed || !was_visible {
@@ -742,7 +934,8 @@ impl Panel {
         unsafe {
             NSObject_cancel_hide(&self.view);
             if is_hud {
-                self.view.performSelector_withObject_afterDelay(sel!(hideHud:), None, HUD_SECONDS);
+                self.view
+                    .performSelector_withObject_afterDelay(sel!(hideHud:), None, HUD_SECONDS);
             }
         }
     }
@@ -782,7 +975,10 @@ mod tests {
     use super::*;
 
     fn item(text: &str) -> Item {
-        Item { text: text.to_string(), annotation: None }
+        Item {
+            text: text.to_string(),
+            annotation: None,
+        }
     }
 
     fn items(count: usize) -> Vec<Item> {
@@ -795,7 +991,13 @@ mod tests {
         font_size: CandidateFontSize,
         layout: CandidateLayout,
     ) -> Content {
-        Content::Candidates { items, selected, locale: Locale::Ja, font_size, layout }
+        Content::Candidates {
+            items,
+            selected,
+            locale: Locale::Ja,
+            font_size,
+            layout,
+        }
     }
 
     fn prediction(items: Vec<Item>, selected: Option<usize>) -> Content {
@@ -810,43 +1012,79 @@ mod tests {
     #[test]
     fn page_layout_key_ignores_selection_within_a_list_page() {
         let items = items(20);
-        let first =
-            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::List));
-        let last =
-            PageLayoutKey::from_content(&candidates(items, 8, CandidateFontSize::Medium, CandidateLayout::List));
+        let first = PageLayoutKey::from_content(&candidates(
+            items.clone(),
+            0,
+            CandidateFontSize::Medium,
+            CandidateLayout::List,
+        ));
+        let last = PageLayoutKey::from_content(&candidates(
+            items,
+            8,
+            CandidateFontSize::Medium,
+            CandidateLayout::List,
+        ));
         assert_eq!(first, last);
     }
 
     #[test]
     fn page_layout_key_ignores_selection_within_a_grid_page() {
         let items = items(40);
-        let first =
-            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::Grid));
-        let last =
-            PageLayoutKey::from_content(&candidates(items, 35, CandidateFontSize::Medium, CandidateLayout::Grid));
+        let first = PageLayoutKey::from_content(&candidates(
+            items.clone(),
+            0,
+            CandidateFontSize::Medium,
+            CandidateLayout::Grid,
+        ));
+        let last = PageLayoutKey::from_content(&candidates(
+            items,
+            35,
+            CandidateFontSize::Medium,
+            CandidateLayout::Grid,
+        ));
         assert_eq!(first, last);
     }
 
     #[test]
     fn page_layout_key_changes_when_the_page_changes() {
         let items = items(20);
-        let first =
-            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::List));
-        let next =
-            PageLayoutKey::from_content(&candidates(items, 9, CandidateFontSize::Medium, CandidateLayout::List));
+        let first = PageLayoutKey::from_content(&candidates(
+            items.clone(),
+            0,
+            CandidateFontSize::Medium,
+            CandidateLayout::List,
+        ));
+        let next = PageLayoutKey::from_content(&candidates(
+            items,
+            9,
+            CandidateFontSize::Medium,
+            CandidateLayout::List,
+        ));
         assert_ne!(first, next);
     }
 
     #[test]
     fn page_layout_key_changes_with_font_layout_and_items() {
         let items = items(20);
-        let base =
-            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::List));
-        let font =
-            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Large, CandidateLayout::List));
+        let base = PageLayoutKey::from_content(&candidates(
+            items.clone(),
+            0,
+            CandidateFontSize::Medium,
+            CandidateLayout::List,
+        ));
+        let font = PageLayoutKey::from_content(&candidates(
+            items.clone(),
+            0,
+            CandidateFontSize::Large,
+            CandidateLayout::List,
+        ));
         assert_ne!(base, font);
-        let grid =
-            PageLayoutKey::from_content(&candidates(items.clone(), 0, CandidateFontSize::Medium, CandidateLayout::Grid));
+        let grid = PageLayoutKey::from_content(&candidates(
+            items.clone(),
+            0,
+            CandidateFontSize::Medium,
+            CandidateLayout::Grid,
+        ));
         assert_ne!(base, grid);
         let mut changed = items;
         changed[0] = item("別の候補");

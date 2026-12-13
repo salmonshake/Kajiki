@@ -49,11 +49,17 @@ impl NaiveDate {
     /// Today in the system's local time zone (1970-01-01 if the clock or the
     /// time zone cannot be read).
     pub fn today_local() -> Self {
-        let fallback = Self { year: 1970, month: 1, day: 1 };
+        let fallback = Self {
+            year: 1970,
+            month: 1,
+            day: 1,
+        };
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return fallback;
         };
-        let Ok(secs) = libc::time_t::try_from(now.as_secs()) else { return fallback };
+        let Ok(secs) = libc::time_t::try_from(now.as_secs()) else {
+            return fallback;
+        };
         // SAFETY: `localtime_r` writes only into `tm`, which outlives the call;
         // both pointers are valid and non-null.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };

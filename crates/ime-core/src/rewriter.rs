@@ -157,7 +157,15 @@ pub fn single_kanji_candidates(dict: &Dictionary, reading: &str) -> Vec<Candidat
 pub(crate) fn is_date_reading(reading: &str) -> bool {
     matches!(
         reading,
-        "きょう" | "ほんじつ" | "あした" | "あす" | "みょうにち" | "あさって" | "きのう" | "さくじつ" | "おととい"
+        "きょう"
+            | "ほんじつ"
+            | "あした"
+            | "あす"
+            | "みょうにち"
+            | "あさって"
+            | "きのう"
+            | "さくじつ"
+            | "おととい"
     )
 }
 

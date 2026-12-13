@@ -409,15 +409,16 @@ impl ConnCost for FastConn<'_> {
         let cv = self.conn_view;
         let n_lids = unique_lids.len();
         let mut perm_buf = [u16::MAX; 256];
-        let use_perm = n_lids <= 256 && unique_lids.iter().enumerate().all(|(i, &lid)| {
-            let p = cv.permute_col(bytes, lid);
-            if p < u16::MAX as usize {
-                perm_buf[i] = p as u16;
-                true
-            } else {
-                false
-            }
-        });
+        let use_perm = n_lids <= 256
+            && unique_lids.iter().enumerate().all(|(i, &lid)| {
+                let p = cv.permute_col(bytes, lid);
+                if p < u16::MAX as usize {
+                    perm_buf[i] = p as u16;
+                    true
+                } else {
+                    false
+                }
+            });
         if use_perm && cv.is_fast() {
             let perms = &perm_buf[..n_lids];
             let mut min0_idx = 0usize;
@@ -1033,7 +1034,10 @@ impl ViterbiScratch {
         conn: &mut C,
     ) {
         let stamp = self.next_fwd_stamp(lattice.node_count());
-        let max_pos = lattice.max_pos().max(span.left_rid as usize + 1).max(span.right_lid as usize + 1);
+        let max_pos = lattice
+            .max_pos()
+            .max(span.left_rid as usize + 1)
+            .max(span.right_lid as usize + 1);
         self.ensure_rid_cap(max_pos);
         self.ensure_lid_cap(max_pos);
         self.ensure_pos_cap(span.end);
@@ -1132,7 +1136,11 @@ impl ViterbiScratch {
                 &mut self.local_lid_best[..num_lids],
             );
             let lid_best = &mut self.lid_best[..];
-            for (&lid, &best) in self.unique_lids.iter().zip(&self.local_lid_best[..num_lids]) {
+            for (&lid, &best) in self
+                .unique_lids
+                .iter()
+                .zip(&self.local_lid_best[..num_lids])
+            {
                 lid_best[lid as usize] = best.min(INF);
             }
 
@@ -1291,7 +1299,10 @@ impl ViterbiScratch {
             );
             {
                 let rid_val = &mut self.rid_val[..];
-                for (&rid, &best) in self.bwd_unique_rids.iter().zip(&self.local_rid_best[..num_rids])
+                for (&rid, &best) in self
+                    .bwd_unique_rids
+                    .iter()
+                    .zip(&self.local_rid_best[..num_rids])
                 {
                     rid_val[rid as usize] = best.min(INF);
                 }
@@ -1405,8 +1416,7 @@ impl ViterbiScratch {
                     return;
                 }
                 let total = sat_add(fwd_c, c);
-                if total < INF && (total < best_total || (total == best_total && u_idx < best_u))
-                {
+                if total < INF && (total < best_total || (total == best_total && u_idx < best_u)) {
                     best_total = total;
                     best_u = u_idx;
                 }
@@ -2016,11 +2026,7 @@ pub fn nbest<F: Fn(u16, u16) -> i32>(
 }
 
 /// nbest(lattice, span, 1, conn) の先頭。無ければ None。
-pub fn best_path<F: Fn(u16, u16) -> i32>(
-    lattice: &Lattice,
-    span: Span,
-    conn: &F,
-) -> Option<Path> {
+pub fn best_path<F: Fn(u16, u16) -> i32>(lattice: &Lattice, span: Span, conn: &F) -> Option<Path> {
     nbest(lattice, span, 1, conn).into_iter().next()
 }
 
@@ -2036,8 +2042,7 @@ pub fn pruned_through_costs<F: Fn(u16, u16) -> i32>(
     let mut scratch = ViterbiScratch::default();
     let mut conn_wrapper = FnConn(conn);
     scratch.compute_forward(lattice, span, &mut conn_wrapper);
-    let best_total =
-        scratch.compute_backward_pruned(lattice, span, &mut conn_wrapper, margin)?;
+    let best_total = scratch.compute_backward_pruned(lattice, span, &mut conn_wrapper, margin)?;
     let through = (0..lattice.node_count() as u32)
         .map(|idx| sat_add(scratch.fwd_cost(idx), scratch.bwd_after_cost(idx)))
         .collect();
@@ -2362,11 +2367,7 @@ mod tests {
 
     /// `best_total_cost` / `best_path_1best` must agree with the first result of
     /// the lazy A* search, both in cost and in the node column.
-    fn check_1best_matches_astar<F: Fn(u16, u16) -> i32>(
-        lattice: &Lattice,
-        span: Span,
-        conn: &F,
-    ) {
+    fn check_1best_matches_astar<F: Fn(u16, u16) -> i32>(lattice: &Lattice, span: Span, conn: &F) {
         let mut astar_scratch = ViterbiScratch::default();
         let mut astar_conn = FnConn(conn);
         astar_scratch.compute_forward(lattice, span, &mut astar_conn);
@@ -2418,10 +2419,7 @@ mod tests {
     fn best_1best_matches_astar_cost_ties() {
         // Two whole-span nodes with the same total cost: the smaller node index
         // must win.
-        let nodes = vec![
-            node(0, 2, 1, 1, 10, "あい"),
-            node(0, 2, 2, 2, 10, "あい"),
-        ];
+        let nodes = vec![node(0, 2, 1, 1, 10, "あい"), node(0, 2, 2, 2, 10, "あい")];
         let l = Lattice::from_nodes("あい", nodes);
         check_1best_matches_astar(&l, Span::whole(&l), &|_, _| 0);
 
@@ -2521,8 +2519,7 @@ mod fast_conn_tests {
                 costs[r * n + c] = (-16000 + c as i32 * m) as i16;
             }
         }
-        let mut pos_names: Vec<String> =
-            (0..n).map(|i| format!("名詞,一般,*,*,*,*,{i}")).collect();
+        let mut pos_names: Vec<String> = (0..n).map(|i| format!("名詞,一般,*,*,*,*,{i}")).collect();
         pos_names[0] = "BOS/EOS,*,*,*,*,*,*".to_string();
         pos_names[1] = "名詞,一般,*,*,*,*,1".to_string();
         pos_names[2] = "動詞,自立,*,*,五段・カ行促音便,基本形,*".to_string();
@@ -2564,7 +2561,11 @@ mod fast_conn_tests {
             }
             fast.relax_rids_col(&[(rid, 5)], &lids, &mut best);
             for (&lid, &b) in lids.iter().zip(&best) {
-                assert_eq!(b, sat_add(5, connector.cost(&dict, rid, lid)), "rid={rid} lid={lid}");
+                assert_eq!(
+                    b,
+                    sat_add(5, connector.cost(&dict, rid, lid)),
+                    "rid={rid} lid={lid}"
+                );
             }
         }
     }
@@ -2622,7 +2623,11 @@ mod fast_conn_tests {
 
         assert_eq!(fast_best, fn_best);
         for idx in 0..l.node_count() as u32 {
-            assert_eq!(fast_scratch.fwd_cost(idx), fn_scratch.fwd_cost(idx), "fwd {idx}");
+            assert_eq!(
+                fast_scratch.fwd_cost(idx),
+                fn_scratch.fwd_cost(idx),
+                "fwd {idx}"
+            );
             assert_eq!(
                 fast_scratch.bwd_after_cost(idx),
                 fn_scratch.bwd_after_cost(idx),
@@ -2703,8 +2708,7 @@ mod fast_conn_tests {
         for rank in 0..40 {
             let mut fast_nodes = Vec::new();
             let mut fn_nodes = Vec::new();
-            let fast_path =
-                fast_scratch.next_path_into(&lattice, span, &mut fast, &mut fast_nodes);
+            let fast_path = fast_scratch.next_path_into(&lattice, span, &mut fast, &mut fast_nodes);
             let fn_path = fn_scratch.next_path_into(&lattice, span, &mut fn_conn, &mut fn_nodes);
             assert_eq!(fast_path, fn_path, "n-best {rank}");
             assert_eq!(fast_nodes, fn_nodes, "n-best nodes {rank}");

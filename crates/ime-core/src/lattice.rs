@@ -151,7 +151,10 @@ impl FastLattice {
                 None
             } else {
                 let h = self.homophones[head as usize];
-                Some((HOMOPHONE_BIT | head, h.wcost - self.nodes[index as usize].wcost))
+                Some((
+                    HOMOPHONE_BIT | head,
+                    h.wcost - self.nodes[index as usize].wcost,
+                ))
             }
         } else {
             let cur = self.homophones[(index & !HOMOPHONE_BIT) as usize];
@@ -232,7 +235,14 @@ impl FastLattice {
             });
             self.homophone_head[rep_idx as usize] = h_idx;
             let (tail_idx, count) = self.local_tail[local_rep];
-            self.local_tail[local_rep] = (if tail_idx == u32::MAX { h_idx } else { tail_idx }, count + 1);
+            self.local_tail[local_rep] = (
+                if tail_idx == u32::MAX {
+                    h_idx
+                } else {
+                    tail_idx
+                },
+                count + 1,
+            );
             return;
         }
         let (tail_idx, count) = self.local_tail[local_rep];
@@ -322,7 +332,13 @@ impl FastLattice {
     }
 
     #[inline]
-    pub fn push_node_surface(&self, dict: &Dictionary, reading: &str, node: FastNode, out: &mut String) {
+    pub fn push_node_surface(
+        &self,
+        dict: &Dictionary,
+        reading: &str,
+        node: FastNode,
+        out: &mut String,
+    ) {
         if node.is_user_dict() {
             if let Some(s) = self.user_surfaces.get(node.user_surface_idx()) {
                 out.push_str(s);
@@ -394,7 +410,8 @@ impl FastLattice {
 
         for begin in 0..len {
             self.begin_offsets.push(self.nodes.len() as u32);
-            self.prefix_group_offsets.push(self.prefix_groups.len() as u32);
+            self.prefix_group_offsets
+                .push(self.prefix_groups.len() as u32);
             let ch = self.chars[begin];
 
             if let Some(ud) = user_dict
@@ -529,13 +546,12 @@ impl FastLattice {
                                     (0, 0)
                                 };
                                 let is_num = lid == opts.number_id;
-                                let penalty = if is_num
-                                    && dict.entry_surface_has_ascii_digit(key, tail)
-                                {
-                                    opts.arabic_entry_penalty
-                                } else {
-                                    0
-                                };
+                                let penalty =
+                                    if is_num && dict.entry_surface_has_ascii_digit(key, tail) {
+                                        opts.arabic_entry_penalty
+                                    } else {
+                                        0
+                                    };
                                 let local_rep = self.nodes.len() - before;
                                 self.nodes.push(FastNode {
                                     begin: begin as u16,
@@ -548,9 +564,8 @@ impl FastLattice {
                                 self.homophone_head.push(u32::MAX);
                                 self.local_tail.push((u32::MAX, 1));
                                 if pi < self.pair_table.len() && local_rep <= u16::MAX as usize {
-                                    self.pair_table[pi] = p_stamp_hi
-                                        | (u32::from(is_num) << 16)
-                                        | (local_rep as u32);
+                                    self.pair_table[pi] =
+                                        p_stamp_hi | (u32::from(is_num) << 16) | (local_rep as u32);
                                 }
                             }
                         });
@@ -572,13 +587,12 @@ impl FastLattice {
                                 let rep_idx = (before + local_rep) as u32;
                                 let rep_node = self.nodes[rep_idx as usize];
                                 let is_num = (packed & (1 << 16)) != 0;
-                                let penalty = if is_num
-                                    && dict.entry_surface_has_ascii_digit(key, tail)
-                                {
-                                    opts.arabic_entry_penalty
-                                } else {
-                                    0
-                                };
+                                let penalty =
+                                    if is_num && dict.entry_surface_has_ascii_digit(key, tail) {
+                                        opts.arabic_entry_penalty
+                                    } else {
+                                        0
+                                    };
                                 let mut bpen = 0;
                                 if add_prefix {
                                     bpen += dict.prefix_penalty(rep_node.lid);
@@ -590,11 +604,7 @@ impl FastLattice {
                                 if need_order || self.local_tail[local_rep].1 < hom_cap {
                                     let wcost = i32::from(cost) + penalty + bpen;
                                     self.push_homophone_ordered(
-                                        local_rep,
-                                        rep_idx,
-                                        wcost,
-                                        raw_tail,
-                                        need_order,
+                                        local_rep, rep_idx, wcost, raw_tail, need_order,
                                     );
                                 }
                             } else {
@@ -607,13 +617,12 @@ impl FastLattice {
                                     (0, 0)
                                 };
                                 let is_num = lid == opts.number_id;
-                                let penalty = if is_num
-                                    && dict.entry_surface_has_ascii_digit(key, tail)
-                                {
-                                    opts.arabic_entry_penalty
-                                } else {
-                                    0
-                                };
+                                let penalty =
+                                    if is_num && dict.entry_surface_has_ascii_digit(key, tail) {
+                                        opts.arabic_entry_penalty
+                                    } else {
+                                        0
+                                    };
                                 let mut bpen = 0;
                                 if add_prefix {
                                     bpen += dict.prefix_penalty(lid);
@@ -634,9 +643,8 @@ impl FastLattice {
                                 self.homophone_head.push(u32::MAX);
                                 self.local_tail.push((u32::MAX, 1));
                                 if pi < self.pair_table.len() && local_rep <= u16::MAX as usize {
-                                    self.pair_table[pi] = p_stamp_hi
-                                        | (u32::from(is_num) << 16)
-                                        | (local_rep as u32);
+                                    self.pair_table[pi] =
+                                        p_stamp_hi | (u32::from(is_num) << 16) | (local_rep as u32);
                                 }
                             }
                         });
@@ -645,7 +653,8 @@ impl FastLattice {
                 let after = self.nodes.len();
                 if after > before {
                     self.end_counts[end] += (after - before) as u32;
-                    self.end_runs.push((end as u16, before as u32, after as u32));
+                    self.end_runs
+                        .push((end as u16, before as u32, after as u32));
                 }
             });
 
@@ -694,7 +703,8 @@ impl FastLattice {
             }
         }
         self.begin_offsets.push(self.nodes.len() as u32);
-        self.prefix_group_offsets.push(self.prefix_groups.len() as u32);
+        self.prefix_group_offsets
+            .push(self.prefix_groups.len() as u32);
         self.finalize_end_csr_from_runs(len);
     }
 
@@ -743,11 +753,7 @@ impl FastLattice {
     }
 
     /// Builds a fresh `FastLattice` using the current rayon pool for start positions.
-    pub fn build_parallel(
-        dict: &Dictionary,
-        reading: &str,
-        opts: &LatticeOptions,
-    ) -> Self {
+    pub fn build_parallel(dict: &Dictionary, reading: &str, opts: &LatticeOptions) -> Self {
         Self::build_parallel_with_user_dict(dict, reading, opts, None)
     }
 
@@ -1328,7 +1334,10 @@ fn nodes_at(
     // Digit runs become one number node, and only at the start of the run.
     if chars[begin].is_ascii_digit() {
         if begin == 0 || !chars[begin - 1].is_ascii_digit() {
-            let run = chars[begin..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let run = chars[begin..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
             out.push(Node {
                 begin,
                 end: begin + run,
@@ -1346,11 +1355,12 @@ fn nodes_at(
         let key = &rest[..m.len];
         let end = begin + key.chars().count();
         for t in dict.tokens(key, m.first, m.count) {
-            let penalty = if t.lid == opts.number_id && t.surface.bytes().any(|b| b.is_ascii_digit()) {
-                opts.arabic_entry_penalty
-            } else {
-                0
-            };
+            let penalty =
+                if t.lid == opts.number_id && t.surface.bytes().any(|b| b.is_ascii_digit()) {
+                    opts.arabic_entry_penalty
+                } else {
+                    0
+                };
             out.push(Node {
                 begin,
                 end,
@@ -1375,10 +1385,16 @@ fn nodes_at(
     };
     let first_script = script(chars[begin]);
     if first_script != 0 {
-        let run = chars[begin..].iter().take_while(|&&c| script(c) == first_script).count();
+        let run = chars[begin..]
+            .iter()
+            .take_while(|&&c| script(c) == first_script)
+            .count();
         if run > 1 {
             let surface: String = chars[begin..begin + run].iter().collect();
-            if !out.iter().any(|n| n.end == begin + run && n.surface == surface) {
+            if !out
+                .iter()
+                .any(|n| n.end == begin + run && n.surface == surface)
+            {
                 out.push(Node {
                     begin,
                     end: begin + run,
@@ -1457,10 +1473,18 @@ mod tests {
         for pos in 0..lattice.len() {
             assert!(!lattice.begin_nodes(pos).is_empty(), "position {pos}");
         }
-        let ha: Vec<&Node> = lattice.begin_nodes(3).iter().map(|&i| lattice.node(i)).collect();
-        assert!(ha.iter().any(|n| n.surface == "は" && n.source != NodeSource::Unknown));
+        let ha: Vec<&Node> = lattice
+            .begin_nodes(3)
+            .iter()
+            .map(|&i| lattice.node(i))
+            .collect();
         assert!(
-            !ha.iter().any(|n| n.surface == "は" && n.source == NodeSource::Unknown),
+            ha.iter()
+                .any(|n| n.surface == "は" && n.source != NodeSource::Unknown)
+        );
+        assert!(
+            !ha.iter()
+                .any(|n| n.surface == "は" && n.source == NodeSource::Unknown),
             "no duplicate unknown node when the dictionary has the same surface"
         );
     }
@@ -1478,7 +1502,10 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!((numbers[0].begin, numbers[0].end), (0, 3));
         assert_eq!(numbers[0].surface, "123");
-        assert_eq!(numbers[0].lid, 4, "test id.def has no アラビア数字, so 名詞,数 is used");
+        assert_eq!(
+            numbers[0].lid, 4,
+            "test id.def has no アラビア数字, so 名詞,数 is used"
+        );
         assert!(lattice.begin_nodes(1).is_empty());
     }
 
@@ -1486,9 +1513,19 @@ mod tests {
     fn adjustment_changes_word_cost() {
         let dict = subset_dictionary();
         let opts = LatticeOptions::for_dictionary(&dict);
-        let adjust = |r: &str, s: &str| if r == "きょう" && s == "京" { -3000 } else { 0 };
+        let adjust = |r: &str, s: &str| {
+            if r == "きょう" && s == "京" {
+                -3000
+            } else {
+                0
+            }
+        };
         let lattice = build_lattice(&dict, "きょう", &opts, &adjust, false);
-        let kyo = lattice.nodes().iter().find(|n| n.surface == "京").expect("京");
+        let kyo = lattice
+            .nodes()
+            .iter()
+            .find(|n| n.surface == "京")
+            .expect("京");
         assert_eq!(kyo.wcost, 2500);
     }
 
@@ -1497,7 +1534,12 @@ mod tests {
         let dict = subset_dictionary();
         let opts = LatticeOptions::for_dictionary(&dict);
         let lattice = build_lattice(&dict, "テスト", &opts, &no_adjust, false);
-        assert!(lattice.nodes().iter().any(|n| n.surface == "テスト" && (n.begin, n.end) == (0, 3)));
+        assert!(
+            lattice
+                .nodes()
+                .iter()
+                .any(|n| n.surface == "テスト" && (n.begin, n.end) == (0, 3))
+        );
     }
 
     #[test]

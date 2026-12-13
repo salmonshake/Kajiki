@@ -739,7 +739,10 @@ impl<C: Converter> Session<C> {
     /// as choosing it with Tab and pressing Enter. Out of range or no panel →
     /// `handled: false`, nothing changes.
     pub fn select_prediction(&mut self, index: usize) -> Response {
-        let valid = self.prediction.as_ref().is_some_and(|p| index < p.items.len())
+        let valid = self
+            .prediction
+            .as_ref()
+            .is_some_and(|p| index < p.items.len())
             && matches!(self.state, State::Empty | State::Composing(_));
         if !valid {
             return self.respond(false, None);

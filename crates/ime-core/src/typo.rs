@@ -230,9 +230,9 @@ impl BeamState {
     #[inline]
     fn push_byte(&mut self, b: u8, lm: &TypoLm<'_>) {
         if (self.len as usize) < self.buf.len() {
-            self.lm_delta = self
-                .lm_delta
-                .saturating_add(lm.step_delta(self.prev2(), self.prev1(), b));
+            self.lm_delta =
+                self.lm_delta
+                    .saturating_add(lm.step_delta(self.prev2(), self.prev1(), b));
             self.buf[self.len as usize] = b;
             self.len += 1;
             debug_assert!(self.buf[self.len as usize..].iter().all(|&x| x == 0));

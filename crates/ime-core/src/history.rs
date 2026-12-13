@@ -352,12 +352,18 @@ fn read_private_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
         .open(path)?;
     let len = file.metadata()?.len();
     if len > max_bytes {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "history file is too large"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "history file is too large",
+        ));
     }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "history file is too large"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "history file is too large",
+        ));
     }
     Ok(bytes)
 }
@@ -367,14 +373,24 @@ fn remove_old_corrupt_backups(path: &Path, keep: usize) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return;
     };
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let prefix = format!("{name}.corrupt-");
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut backups: Vec<(u64, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let file_name = entry.file_name();
-            let secs = file_name.to_str()?.strip_prefix(&prefix)?.parse::<u64>().ok()?;
+            let secs = file_name
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .parse::<u64>()
+                .ok()?;
             Some((secs, entry.path()))
         })
         .collect();
@@ -1504,7 +1520,12 @@ impl UserHistory {
         let input: UserHistoryJsonInput = serde_json::from_slice(bytes).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("invalid JSON at line {}, column {} ({:?})", e.line(), e.column(), e.classify()),
+                format!(
+                    "invalid JSON at line {}, column {} ({:?})",
+                    e.line(),
+                    e.column(),
+                    e.classify()
+                ),
             )
         })?;
         Ok(Self::from_parts(
@@ -1546,8 +1567,8 @@ impl UserHistory {
     /// `<path>.tmp` (user-only), fsync, rename.
     pub fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
         use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1601,9 +1622,7 @@ impl UserHistory {
         match read_private_file(path, MAX_HISTORY_FILE_BYTES) {
             Ok(bytes) => {
                 if bytes.starts_with(SNAPSHOT_MAGIC) {
-                    if bytes.len() >= 12
-                        && le_u32_at(&bytes, 8)? == SNAPSHOT_VERSION_ENCRYPTED
-                    {
+                    if bytes.len() >= 12 && le_u32_at(&bytes, 8)? == SNAPSHOT_VERSION_ENCRYPTED {
                         decode_encrypted(&bytes, cipher)
                     } else {
                         decode_binary(&bytes)
@@ -1644,7 +1663,10 @@ fn decode_encrypted(
     if bytes.len() < ENCRYPTED_HEADER_LEN || le_u32_at(bytes, 20)? != 0 {
         return Err(invalid_snapshot());
     }
-    let plain = cipher.open(&bytes[..ENCRYPTED_HEADER_LEN], &bytes[ENCRYPTED_HEADER_LEN..])?;
+    let plain = cipher.open(
+        &bytes[..ENCRYPTED_HEADER_LEN],
+        &bytes[ENCRYPTED_HEADER_LEN..],
+    )?;
     let history = decode_binary(&plain)?;
     if le_u64_at(bytes, 12)? != history.reset_seq() {
         return Err(invalid_snapshot());
@@ -1654,10 +1676,7 @@ fn decode_encrypted(
 
 /// Encrypts a complete v1 `snapshot` into a v2 snapshot: the clear header
 /// (magic, version 2, reset_seq, reserved) followed by the sealed v1 bytes.
-pub fn encrypt_snapshot(
-    snapshot: &[u8],
-    cipher: &dyn HistoryCipher,
-) -> std::io::Result<Vec<u8>> {
+pub fn encrypt_snapshot(snapshot: &[u8], cipher: &dyn HistoryCipher) -> std::io::Result<Vec<u8>> {
     if snapshot.len() < 20
         || snapshot.get(..8) != Some(SNAPSHOT_MAGIC.as_slice())
         || le_u32_at(snapshot, 8)? != SNAPSHOT_VERSION

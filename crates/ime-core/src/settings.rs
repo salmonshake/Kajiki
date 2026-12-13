@@ -306,7 +306,9 @@ impl Settings {
                 // file, but a key could be anything.
                 Ok((settings, ignored)) => (
                     settings,
-                    Some(format!("settings file has {ignored} unusable field(s); those use defaults")),
+                    Some(format!(
+                        "settings file has {ignored} unusable field(s); those use defaults"
+                    )),
                 ),
                 Err(e) => (
                     Self::default(),
@@ -522,7 +524,10 @@ mod tests {
     #[test]
     fn ui_language_parses_known_values() {
         for (json, expected) in [
-            (br#"{"ui_language":"system"}"#.as_slice(), UiLanguage::System),
+            (
+                br#"{"ui_language":"system"}"#.as_slice(),
+                UiLanguage::System,
+            ),
             (br#"{"ui_language":"ja"}"#.as_slice(), UiLanguage::Ja),
             (br#"{"ui_language":"en"}"#.as_slice(), UiLanguage::En),
         ] {

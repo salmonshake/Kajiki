@@ -57,11 +57,7 @@ fn write_ext_len(w: &mut BitWriter, v: usize) {
 
 fn read_ext_len(r: &mut BitReader<'_>) -> usize {
     let b = r.read_bits(8) as usize;
-    if b < 255 {
-        b
-    } else {
-        r.read_bits(16) as usize
-    }
+    if b < 255 { b } else { r.read_bits(16) as usize }
 }
 
 /// Encodes `multi` and `once` string slices into the `STRS` section payload.
@@ -137,7 +133,11 @@ pub(crate) fn encode(multi: &[&str], once: &[&str]) -> Result<Vec<u8>> {
             multi_hdr_freqs[MULTI_HDR_ESC] += 1;
         }
         let rem = cs[lcp..].iter().map(|c| char_to_id[c]).collect();
-        multi_items.push(EncItem { lcp, ref_back: 1, rem });
+        multi_items.push(EncItem {
+            lcp,
+            ref_back: 1,
+            rem,
+        });
     }
 
     let mut once_items: Vec<EncItem> = Vec::with_capacity(once_chars.len());
@@ -160,7 +160,8 @@ pub(crate) fn encode(multi: &[&str], once: &[&str]) -> Result<Vec<u8>> {
     let once_hdr_huff = HuffEncoder::from_freqs(&once_hdr_freqs);
 
     // 3. Encode MULTI blocks into one bitstream.
-    let mut multi_block_bits: Vec<u32> = Vec::with_capacity(multi_items.len().div_ceil(MULTI_BLOCK_SIZE));
+    let mut multi_block_bits: Vec<u32> =
+        Vec::with_capacity(multi_items.len().div_ceil(MULTI_BLOCK_SIZE));
     let mut multi_w = BitWriter::with_capacity_bytes(multi_items.len() * 3);
     for (i, item) in multi_items.iter().enumerate() {
         if i % MULTI_BLOCK_SIZE == 0 {
@@ -186,7 +187,8 @@ pub(crate) fn encode(multi: &[&str], once: &[&str]) -> Result<Vec<u8>> {
     let (multi_stream, _) = multi_w.finish();
 
     // 4. Encode ONCE blocks into one bitstream.
-    let mut once_block_bits: Vec<u32> = Vec::with_capacity(once_items.len().div_ceil(ONCE_BLOCK_SIZE));
+    let mut once_block_bits: Vec<u32> =
+        Vec::with_capacity(once_items.len().div_ceil(ONCE_BLOCK_SIZE));
     let mut once_w = BitWriter::with_capacity_bytes(once_items.len() * 4);
     for (i, item) in once_items.iter().enumerate() {
         let pos_in_blk = i % ONCE_BLOCK_SIZE;
@@ -204,7 +206,10 @@ pub(crate) fn encode(multi: &[&str], once: &[&str]) -> Result<Vec<u8>> {
             if item.lcp == 0 && rl < ONCE_LCP0_MAX {
                 once_hdr_huff.write(&mut once_w, rl);
             } else if (1..=ONCE_LCP_MAX).contains(&item.lcp) && rl < ONCE_REM_MAX {
-                once_hdr_huff.write(&mut once_w, ONCE_LCP0_MAX + (item.lcp - 1) * ONCE_REM_MAX + rl);
+                once_hdr_huff.write(
+                    &mut once_w,
+                    ONCE_LCP0_MAX + (item.lcp - 1) * ONCE_REM_MAX + rl,
+                );
                 if pos_in_blk == 2 {
                     once_w.push_bits((item.ref_back - 1) as u64, 1);
                 } else if pos_in_blk >= 3 {
@@ -309,7 +314,11 @@ impl StringPool {
         let mut at = start + HEADER_BYTES;
         let char_table_off = at;
         let char_table_end = at
-            .checked_add(char_count.checked_mul(4).ok_or_else(|| format_err("strs overflow"))?)
+            .checked_add(
+                char_count
+                    .checked_mul(4)
+                    .ok_or_else(|| format_err("strs overflow"))?,
+            )
             .filter(|&e| e <= end)
             .ok_or_else(|| format_err("string char table truncated"))?;
         for c in bytes[char_table_off..char_table_end].as_chunks::<4>().0 {
@@ -623,7 +632,10 @@ mod tests {
             pool.push_into(&sec, i, &mut got);
             assert_eq!(&got, want, "multi {i}");
             assert!(pool.eq_str(&sec, i, want));
-            assert_eq!(pool.has_ascii_digit(&sec, i), want.bytes().any(|b| b.is_ascii_digit()));
+            assert_eq!(
+                pool.has_ascii_digit(&sec, i),
+                want.bytes().any(|b| b.is_ascii_digit())
+            );
         }
         for (i, want) in once.iter().enumerate() {
             let id = multi.len() + i;
@@ -631,7 +643,10 @@ mod tests {
             pool.push_into(&sec, id, &mut got);
             assert_eq!(&got, want, "once {i}");
             assert!(pool.eq_str(&sec, id, want));
-            assert_eq!(pool.has_ascii_digit(&sec, id), want.bytes().any(|b| b.is_ascii_digit()));
+            assert_eq!(
+                pool.has_ascii_digit(&sec, id),
+                want.bytes().any(|b| b.is_ascii_digit())
+            );
         }
     }
 }

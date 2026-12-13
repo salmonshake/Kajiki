@@ -66,8 +66,15 @@ impl Matcher for DictMatcher<'_> {
 
     #[inline]
     fn is_adverb(&self, c: &Candidate) -> bool {
-        self.adverb_ids.get(c.lid as usize).copied().unwrap_or(false)
-            && self.adverb_ids.get(c.rid as usize).copied().unwrap_or(false)
+        self.adverb_ids
+            .get(c.lid as usize)
+            .copied()
+            .unwrap_or(false)
+            && self
+                .adverb_ids
+                .get(c.rid as usize)
+                .copied()
+                .unwrap_or(false)
     }
 
     #[inline]
@@ -219,8 +226,21 @@ fn is_number(c: char) -> bool {
     script(c) == Script::Number
         || matches!(
             c,
-            '〇' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'
-                | '千' | '万' | '億' | '兆'
+            '〇' | '一'
+                | '二'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+                | '万'
+                | '億'
+                | '兆'
         )
 }
 
@@ -569,7 +589,8 @@ fn push_lookup_tokens(
             return true;
         }
     }
-    if content.ends_with('し') && top_content.ends_with('し') && aux == "た" && top_aux == "た" {
+    if content.ends_with('し') && top_content.ends_with('し') && aux == "た" && top_aux == "た"
+    {
         if side == Side::Right {
             let stem = take_chars(content, content_len.saturating_sub(1));
             if !stem.is_empty() && stem.chars().all(|c| script(c) == Script::Kanji) {
@@ -766,7 +787,11 @@ fn from_prev<M: Matcher>(
         return false;
     }
     scratch.left_arena.clear();
-    normalize_into(&segments[prev_index].candidates[0].surface, true, &mut scratch.left_arena);
+    normalize_into(
+        &segments[prev_index].candidates[0].surface,
+        true,
+        &mut scratch.left_arena,
+    );
     let Some(token) = ctx.prefix_token(&scratch.left_arena) else {
         return false;
     };

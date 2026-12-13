@@ -338,7 +338,10 @@ impl KeychainCipher {
             )
         };
         if status != KCC_SUCCESS || moved > out.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "history cipher failed"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history cipher failed",
+            ));
         }
         out.truncate(moved);
         Ok(out)
@@ -363,16 +366,20 @@ impl HistoryCipher for KeychainCipher {
     }
 
     fn open(&self, aad: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "history authentication failed");
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, "history authentication failed");
         if sealed.len() < IV_LEN + BLOCK_LEN + TAG_LEN {
             return Err(invalid());
         }
         let (iv, rest) = sealed.split_at(IV_LEN);
         let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
-        if ciphertext.len() % BLOCK_LEN != 0 || !constant_time_eq(&self.tag(aad, iv, ciphertext), tag) {
+        if ciphertext.len() % BLOCK_LEN != 0
+            || !constant_time_eq(&self.tag(aad, iv, ciphertext), tag)
+        {
             return Err(invalid());
         }
-        self.crypt(KCC_DECRYPT, iv, ciphertext).map_err(|_| invalid())
+        self.crypt(KCC_DECRYPT, iv, ciphertext)
+            .map_err(|_| invalid())
     }
 }
 
@@ -396,7 +403,10 @@ mod tests {
             let sealed = c.seal(b"header", &plain).unwrap();
             assert_eq!(c.open(b"header", &sealed).unwrap(), plain, "len {len}");
             if len >= 16 {
-                assert!(!sealed.windows(16).any(|w| w == &plain[..16]), "plaintext leaked");
+                assert!(
+                    !sealed.windows(16).any(|w| w == &plain[..16]),
+                    "plaintext leaked"
+                );
             }
         }
     }
@@ -404,13 +414,18 @@ mod tests {
     #[test]
     fn fresh_iv_every_time() {
         let c = cipher();
-        assert_ne!(c.seal(b"", b"same text").unwrap(), c.seal(b"", b"same text").unwrap());
+        assert_ne!(
+            c.seal(b"", b"same text").unwrap(),
+            c.seal(b"", b"same text").unwrap()
+        );
     }
 
     #[test]
     fn tampering_is_detected() {
         let c = cipher();
-        let sealed = c.seal(b"aad", b"the history body, long enough for two blocks").unwrap();
+        let sealed = c
+            .seal(b"aad", b"the history body, long enough for two blocks")
+            .unwrap();
         for at in [0, IV_LEN, sealed.len() / 2, sealed.len() - 1] {
             let mut bad = sealed.clone();
             bad[at] ^= 0x01;

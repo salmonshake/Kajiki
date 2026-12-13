@@ -167,18 +167,12 @@ mod tests {
             PosClass::classify("動詞,非自立,*,*,一段,基本形,*"),
             PosClass::VerbDependent
         );
-        assert_eq!(
-            PosClass::classify("BOS/EOS,*,*,*,*,*,*"),
-            PosClass::BosEos
-        );
+        assert_eq!(PosClass::classify("BOS/EOS,*,*,*,*,*,*"), PosClass::BosEos);
         assert_eq!(
             PosClass::classify("接頭詞,名詞接続,*,*,*,*,*"),
             PosClass::Prefix
         );
-        assert_eq!(
-            PosClass::classify("フィラー,*,*,*,*,*,*"),
-            PosClass::Other
-        );
+        assert_eq!(PosClass::classify("フィラー,*,*,*,*,*,*"), PosClass::Other);
         assert_eq!(PosClass::classify(""), PosClass::Other);
     }
 
@@ -202,7 +196,8 @@ mod tests {
 
     #[test]
     fn parse_id_def_basic() {
-        let input = "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,一般,*,*,*,*,*\r\n\n3 助詞,格助詞,一般,*,*,*,*\n";
+        let input =
+            "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,一般,*,*,*,*,*\r\n\n3 助詞,格助詞,一般,*,*,*,*\n";
         let res = parse_id_def(input).unwrap();
         assert_eq!(res.len(), 4);
         assert_eq!(res[0], "BOS/EOS,*,*,*,*,*,*");

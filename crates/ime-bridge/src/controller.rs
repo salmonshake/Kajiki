@@ -13,7 +13,7 @@ use objc2::runtime::{AnyObject, Bool};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
-use objc2_app_kit::{NSMenu, NSMenuItem, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSPoint, NSRange,
     NSRect, NSSize, NSString,
@@ -29,7 +29,6 @@ const HILITE_RAW_TEXT: isize = 2;
 const HILITE_CONVERTED_TEXT: isize = 4;
 const HILITE_SELECTED_CONVERTED_TEXT: isize = 5;
 
-
 thread_local! {
     /// The controller whose candidate window is showing (main thread only), so
     /// a click on the panel reaches the right session and client.
@@ -41,7 +40,9 @@ thread_local! {
 
 /// Runs `f` with the panel, creating it first if needed.
 fn with_panel(f: impl FnOnce(&Panel)) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     PANEL.with(|cell| f(cell.get_or_init(|| Panel::new(mtm))));
 }
 
@@ -53,7 +54,9 @@ pub fn warm_up(_mtm: MainThreadMarker) {
 /// Applies a click on candidate `index` to the controller that showed the
 /// window. Runs on the main thread (from the panel's mouseDown:).
 pub fn candidate_clicked(index: usize) {
-    let Some(controller) = ACTIVE.with(|a| a.borrow().as_ref().and_then(Weak::load)) else { return };
+    let Some(controller) = ACTIVE.with(|a| a.borrow().as_ref().and_then(Weak::load)) else {
+        return;
+    };
     // SAFETY: `-[IMKInputController client]` returns the current client, which
     // conforms to IMKTextInput.
     let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
@@ -62,7 +65,9 @@ pub fn candidate_clicked(index: usize) {
         controller.sync_settings();
         let response = {
             let mut session = controller.ivars().session.borrow_mut();
-            let Some(session) = session.as_mut() else { return };
+            let Some(session) = session.as_mut() else {
+                return;
+            };
             session.select_candidate(index)
         };
         if response.handled {
@@ -74,7 +79,9 @@ pub fn candidate_clicked(index: usize) {
 /// Applies a click on prediction `index` (while typing or right after a
 /// commit) to the controller that showed the panel.
 pub fn prediction_clicked(index: usize) {
-    let Some(controller) = ACTIVE.with(|a| a.borrow().as_ref().and_then(Weak::load)) else { return };
+    let Some(controller) = ACTIVE.with(|a| a.borrow().as_ref().and_then(Weak::load)) else {
+        return;
+    };
     // SAFETY: `-[IMKInputController client]` returns the current client, which
     // conforms to IMKTextInput.
     let client: Option<Retained<AnyObject>> = unsafe { msg_send![&*controller, client] };
@@ -83,7 +90,9 @@ pub fn prediction_clicked(index: usize) {
         controller.sync_settings();
         let response = {
             let mut session = controller.ivars().session.borrow_mut();
-            let Some(session) = session.as_mut() else { return };
+            let Some(session) = session.as_mut() else {
+                return;
+            };
             session.select_prediction(index)
         };
         if response.handled {
@@ -287,7 +296,10 @@ impl Controller {
             option: flags.contains(NSEventModifierFlags::Option),
             command: flags.contains(NSEventModifierFlags::Command),
         };
-        let characters = event.characters().map(|s| s.to_string()).unwrap_or_default();
+        let characters = event
+            .characters()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         let Some(key) = map_key(event.keyCode(), &characters, mods) else {
             let dismissed = self
                 .ivars()
@@ -302,10 +314,14 @@ impl Controller {
         };
         let response = {
             let mut session = self.ivars().session.borrow_mut();
-            let Some(session) = session.as_mut() else { return Bool::NO };
+            let Some(session) = session.as_mut() else {
+                return Bool::NO;
+            };
             session.handle(key)
         };
-        if crate::debug_log_enabled() && let Some(engine) = engine() {
+        if crate::debug_log_enabled()
+            && let Some(engine) = engine()
+        {
             crate::debug_log(&format!(
                 "key {:?}: handled={} commit={} preedit_parts={} predictions={} candidates={} boundaries={} bigram_keys={}",
                 debug_key_kind(key),
@@ -377,7 +393,12 @@ impl Controller {
 
     /// Commits whatever is pending (focus moved, app switched) and hides the UI.
     fn commit_pending(&self, sender: Option<&AnyObject>) {
-        let text = self.ivars().session.borrow_mut().as_mut().and_then(|s| s.commit_all());
+        let text = self
+            .ivars()
+            .session
+            .borrow_mut()
+            .as_mut()
+            .and_then(|s| s.commit_all());
         if let (Some(text), Some(client)) = (text, sender)
             && !text.is_empty()
         {
@@ -472,7 +493,9 @@ impl Controller {
                 || self.ivars().had_marked_text.get());
         if should_set_marked {
             self.set_marked_text(response, client);
-            self.ivars().had_marked_text.set(!response.preedit.is_empty());
+            self.ivars()
+                .had_marked_text
+                .set(!response.preedit.is_empty());
         }
         if let Some(view) = &response.candidates {
             let anchor = caret_rect(client, response.preedit.focus_utf16());
@@ -656,10 +679,14 @@ fn caret_rect_at_selection(client: &AnyObject) -> Option<Rect> {
     }
     let query = NSRange::new(sel_range.location, 0);
     let mut actual = NSRange::new(0, 0);
-    let rect: NSRect = unsafe {
-        msg_send![client, firstRectForCharacterRange: query, actualRange: &mut actual]
-    };
-    let rect = Rect::new(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
+    let rect: NSRect =
+        unsafe { msg_send![client, firstRectForCharacterRange: query, actualRange: &mut actual] };
+    let rect = Rect::new(
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    );
     is_valid_anchor(rect).then_some(rect)
 }
 
@@ -668,18 +695,29 @@ fn caret_rect_at_selection(client: &AnyObject) -> Option<Rect> {
 fn caret_rect(client: &AnyObject, index: usize) -> Rect {
     let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
     // SAFETY: the client conforms to IMKTextInput; the method fills `rect`.
-    let _: Option<Retained<AnyObject>> =
-        unsafe { msg_send![client, attributesForCharacterIndex: index, lineHeightRectangle: &mut rect] };
-    Rect::new(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+    let _: Option<Retained<AnyObject>> = unsafe {
+        msg_send![client, attributesForCharacterIndex: index, lineHeightRectangle: &mut rect]
+    };
+    Rect::new(
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    )
 }
 
 fn item(c: &ime_core::Candidate) -> Item {
-    Item { text: c.surface.clone(), annotation: annotation(c.source) }
+    Item {
+        text: c.surface.clone(),
+        annotation: annotation(c.source),
+    }
 }
 
 fn annotation(source: CandidateSource) -> Option<Annotation> {
     match source {
-        CandidateSource::HalfWidth | CandidateSource::HalfWidthKatakana => Some(Annotation::HalfWidth),
+        CandidateSource::HalfWidth | CandidateSource::HalfWidthKatakana => {
+            Some(Annotation::HalfWidth)
+        }
         CandidateSource::FullWidth => Some(Annotation::FullWidth),
         CandidateSource::Date => Some(Annotation::Date),
         CandidateSource::Emoji => Some(Annotation::Emoji),
@@ -710,7 +748,6 @@ fn debug_key_kind(key: ime_session::Key) -> &'static str {
 mod tests {
     use super::*;
 
-
     #[test]
     fn mode_names_round_trip() {
         for mode in [
@@ -740,8 +777,14 @@ mod tests {
     #[test]
     fn annotation_covers_emoji_symbol_and_emoticon() {
         assert_eq!(annotation(CandidateSource::Emoji), Some(Annotation::Emoji));
-        assert_eq!(annotation(CandidateSource::Symbol), Some(Annotation::Symbol));
-        assert_eq!(annotation(CandidateSource::Emoticon), Some(Annotation::Emoticon));
+        assert_eq!(
+            annotation(CandidateSource::Symbol),
+            Some(Annotation::Symbol)
+        );
+        assert_eq!(
+            annotation(CandidateSource::Emoticon),
+            Some(Annotation::Emoticon)
+        );
     }
 
     #[test]
@@ -758,7 +801,9 @@ mod tests {
 
     #[test]
     fn annotation_marks_typo_correction() {
-        assert_eq!(annotation(CandidateSource::TypoCorrection), Some(Annotation::Corrected));
+        assert_eq!(
+            annotation(CandidateSource::TypoCorrection),
+            Some(Annotation::Corrected)
+        );
     }
-
 }

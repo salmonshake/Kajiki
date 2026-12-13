@@ -34,7 +34,9 @@ impl BoundaryTable {
             return true;
         }
         let bit = r * self.size + l;
-        self.bits.get(bit / 8).is_none_or(|b| b & (1 << (bit % 8)) != 0)
+        self.bits
+            .get(bit / 8)
+            .is_none_or(|b| b & (1 << (bit % 8)) != 0)
     }
 }
 
@@ -98,20 +100,22 @@ pub fn compile_boundaries(rules: &[SegmenterRule], pos_names: &[String]) -> Resu
     }
     let mut rows = vec![true; size * size];
     if size > 0 {
-        rows.par_chunks_mut(size).enumerate().for_each(|(rid, row)| {
-            let applicable: Vec<&(Vec<bool>, Vec<bool>, bool)> =
-                compiled.iter().filter(|(l, _, _)| l[rid]).collect();
-            for (lid, cell) in row.iter_mut().enumerate() {
-                *cell = if rid == 0 || lid == 0 {
-                    true
-                } else {
-                    applicable
-                        .iter()
-                        .find(|(_, r, _)| r[lid])
-                        .is_none_or(|(_, _, boundary)| *boundary)
-                };
-            }
-        });
+        rows.par_chunks_mut(size)
+            .enumerate()
+            .for_each(|(rid, row)| {
+                let applicable: Vec<&(Vec<bool>, Vec<bool>, bool)> =
+                    compiled.iter().filter(|(l, _, _)| l[rid]).collect();
+                for (lid, cell) in row.iter_mut().enumerate() {
+                    *cell = if rid == 0 || lid == 0 {
+                        true
+                    } else {
+                        applicable
+                            .iter()
+                            .find(|(_, r, _)| r[lid])
+                            .is_none_or(|(_, _, boundary)| *boundary)
+                    };
+                }
+            });
     }
     let mut bits = vec![0u8; (size * size).div_ceil(8)];
     for (i, _) in rows.iter().enumerate().filter(|(_, b)| **b) {

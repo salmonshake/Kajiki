@@ -127,7 +127,10 @@ impl AlphabetCodec {
             ([idx as u8, 0], 1)
         } else {
             let rest = idx - self.one_byte;
-            ([(self.one_byte + (rest >> 8)) as u8, (rest & 0xFF) as u8], 2)
+            (
+                [(self.one_byte + (rest >> 8)) as u8, (rest & 0xFF) as u8],
+                2,
+            )
         }
     }
 
@@ -419,39 +422,39 @@ pub(crate) fn build(readings: &[&str]) -> Result<(Vec<u8>, Vec<usize>)> {
         + (cold_occ * tail_node_bits as usize).div_ceil(8)
         + 8;
 
-    let (hot_tail_table, is_cold_bytes, hot_tails, cold_tails_bytes) =
-        if tail_node_bits > 8 && hot_k > 0 && two_tier_est < flat_bytes {
-            let table: Vec<u32> = freq_list[..hot_k].iter().map(|&(tn, _)| tn).collect();
-            let hot_map: HashMap<u32, u8> = table
-                .iter()
-                .enumerate()
-                .map(|(i, &tn)| (tn, i as u8))
-                .collect();
-            let mut is_cold_bits = vec![0u64; tail_nodes.len().div_ceil(64)];
-            let mut h_tails = Vec::with_capacity(hot_occ);
-            let mut c_writer = BitWriter::with_capacity_bytes(
-                (cold_occ * tail_node_bits as usize).div_ceil(8) + 8,
-            );
-            for (i, &tn) in tail_nodes.iter().enumerate() {
-                if let Some(&code) = hot_map.get(&tn) {
-                    h_tails.push(code);
-                } else {
-                    is_cold_bits[i >> 6] |= 1u64 << (i & 63);
-                    c_writer.push_bits(u64::from(tn), tail_node_bits);
-                }
-            }
-            let ic_bytes =
-                encode_bitvec_stride(&is_cold_bits, tail_nodes.len(), true, false, false, 8);
-            let (c_bytes, _) = c_writer.finish();
-            (table, ic_bytes, h_tails, c_bytes)
-        } else {
-            let mut c_writer = BitWriter::with_capacity_bytes(flat_bytes);
-            for &tn in &tail_nodes {
+    let (hot_tail_table, is_cold_bytes, hot_tails, cold_tails_bytes) = if tail_node_bits > 8
+        && hot_k > 0
+        && two_tier_est < flat_bytes
+    {
+        let table: Vec<u32> = freq_list[..hot_k].iter().map(|&(tn, _)| tn).collect();
+        let hot_map: HashMap<u32, u8> = table
+            .iter()
+            .enumerate()
+            .map(|(i, &tn)| (tn, i as u8))
+            .collect();
+        let mut is_cold_bits = vec![0u64; tail_nodes.len().div_ceil(64)];
+        let mut h_tails = Vec::with_capacity(hot_occ);
+        let mut c_writer =
+            BitWriter::with_capacity_bytes((cold_occ * tail_node_bits as usize).div_ceil(8) + 8);
+        for (i, &tn) in tail_nodes.iter().enumerate() {
+            if let Some(&code) = hot_map.get(&tn) {
+                h_tails.push(code);
+            } else {
+                is_cold_bits[i >> 6] |= 1u64 << (i & 63);
                 c_writer.push_bits(u64::from(tn), tail_node_bits);
             }
-            let (c_bytes, _) = c_writer.finish();
-            (Vec::new(), Vec::new(), Vec::new(), c_bytes)
-        };
+        }
+        let ic_bytes = encode_bitvec_stride(&is_cold_bits, tail_nodes.len(), true, false, false, 8);
+        let (c_bytes, _) = c_writer.finish();
+        (table, ic_bytes, h_tails, c_bytes)
+    } else {
+        let mut c_writer = BitWriter::with_capacity_bytes(flat_bytes);
+        for &tn in &tail_nodes {
+            c_writer.push_bits(u64::from(tn), tail_node_bits);
+        }
+        let (c_bytes, _) = c_writer.finish();
+        (Vec::new(), Vec::new(), Vec::new(), c_bytes)
+    };
 
     // Header (40 bytes):
     //   u32 key_count | u32 l1_nodes | u32 l2_nodes | u32 one_byte |
@@ -555,7 +558,11 @@ impl KeysTrie {
 
         let mut at = start + HEADER_BYTES;
         let alpha_end = at
-            .checked_add(alpha_count.checked_mul(4).ok_or_else(|| format_err("keys overflow"))?)
+            .checked_add(
+                alpha_count
+                    .checked_mul(4)
+                    .ok_or_else(|| format_err("keys overflow"))?,
+            )
             .filter(|&e| e <= end)
             .ok_or_else(|| format_err("keys alphabet truncated"))?;
         let mut alphabet = Vec::with_capacity(alpha_count);
@@ -563,7 +570,8 @@ impl KeysTrie {
         let mut kana_code = Box::new([u16::MAX; 192]);
         for i in 0..alpha_count {
             let cp = read_u32(bytes, at + i * 4);
-            let c = char::from_u32(cp).ok_or_else(|| format_err("invalid char in keys alphabet"))?;
+            let c =
+                char::from_u32(cp).ok_or_else(|| format_err("invalid char in keys alphabet"))?;
             alphabet.push(c);
             let cu = c as u32;
             if cu < 128 {
@@ -882,7 +890,13 @@ impl KeysTrie {
 
     #[cold]
     #[inline(never)]
-    fn fill_kana2(&self, bytes: &[u8], kr: KanaRoot, idx2: usize, slot: &mut Kana2Entry) -> Kana2Entry {
+    fn fill_kana2(
+        &self,
+        bytes: &[u8],
+        kr: KanaRoot,
+        idx2: usize,
+        slot: &mut Kana2Entry,
+    ) -> Kana2Entry {
         let code = self.kana_code[idx2];
         if code == u16::MAX {
             let dead = Kana2Entry {
@@ -1002,32 +1016,25 @@ impl KeysTrie {
     }
 
     #[inline]
-    pub fn for_each_prefix(
-        &self,
-        bytes: &[u8],
-        input: &str,
-        mut f: impl FnMut(usize, u32),
-    ) {
+    pub fn for_each_prefix(&self, bytes: &[u8], input: &str, mut f: impl FnMut(usize, u32)) {
         let ib = input.as_bytes();
-        let (node, tail_node, start_idx) = if ib.len() >= 3
-            && ib[0] == 0xE3
-            && (0x81..=0x83).contains(&ib[1])
-        {
-            let idx = ((ib[1] - 0x81) as usize) * 64 + ((ib[2] & 0x3F) as usize);
-            let kr = self.kana_roots[idx];
-            if kr.node == KANA_DEAD {
-                return;
-            }
-            if kr.final_key != u32::MAX {
-                f(3, kr.final_key);
-            }
-            if ib.len() == 3 {
-                return;
-            }
-            (kr.node, kr.tail_node, 3usize)
-        } else {
-            (0u32, 0u32, 0usize)
-        };
+        let (node, tail_node, start_idx) =
+            if ib.len() >= 3 && ib[0] == 0xE3 && (0x81..=0x83).contains(&ib[1]) {
+                let idx = ((ib[1] - 0x81) as usize) * 64 + ((ib[2] & 0x3F) as usize);
+                let kr = self.kana_roots[idx];
+                if kr.node == KANA_DEAD {
+                    return;
+                }
+                if kr.final_key != u32::MAX {
+                    f(3, kr.final_key);
+                }
+                if ib.len() == 3 {
+                    return;
+                }
+                (kr.node, kr.tail_node, 3usize)
+            } else {
+                (0u32, 0u32, 0usize)
+            };
         self.walk_rest(bytes, input, start_idx, node, tail_node, f);
     }
 
@@ -1040,49 +1047,47 @@ impl KeysTrie {
         mut f: impl FnMut(usize, u32),
     ) {
         let ib = input.as_bytes();
-        let (node, tail_node, start_idx) = if ib.len() >= 3
-            && ib[0] == 0xE3
-            && (0x81..=0x83).contains(&ib[1])
-        {
-            let idx1 = ((ib[1] - 0x81) as usize) * 64 + ((ib[2] & 0x3F) as usize);
-            let kr = self.kana_roots[idx1];
-            if kr.node == KANA_DEAD {
-                return;
-            }
-            if kr.final_key != u32::MAX {
-                f(3, kr.final_key);
-            }
-            if ib.len() == 3 {
-                return;
-            }
-            if idx1 < KANA2_DIM
-                && ib.len() >= 6
-                && ib[3] == 0xE3
-                && (ib[4] == 0x81 || (ib[4] == 0x82 && ib[5] < 0xA0))
-                && cache.entries.len() == KANA2_LEN
-            {
-                let idx2 = ((ib[4] - 0x81) as usize) * 64 + ((ib[5] & 0x3F) as usize);
-                let slot_idx = idx1 * KANA2_DIM + idx2;
-                let mut e = cache.entries[slot_idx];
-                if e.node == KANA2_UNCACHED {
-                    e = self.fill_kana2(bytes, kr, idx2, &mut cache.entries[slot_idx]);
-                }
-                if e.node == KANA2_DEAD {
+        let (node, tail_node, start_idx) =
+            if ib.len() >= 3 && ib[0] == 0xE3 && (0x81..=0x83).contains(&ib[1]) {
+                let idx1 = ((ib[1] - 0x81) as usize) * 64 + ((ib[2] & 0x3F) as usize);
+                let kr = self.kana_roots[idx1];
+                if kr.node == KANA_DEAD {
                     return;
                 }
-                if e.final_key != u32::MAX {
-                    f(6, e.final_key);
+                if kr.final_key != u32::MAX {
+                    f(3, kr.final_key);
                 }
-                if ib.len() == 6 {
+                if ib.len() == 3 {
                     return;
                 }
-                (e.node, e.tail_node, 6usize)
+                if idx1 < KANA2_DIM
+                    && ib.len() >= 6
+                    && ib[3] == 0xE3
+                    && (ib[4] == 0x81 || (ib[4] == 0x82 && ib[5] < 0xA0))
+                    && cache.entries.len() == KANA2_LEN
+                {
+                    let idx2 = ((ib[4] - 0x81) as usize) * 64 + ((ib[5] & 0x3F) as usize);
+                    let slot_idx = idx1 * KANA2_DIM + idx2;
+                    let mut e = cache.entries[slot_idx];
+                    if e.node == KANA2_UNCACHED {
+                        e = self.fill_kana2(bytes, kr, idx2, &mut cache.entries[slot_idx]);
+                    }
+                    if e.node == KANA2_DEAD {
+                        return;
+                    }
+                    if e.final_key != u32::MAX {
+                        f(6, e.final_key);
+                    }
+                    if ib.len() == 6 {
+                        return;
+                    }
+                    (e.node, e.tail_node, 6usize)
+                } else {
+                    (kr.node, kr.tail_node, 3usize)
+                }
             } else {
-                (kr.node, kr.tail_node, 3usize)
-            }
-        } else {
-            (0u32, 0u32, 0usize)
-        };
+                (0u32, 0u32, 0usize)
+            };
         self.walk_rest(bytes, input, start_idx, node, tail_node, f);
     }
 
@@ -1096,7 +1101,12 @@ impl KeysTrie {
     }
 
     /// Readings starting with `prefix`, in exact UTF-8 byte order, at most `limit`.
-    pub fn predictive_search(&self, bytes: &[u8], prefix: &str, limit: usize) -> Vec<(String, u32)> {
+    pub fn predictive_search(
+        &self,
+        bytes: &[u8],
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<(String, u32)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -1323,9 +1333,19 @@ mod tests {
 
         let mut cache = Kana2Cache::default();
         cache.prepare(1);
-        for input in ["あいすくりーむや", "いいてんきです", "ぬるまゆ", "きょうとは", "CJKとうごう漢字", "ぬ", "漢じテスト"] {
+        for input in [
+            "あいすくりーむや",
+            "いいてんきです",
+            "ぬるまゆ",
+            "きょうとは",
+            "CJKとうごう漢字",
+            "ぬ",
+            "漢じテスト",
+        ] {
             let mut plain = Vec::new();
-            trie.for_each_prefix(&sec, input, |len, k| plain.push((len, bfs_order[k as usize])));
+            trie.for_each_prefix(&sec, input, |len, k| {
+                plain.push((len, bfs_order[k as usize]))
+            });
             for _ in 0..2 {
                 let mut cached = Vec::new();
                 trie.for_each_prefix_cached(&sec, input, &mut cache, |len, k| {
