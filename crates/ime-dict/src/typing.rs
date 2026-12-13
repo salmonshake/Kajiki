@@ -119,6 +119,8 @@ fn convert_cost(normalization: Normalization, value: f64) -> u16 {
 }
 
 fn parse_cost(line: usize, cost: &str) -> Result<f64> {
+    // Mozc's qwerty.tsv right-aligns the cost column ("'\t   2458").
+    let cost = cost.trim();
     let value: f64 = cost.parse().map_err(|_| DictError::Parse {
         line,
         msg: format!("invalid typing cost: {cost}"),
@@ -468,6 +470,12 @@ mod tests {
         assert_eq!(costs, vec![250, 750, 125]);
         assert_eq!(model.default_cost, 1_750);
         assert_eq!(model.base_cost, 125);
+    }
+
+    #[test]
+    fn parse_right_aligned_costs_like_mozc() {
+        let model = parse_typing_tsv("'\t   2458\nka\t    581\n").expect("parse");
+        assert_eq!(model.entries.len(), 2);
     }
 
     #[test]
