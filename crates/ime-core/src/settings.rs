@@ -202,6 +202,8 @@ pub struct Settings {
     pub emoji_candidates_enabled: bool,
     /// Whether romaji typo-correction candidates are shown in predictions.
     pub typo_correction_enabled: bool,
+    /// Whether next-word (zero-query) predictions are shown right after committing.
+    pub next_word_prediction_enabled: bool,
     /// Sequence number used to request a history reset.
     pub reset_history_seq: u64,
 }
@@ -225,6 +227,7 @@ impl Default for Settings {
             learning_enabled: true,
             emoji_candidates_enabled: true,
             typo_correction_enabled: true,
+            next_word_prediction_enabled: true,
             reset_history_seq: 0,
         }
     }
@@ -324,6 +327,7 @@ mod tests {
         assert!(settings.learning_enabled);
         assert!(settings.emoji_candidates_enabled);
         assert!(settings.typo_correction_enabled);
+        assert!(settings.next_word_prediction_enabled);
         assert_eq!(settings.reset_history_seq, 0);
         assert_eq!(
             settings.romaji(),
@@ -357,6 +361,7 @@ mod tests {
             learning_enabled: false,
             emoji_candidates_enabled: false,
             typo_correction_enabled: false,
+            next_word_prediction_enabled: false,
             reset_history_seq: 42,
         };
         let json = serde_json::to_vec(&settings).expect("serialize settings");
@@ -390,7 +395,19 @@ mod tests {
         assert!(parsed.learning_enabled);
         assert!(parsed.emoji_candidates_enabled);
         assert!(parsed.typo_correction_enabled);
+        assert!(parsed.next_word_prediction_enabled);
         assert_eq!(parsed.reset_history_seq, 0);
+    }
+
+    #[test]
+    fn next_word_prediction_can_be_disabled_in_json() {
+        let parsed = Settings::from_json_slice(br#"{"next_word_prediction_enabled":false}"#)
+            .expect("parse next_word_prediction_enabled");
+        assert!(!parsed.next_word_prediction_enabled);
+
+        let parsed = Settings::from_json_slice(br#"{"next_word_prediction_enabled":true}"#)
+            .expect("parse next_word_prediction_enabled");
+        assert!(parsed.next_word_prediction_enabled);
     }
 
     #[test]

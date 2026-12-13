@@ -18,6 +18,38 @@ pub const MIN_SUBSTRING_BOUNDARY_CHARS: usize = 4;
 /// 文節区切りを学習する読みの最大文字数。
 pub const MAX_BOUNDARY_KEY_CHARS: usize = 64;
 
+/// Maximum number of distinct preceding surfaces kept in bigram history.
+pub const MAX_BIGRAM_KEYS: usize = 2_000;
+
+/// Maximum number of following surfaces kept per preceding surface.
+pub const MAX_BIGRAMS_PER_KEY: usize = 16;
+
+/// Maximum number of chars for a surface stored in bigram history.
+pub const MAX_BIGRAM_SURFACE_CHARS: usize = 20;
+
+/// Returns true if `s` is eligible as a prev/next surface in bigram history
+/// (non-empty, within length cap, no control chars, not purely whitespace or
+/// sentence-ending punctuation).
+pub fn is_bigram_surface(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let char_count = s.chars().count();
+    if char_count == 0 || char_count > MAX_BIGRAM_SURFACE_CHARS {
+        return false;
+    }
+    if s.chars().any(char::is_control) {
+        return false;
+    }
+    !s.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '、' | '。' | '，' | '．' | ',' | '.' | '!' | '?' | '！' | '？'
+            )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub count: u32,
@@ -45,6 +77,9 @@ pub struct UserHistory {
     /// Reading -> learned segment char lengths.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     boundaries: HashMap<String, BoundaryEntry>,
+    /// Preceding committed surface -> following committed surfaces.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    bigrams: HashMap<String, HashMap<String, HistoryEntry>>,
 }
 
 fn make_key(reading: &str, surface: &str) -> String {
@@ -77,6 +112,7 @@ impl UserHistory {
         }
         self.entries.clear();
         self.boundaries.clear();
+        self.bigrams.clear();
         self.clock = 0;
         self.reset_seq = seq;
         true
@@ -269,6 +305,89 @@ impl UserHistory {
         items.sort_by_key(|(_, entry)| Reverse(entry.last_used));
         items.truncate(max);
         self.boundaries = items.into_iter().collect();
+    }
+
+    pub fn bigram_key_len(&self) -> usize {
+        self.bigrams.len()
+    }
+
+    /// 確定の並び `prev -> next` を記録する。bigram 対象外の入力は無視する。
+    pub fn record_bigram(&mut self, prev: &str, next: &str) {
+        if !is_bigram_surface(prev) || !is_bigram_surface(next) {
+            return;
+        }
+        self.clock = self.clock.saturating_add(1);
+        let followers = self.bigrams.entry(prev.to_string()).or_default();
+        let entry = followers.entry(next.to_string()).or_insert(HistoryEntry {
+            count: 0,
+            last_used: self.clock,
+        });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_used = self.clock;
+        if followers.len() > MAX_BIGRAMS_PER_KEY {
+            let oldest = followers
+                .iter()
+                .min_by(|(a_key, a_entry), (b_key, b_entry)| {
+                    a_entry
+                        .last_used
+                        .cmp(&b_entry.last_used)
+                        .then_with(|| a_key.cmp(b_key))
+                })
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                followers.remove(&key);
+            }
+        }
+        if self.bigrams.len() > MAX_BIGRAM_KEYS {
+            self.prune_bigrams(MAX_BIGRAM_KEYS);
+        }
+    }
+
+    /// `prev` の次に確定された surface を、新しさ・回数・辞書順で並べて返す。
+    pub fn next_words(&self, prev: &str) -> Vec<(String, HistoryEntry)> {
+        let Some(followers) = self.bigrams.get(prev) else {
+            return Vec::new();
+        };
+        let mut words: Vec<(String, HistoryEntry)> = followers
+            .iter()
+            .map(|(next, entry)| (next.clone(), *entry))
+            .collect();
+        words.sort_by(|a, b| {
+            Reverse(a.1.last_used)
+                .cmp(&Reverse(b.1.last_used))
+                .then_with(|| Reverse(a.1.count).cmp(&Reverse(b.1.count)))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        words
+    }
+
+    /// 各キーの最新 `last_used` の降順（同値はキー昇順）に max_keys 件だけ残す。
+    pub fn prune_bigrams(&mut self, max_keys: usize) {
+        if self.bigrams.len() <= max_keys {
+            return;
+        }
+        if max_keys == 0 {
+            self.bigrams.clear();
+            return;
+        }
+        let mut items: Vec<(String, u64, HashMap<String, HistoryEntry>)> = self
+            .bigrams
+            .drain()
+            .map(|(key, followers)| {
+                let max_last_used = followers
+                    .values()
+                    .map(|entry| entry.last_used)
+                    .max()
+                    .unwrap_or(0);
+                (key, max_last_used, followers)
+            })
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(max_keys);
+        self.bigrams = items
+            .into_iter()
+            .map(|(key, _, followers)| (key, followers))
+            .collect();
     }
 
     /// 候補そのもの（candidate.reading, candidate.surface）と、candidate.words の各 (reading, surface) を record する。
@@ -770,6 +889,123 @@ mod tests {
         assert!(loaded.reset_if_newer(1));
         assert!(!loaded.has_boundaries());
         assert_eq!(loaded.boundary_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_and_query_bigrams_ordered_by_recency() {
+        let mut h = UserHistory::new();
+        h.record_bigram("今日", "は");
+        h.record_bigram("今日", "の");
+        h.record_bigram("今日", "を");
+
+        let words = h.next_words("今日");
+        let surfaces: Vec<&str> = words.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(surfaces, vec!["を", "の", "は"]);
+        assert_eq!(h.bigram_key_len(), 1);
+
+        // Re-recording an existing pair bumps its count and last_used.
+        h.record_bigram("今日", "は");
+        let words = h.next_words("今日");
+        assert_eq!(words[0].0, "は");
+        assert_eq!(words[0].1.count, 2);
+        assert_eq!(words[0].1.last_used, 4);
+        assert_eq!(words[1].0, "を");
+        assert_eq!(words[1].1.count, 1);
+        assert_eq!(words[1].1.last_used, 3);
+
+        assert!(h.next_words("明日").is_empty());
+    }
+
+    #[test]
+    fn bigram_ignores_invalid_and_punctuation_only() {
+        let mut h = UserHistory::new();
+        let too_long = "あ".repeat(MAX_BIGRAM_SURFACE_CHARS + 1);
+        for invalid in ["", "   ", "。", "、", "\t\n", "あ\nい", too_long.as_str()] {
+            h.record_bigram(invalid, "次");
+            h.record_bigram("前", invalid);
+        }
+        assert_eq!(h.bigram_key_len(), 0);
+
+        // Digits and symbols are valid surfaces.
+        h.record_bigram("@", "3");
+        assert_eq!(h.bigram_key_len(), 1);
+        let words = h.next_words("@");
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].0, "3");
+
+        for invalid in [
+            "", "　", "。", "、", "，", "．", ",", ".", "!", "?", "！", "？", " 。",
+        ] {
+            assert!(!is_bigram_surface(invalid), "{invalid:?} must be rejected");
+        }
+        assert!(!is_bigram_surface(&too_long));
+        assert!(is_bigram_surface(&"あ".repeat(MAX_BIGRAM_SURFACE_CHARS)));
+        assert!(is_bigram_surface("よろしく"));
+        assert!(is_bigram_surface("お願いします"));
+    }
+
+    #[test]
+    fn bigram_caps_followers_per_key_and_prunes_keys() {
+        let mut h = UserHistory::new();
+        for i in 0..(MAX_BIGRAMS_PER_KEY + 1) {
+            h.record_bigram("前", &format!("次{i}"));
+        }
+        let words = h.next_words("前");
+        assert_eq!(words.len(), MAX_BIGRAMS_PER_KEY);
+        // The oldest follower was dropped.
+        assert!(!words.iter().any(|(s, _)| s == "次0"));
+        assert_eq!(words[0].0, format!("次{}", MAX_BIGRAMS_PER_KEY));
+
+        // Two more recent keys: pruning keeps only the newest two.
+        h.record_bigram("中", "次");
+        h.record_bigram("後", "次");
+        assert_eq!(h.bigram_key_len(), 3);
+        h.prune_bigrams(2);
+        assert_eq!(h.bigram_key_len(), 2);
+        assert!(h.next_words("前").is_empty());
+        assert!(!h.next_words("中").is_empty());
+        assert!(!h.next_words("後").is_empty());
+
+        h.prune_bigrams(0);
+        assert_eq!(h.bigram_key_len(), 0);
+    }
+
+    #[test]
+    fn bigrams_roundtrip_backwards_compat_and_reset() {
+        // A history saved before bigrams existed loads with none.
+        let json = r#"{"entries":{"きょう\t京":{"count":2,"last_used":1}},"clock":2}"#;
+        let old: UserHistory = serde_json::from_str(json).unwrap();
+        assert_eq!(old.bigram_key_len(), 0);
+        assert!(old.next_words("きょう").is_empty());
+        assert!(old.get("きょう", "京").is_some());
+
+        // With no bigrams the field is omitted, keeping the old JSON shape.
+        let mut plain = UserHistory::new();
+        plain.record("きょう", "京");
+        let serialized = serde_json::to_string(&plain).unwrap();
+        assert!(!serialized.contains("\"bigrams\""));
+
+        // Bigrams survive save/load.
+        let dir = temp_dir("bigrams_roundtrip");
+        let path = dir.join("history.json");
+        let mut h = UserHistory::new();
+        h.record("きょう", "京");
+        h.record_bigram("今日", "は");
+        h.record_bigram("今日", "の");
+        h.record_bigram("は", "今日");
+        h.save(&path).unwrap();
+        let mut loaded = UserHistory::load(&path).unwrap();
+        assert_eq!(loaded, h);
+        assert_eq!(loaded.bigram_key_len(), 2);
+        assert_eq!(loaded.next_words("今日").len(), 2);
+        assert_eq!(loaded.next_words("今日")[0].0, "の");
+
+        // reset_if_newer clears the bigrams too.
+        assert!(loaded.reset_if_newer(1));
+        assert_eq!(loaded.bigram_key_len(), 0);
+        assert!(loaded.next_words("今日").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
