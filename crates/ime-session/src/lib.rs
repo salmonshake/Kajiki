@@ -50,6 +50,10 @@ const MAX_TYPO_CANDIDATES: usize = 3;
 /// What the session needs from the conversion engine (a fake in tests).
 pub trait Converter {
     fn convert(&self, reading: &str) -> Conversion;
+    /// Returns the best whole-reading candidate (same as `convert(reading).candidates.into_iter().next()`).
+    fn convert_best(&self, reading: &str) -> Option<Candidate> {
+        self.convert(reading).candidates.into_iter().next()
+    }
     fn learn(&self, candidate: &Candidate);
     /// Records a user segment-boundary edit (char lengths before and after).
     fn learn_boundaries(
@@ -143,10 +147,18 @@ pub struct Session<C: Converter> {
     mode: Mode,
     state: State,
     prediction: Option<PredictionView>,
+    pred_cache: Option<PredictionCache>,
     /// The last committed surface eligible as a bigram predecessor.
     prev_learnable: Option<String>,
     settings: Settings,
     secret_mode: bool,
+}
+
+struct PredictionCache {
+    reading: String,
+    limit: usize,
+    conversion: Option<Candidate>,
+    completions: Vec<Candidate>,
 }
 
 enum State {
@@ -174,6 +186,10 @@ struct Converting {
 impl Converter for Engine {
     fn convert(&self, reading: &str) -> Conversion {
         self.convert(reading)
+    }
+
+    fn convert_best(&self, reading: &str) -> Option<Candidate> {
+        self.convert_best(reading)
     }
 
     fn learn(&self, candidate: &Candidate) {
@@ -209,6 +225,10 @@ impl Converter for Engine {
 impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
     fn convert(&self, reading: &str) -> Conversion {
         (**self).convert(reading)
+    }
+
+    fn convert_best(&self, reading: &str) -> Option<Candidate> {
+        (**self).convert_best(reading)
     }
 
     fn learn(&self, candidate: &Candidate) {
@@ -274,6 +294,7 @@ impl<C: Converter> Session<C> {
             mode: Mode::Hiragana,
             state: State::Empty,
             prediction: None,
+            pred_cache: None,
             prev_learnable: None,
             settings: Settings::default(),
             secret_mode: false,
@@ -286,6 +307,7 @@ impl<C: Converter> Session<C> {
             mode: Mode::Hiragana,
             state: State::Empty,
             prediction: None,
+            pred_cache: None,
             prev_learnable: None,
             settings: settings.normalized(),
             secret_mode: false,
@@ -321,6 +343,7 @@ impl<C: Converter> Session<C> {
         if !self.should_learn() {
             self.prev_learnable = None;
         }
+        self.pred_cache = None;
         if let State::Composing(composer) = &mut self.state {
             composer.set_config(settings.romaji());
         }
@@ -588,6 +611,7 @@ impl<C: Converter> Session<C> {
 
     /// Commits whatever is pending (the client lost focus). Learns converted candidates.
     pub fn commit_all(&mut self) -> Option<String> {
+        self.pred_cache = None;
         let commit = if matches!(self.state, State::Converting(_)) {
             self.finish_converting()
         } else {
@@ -626,6 +650,7 @@ impl<C: Converter> Session<C> {
         let State::Converting(converting) = std::mem::replace(&mut self.state, State::Empty) else {
             unreachable!();
         };
+        self.pred_cache = None;
         let mut committed = String::new();
         for seg in &converting.segments {
             if let Some(cand) = seg.candidates.get(seg.selected) {
@@ -767,6 +792,7 @@ impl<C: Converter> Session<C> {
                 if empty {
                     self.state = State::Empty;
                     self.prediction = None;
+                    self.pred_cache = None;
                 } else {
                     self.update_prediction();
                 }
@@ -800,9 +826,11 @@ impl<C: Converter> Session<C> {
                 }
                 self.state = State::Empty;
                 self.prediction = None;
+                self.pred_cache = None;
                 self.respond(true, None)
             }
             Key::Enter => {
+                self.pred_cache = None;
                 let picked = self
                     .prediction
                     .as_ref()
@@ -848,14 +876,17 @@ impl<C: Converter> Session<C> {
     fn update_prediction(&mut self) {
         if self.mode != Mode::Hiragana {
             self.prediction = None;
+            self.pred_cache = None;
             return;
         }
         if !self.settings.prediction_enabled {
             self.prediction = None;
+            self.pred_cache = None;
             return;
         }
         let State::Composing(composer) = &self.state else {
             self.prediction = None;
+            self.pred_cache = None;
             return;
         };
         // Predict from the kana typed so far: romaji still pending ("kis" is
@@ -864,20 +895,34 @@ impl<C: Converter> Session<C> {
         let reading = finished.trim_end_matches(|c: char| c.is_ascii_alphabetic());
         if reading.chars().count() < self.settings.prediction_min_chars {
             self.prediction = None;
+            self.pred_cache = None;
             return;
         }
         // The whole input converted (what Space would give), so the panel keeps
         // showing something once no dictionary word starts with a long input.
         // Completions lead while the input is short ("ありが" → "ありがとう").
-        let conversion = self
-            .converter
-            .convert(reading)
-            .candidates
-            .into_iter()
-            .next()
-            .filter(|c| c.surface != reading);
         let limit = self.settings.prediction_count;
-        let completions = self.converter.predict(reading, limit);
+        let cached = self.pred_cache.as_ref().and_then(|c| {
+            (c.reading == reading && c.limit == limit)
+                .then(|| (c.conversion.clone(), c.completions.clone()))
+        });
+        let (conversion, completions) = match cached {
+            Some(cached) => cached,
+            None => {
+                let conversion = self
+                    .converter
+                    .convert_best(reading)
+                    .filter(|c| c.surface != reading);
+                let completions = self.converter.predict(reading, limit);
+                self.pred_cache = Some(PredictionCache {
+                    reading: reading.to_string(),
+                    limit,
+                    conversion: conversion.clone(),
+                    completions: completions.clone(),
+                });
+                (conversion, completions)
+            }
+        };
         let had_completions = !completions.is_empty();
         let mut items: Vec<Candidate> = Vec::with_capacity(limit);
         let long = reading.chars().count() >= REALTIME_FIRST_CHARS;
@@ -1172,6 +1217,7 @@ impl<C: Converter> Session<C> {
 
     fn start_conversion(&mut self, reading: String) -> Response {
         self.prediction = None;
+        self.pred_cache = None;
         let conversion = self.converter.convert(&reading);
         let segments = Self::segs_from(conversion, &reading);
         let initial_lengths: Vec<usize> =

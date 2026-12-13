@@ -15,6 +15,8 @@ pub(crate) struct Fake {
     next_pred: HashMap<String, Vec<String>>,
     typos: HashMap<String, Vec<Candidate>>,
     typo_calls: Cell<usize>,
+    convert_calls: Cell<usize>,
+    predict_calls: Cell<usize>,
     pub(crate) learned: RefCell<Vec<String>>,
     pub(crate) learned_bigrams: RefCell<Vec<(String, String)>>,
     pub(crate) boundary_edits: RefCell<Vec<BoundaryEdit>>,
@@ -22,6 +24,7 @@ pub(crate) struct Fake {
 
 impl Converter for Fake {
     fn convert(&self, reading: &str) -> Conversion {
+        self.convert_calls.set(self.convert_calls.get() + 1);
         self.table.get(reading).cloned().unwrap_or_default()
     }
 
@@ -38,6 +41,7 @@ impl Converter for Fake {
     }
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
+        self.predict_calls.set(self.predict_calls.get() + 1);
         self.pred
             .get(prefix)
             .map(|surfaces| {
@@ -156,6 +160,8 @@ pub(crate) fn fake() -> Fake {
         next_pred: HashMap::new(),
         typos: HashMap::new(),
         typo_calls: Cell::new(0),
+        convert_calls: Cell::new(0),
+        predict_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
         learned_bigrams: RefCell::new(Vec::new()),
         boundary_edits: RefCell::new(Vec::new()),
@@ -1069,6 +1075,117 @@ fn prediction_count_setting_limits_items() {
 }
 
 #[test]
+fn unchanged_reading_reuses_prediction_cache() {
+    let mut s = Session::new(fake());
+    let before = type_str(&mut s, "kishi")
+        .predictions
+        .expect("predictions should appear");
+    s.converter.convert_calls.set(0);
+    s.converter.predict_calls.set(0);
+
+    // The trailing "k" is still romaji, so the reading stays "きし".
+    let resp = s.handle(Key::Char('k'));
+    assert_eq!(resp.preedit.text(), "きしk");
+    let after = resp
+        .predictions
+        .expect("predictions stay while the reading is unchanged");
+    assert_eq!(after, before);
+    assert_eq!(s.converter.convert_calls.get(), 0);
+    assert_eq!(s.converter.predict_calls.get(), 0);
+}
+
+#[test]
+fn changed_reading_refreshes_prediction_cache() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishik");
+    s.converter.convert_calls.set(0);
+    s.converter.predict_calls.set(0);
+
+    // "k" + "a" completes "か", so the reading changes from "きし" to "きしか".
+    let resp = s.handle(Key::Char('a'));
+    assert_eq!(resp.preedit.text(), "きしか");
+    assert_eq!(s.converter.convert_calls.get(), 1);
+    assert_eq!(s.converter.predict_calls.get(), 1);
+}
+
+#[test]
+fn set_settings_invalidates_prediction_cache() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    // Change what the converter answers without touching the composition.
+    s.converter
+        .pred
+        .insert("きし".to_string(), vec!["新しい候補".to_string()]);
+
+    s.set_settings(Settings {
+        punctuation: Punctuation::CommaPeriod,
+        ..Settings::default()
+    });
+    let resp = s.handle(Key::Tab);
+    let pred = resp
+        .predictions
+        .expect("predictions should be recomputed after set_settings");
+    assert_eq!(
+        pred.items
+            .iter()
+            .map(|c| c.surface.as_str())
+            .collect::<Vec<_>>(),
+        vec!["新しい候補", "岸"]
+    );
+}
+
+#[test]
+fn leaving_composing_invalidates_prediction_cache() {
+    // Backspace down to the empty state.
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            prediction_min_chars: 1,
+            ..Settings::default()
+        },
+    );
+    type_str(&mut s, "kishi");
+    assert!(s.pred_cache.is_some());
+    for _ in 0..5 {
+        s.handle(Key::Backspace);
+    }
+    assert!(matches!(s.state, State::Empty));
+    assert!(s.pred_cache.is_none());
+
+    // Escape discards the composition.
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    assert!(s.pred_cache.is_some());
+    s.handle(Key::Escape);
+    assert!(matches!(s.state, State::Empty));
+    assert!(s.pred_cache.is_none());
+
+    // Enter commits the kana.
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    assert!(s.pred_cache.is_some());
+    s.handle(Key::Enter);
+    assert!(matches!(s.state, State::Empty));
+    assert!(s.pred_cache.is_none());
+
+    // Space starts the conversion.
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishi");
+    assert!(s.pred_cache.is_some());
+    s.handle(Key::Space);
+    assert!(matches!(s.state, State::Converting(_)));
+    assert!(s.pred_cache.is_none());
+}
+
+#[test]
+fn arc_forwards_convert_best() {
+    let inner: std::sync::Arc<Fake> = std::sync::Arc::from(Box::new(fake()));
+    let best = Converter::convert_best(&inner, "きし");
+    assert_eq!(best.map(|c| c.surface), Some("岸".to_string()));
+    assert_eq!(inner.convert_calls.get(), 1);
+}
+
+#[test]
 fn learning_disabled_does_not_learn_conversions() {
     let settings = Settings {
         learning_enabled: false,
@@ -1140,6 +1257,8 @@ fn fake_with_count(count: usize) -> Fake {
         next_pred: HashMap::new(),
         typos: HashMap::new(),
         typo_calls: Cell::new(0),
+        convert_calls: Cell::new(0),
+        predict_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
         learned_bigrams: RefCell::new(Vec::new()),
         boundary_edits: RefCell::new(Vec::new()),
