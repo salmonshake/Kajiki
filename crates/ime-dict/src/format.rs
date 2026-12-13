@@ -23,6 +23,7 @@
 //!   - `POSN`: front-coded B=16 POS name table
 //!   - `SYMB`: optional symbol/emoji/emoticon table (see `symbols.rs`)
 //!   - `SEGB`, `COLL`, `BDRY`: optional segmenter, collocation, and boundary penalty sections
+//!   - `SUMS`: optional whole-file checksum (always the last section)
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -68,6 +69,9 @@ const TAG_SYMB: [u8; 4] = *b"SYMB";
 const TAG_TYPO: [u8; 4] = *b"TYPO";
 /// Optional: Mozc zero-query table (see [`crate::zero_query`]).
 const TAG_ZQRY: [u8; 4] = *b"ZQRY";
+/// Optional: whole-file checksum (`file_checksum`, u64 LE) over the file with this
+/// section's 8 bytes read as zero. Always the last section.
+const TAG_SUMS: [u8; 4] = *b"SUMS";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -179,6 +183,33 @@ impl AsRef<[u8]> for SectionBytes {
 
 fn format_err(msg: impl Into<String>) -> DictError {
     DictError::Format(msg.into())
+}
+
+/// 64-bit checksum of `bytes` with `hole` (8 bytes at an 8-aligned offset)
+/// read as zeros. Not cryptographic: it catches corruption, not tampering.
+fn file_checksum(bytes: &[u8], hole: usize) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h: u64 = 0x5245_4D4F_5A43_5355 ^ (bytes.len() as u64);
+    let (chunks, tail_bytes) = bytes.as_chunks::<8>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let o = i * 8;
+        let w = if o == hole {
+            0
+        } else {
+            u64::from_le_bytes(*chunk)
+        };
+        h = (h ^ w).wrapping_mul(K).rotate_left(29);
+    }
+    if !tail_bytes.is_empty() {
+        let mut chunk = [0u8; 8];
+        chunk[..tail_bytes.len()].copy_from_slice(tail_bytes);
+        let w = u64::from_le_bytes(chunk);
+        h = (h ^ w).wrapping_mul(K).rotate_left(29);
+    }
+    h ^= h >> 32;
+    h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= h >> 32;
+    h
 }
 
 #[inline]
@@ -1021,6 +1052,17 @@ impl Dictionary {
                 .filter(|&e| e <= b.len())
                 .ok_or_else(|| format_err("section out of bounds"))?;
             sections.insert(tag, off..end);
+        }
+        if let Some(r) = sections.get(&TAG_SUMS) {
+            if r.len() != 8 || r.start % 8 != 0 {
+                return Err(format_err("checksum section size"));
+            }
+            let stored = read_u64(b, r.start);
+            if file_checksum(b, r.start) != stored {
+                return Err(format_err(
+                    "dictionary checksum mismatch (file is corrupted)",
+                ));
+            }
         }
         let get = |tag: [u8; 4]| -> Result<Range<usize>> {
             sections.get(&tag).cloned().ok_or_else(|| {
@@ -2573,6 +2615,8 @@ impl DictionaryBuilder {
         if zqry.len() >= 4 && read_u32(&zqry, 0) > 0 {
             sections.push((TAG_ZQRY, &zqry));
         }
+        let sums_body = [0u8; 8];
+        sections.push((TAG_SUMS, &sums_body));
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -2587,10 +2631,13 @@ impl DictionaryBuilder {
             placed.push(offset);
             offset += body.len();
         }
-        for ((_, body), at) in sections.iter().zip(placed) {
+        for ((_, body), &at) in sections.iter().zip(&placed) {
             out.resize(at, 0);
             out.extend_from_slice(body);
         }
+        let at = *placed.last().expect("SUMS section is always present");
+        let checksum = file_checksum(&out, at);
+        out[at..at + 8].copy_from_slice(&checksum.to_le_bytes());
         Ok(out)
     }
 }
@@ -2603,7 +2650,7 @@ mod tests {
         (tail & STR_ID_MASK) as usize
     }
 
-    fn subset() -> Dictionary {
+    fn subset_bytes() -> Vec<u8> {
         let mut b = DictionaryBuilder::new();
         let (e0, _) =
             crate::mozc::parse_dictionary_tsv(include_str!("../../../data/test/dictionary00.txt"));
@@ -2620,7 +2667,62 @@ mod tests {
         b.set_pos_names(
             crate::pos::parse_id_def(include_str!("../../../data/test/id.def")).unwrap(),
         );
-        Dictionary::from_bytes(b.build().unwrap()).unwrap()
+        b.build().unwrap()
+    }
+
+    fn subset() -> Dictionary {
+        Dictionary::from_bytes(subset_bytes()).unwrap()
+    }
+
+    #[test]
+    fn checksum_rejects_corrupted_file() {
+        let bytes = subset_bytes();
+        assert!(Dictionary::from_bytes(bytes.clone()).is_ok());
+        let mut bad = bytes;
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0x01;
+        let err = match Dictionary::from_bytes(bad) {
+            Err(err) => err,
+            Ok(_) => panic!("corrupted dictionary was accepted"),
+        };
+        assert!(
+            err.to_string().contains("checksum"),
+            "expected checksum error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn dictionaries_without_sums_are_accepted() {
+        let mut bytes = subset_bytes();
+        let sec_count = read_u32(&bytes, 12) as usize;
+        let mut found = false;
+        for i in 0..sec_count {
+            let at = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+            if bytes[at..at + 4] == TAG_SUMS {
+                bytes[at..at + 4].copy_from_slice(b"OLDS");
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "SUMS section is missing");
+        assert!(Dictionary::from_bytes(bytes).is_ok());
+    }
+
+    #[test]
+    fn file_checksum_known_answers() {
+        assert_eq!(file_checksum(&[], 0), 0xf2b2_281e_88fe_d2f0);
+        assert_eq!(file_checksum(b"abcdefghij", 0), 0xdc05_bee1_d0fc_1f14);
+    }
+
+    #[test]
+    fn file_checksum_ignores_hole() {
+        let mut a = [0u8; 24];
+        for (i, byte) in a.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let mut b = a;
+        b[8..16].fill(0xFF);
+        assert_eq!(file_checksum(&a, 8), file_checksum(&b, 8));
     }
 
     #[test]
