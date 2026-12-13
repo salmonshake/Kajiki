@@ -48,6 +48,19 @@ fn private_dir(dir: &std::path::Path) {
 
 /// Appends one line to ~/Library/Logs/ReMozc/bridge.log (user-only). Never
 /// pass typed text here.
+/// Diagnostic event log, on only while ~/Library/Logs/ReMozc/debug exists
+/// (checked at startup). Callers pass event names and counts, never text.
+pub(crate) fn debug_log(message: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("HOME")
+            .is_some_and(|home| PathBuf::from(home).join("Library/Logs/ReMozc/debug").exists())
+    });
+    if on {
+        log_line(&format!("debug: {message}"));
+    }
+}
+
 pub(crate) fn log_line(message: &str) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;

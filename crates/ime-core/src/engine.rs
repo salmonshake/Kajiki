@@ -1569,6 +1569,16 @@ impl Engine {
 
     /// Records a user segment-boundary edit (`initial_lengths` -> `final_lengths`,
     /// both in chars summing to `reading.chars().count()`).
+    /// Number of learned segment-boundary entries (diagnostics).
+    pub fn boundary_count(&self) -> usize {
+        self.history.read().unwrap_or_else(PoisonError::into_inner).boundary_len()
+    }
+
+    /// Number of words with learned next words (diagnostics).
+    pub fn bigram_key_count(&self) -> usize {
+        self.history.read().unwrap_or_else(PoisonError::into_inner).bigram_key_len()
+    }
+
     pub fn learn_boundaries(
         &self,
         reading: &str,

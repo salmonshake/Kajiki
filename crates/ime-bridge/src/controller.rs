@@ -150,12 +150,26 @@ define_class!(
                 let Some(session) = session.as_mut() else { return Bool::NO };
                 session.handle(key)
             };
+            if let Some(engine) = engine() {
+                crate::debug_log(&format!(
+                    "key {:?}: handled={} commit={} preedit_parts={} predictions={} candidates={} boundaries={} bigram_keys={}",
+                    debug_key_kind(key),
+                    response.handled,
+                    response.commit.is_some(),
+                    response.preedit.parts.len(),
+                    response.predictions.as_ref().map_or(0, |p| p.items.len()),
+                    response.candidates.is_some(),
+                    engine.boundary_count(),
+                    engine.bigram_key_count(),
+                ));
+            }
             self.apply(&response, client);
             Bool::new(response.handled)
         }
 
         #[unsafe(method(commitComposition:))]
         fn commit_composition(&self, sender: Option<&AnyObject>) {
+            crate::debug_log("commitComposition");
             self.commit_pending(sender);
         }
 
@@ -322,15 +336,23 @@ impl Controller {
             }
         } else {
             if let Some(r) = caret_rect_at_selection(client) {
+                crate::debug_log("next-word panel anchor: selection");
                 self.ivars().last_anchor.set(Some(r));
                 return Some(r);
             }
             let r = caret_rect(client, 0);
             if is_valid_anchor(r) {
+                crate::debug_log("next-word panel anchor: caret");
                 self.ivars().last_anchor.set(Some(r));
                 return Some(r);
             }
-            self.ivars().last_anchor.get()
+            let last = self.ivars().last_anchor.get();
+            crate::debug_log(if last.is_some() {
+                "next-word panel anchor: last"
+            } else {
+                "next-word panel anchor: none (panel hidden)"
+            });
+            last
         }
     }
 
@@ -559,6 +581,22 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
     }
 }
 
+/// A key's kind for the diagnostic log: never the typed character itself.
+fn debug_key_kind(key: ime_session::Key) -> &'static str {
+    use ime_session::Key;
+    match key {
+        Key::Char(_) => "char",
+        Key::Space => "space",
+        Key::Enter => "enter",
+        Key::Backspace => "backspace",
+        Key::Escape => "escape",
+        Key::Tab => "tab",
+        Key::Left | Key::Right | Key::Up | Key::Down => "arrow",
+        Key::ShiftLeft | Key::ShiftRight => "resize",
+        _ => "other",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,3 +653,4 @@ mod tests {
     }
 
 }
+
