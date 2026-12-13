@@ -9,6 +9,10 @@ use crate::candidate::Candidate;
 
 /// 保持する最大件数。超えたら最も古いものから消す。
 pub const MAX_ENTRIES: usize = 50_000;
+/// When the history goes over `MAX_ENTRIES` it is pruned down to this many, so
+/// the full prune (a sort of every entry) runs once per few thousand new words
+/// rather than on every commit once the history is full.
+pub const PRUNE_TARGET: usize = MAX_ENTRIES - MAX_ENTRIES / 16;
 
 /// 学習した文節区切りの最大件数。超えたら最も古いものから消す。
 pub const MAX_BOUNDARIES: usize = 5_000;
@@ -632,7 +636,7 @@ impl UserHistory {
         true
     }
 
-    /// clock を 1 進め、count を飽和加算で +1、last_used = clock。件数が MAX_ENTRIES を超えたら prune(MAX_ENTRIES)。
+    /// clock を 1 進め、count を飽和加算で +1、last_used = clock。件数が MAX_ENTRIES を超えたら prune(PRUNE_TARGET)。
     /// reading か surface が空なら何もしない。
     pub fn record(&mut self, reading: &str, surface: &str) {
         if reading.is_empty() || surface.is_empty() {
@@ -671,9 +675,12 @@ impl UserHistory {
             }
         }
         if self.live_count > MAX_ENTRIES {
-            self.prune(MAX_ENTRIES);
+            self.prune(PRUNE_TARGET);
         }
-        if self.overlay.len() > OVERLAY_MERGE_THRESHOLD {
+        // Merging the overlay into the sorted base is linear in the history
+        // size: let the overlay grow with the base so the merge stays rare
+        // (amortized O(1) per new word) while lookups in it stay O(log n).
+        if self.overlay.len() > OVERLAY_MERGE_THRESHOLD.max(self.base_entries.len() / 8) {
             self.compact_in_memory();
         }
     }
@@ -1320,8 +1327,6 @@ impl UserHistory {
             }
         }
 
-        let checksum = fnv1a64(&buf);
-        push_u64(&mut buf, checksum);
         buf
     }
 
@@ -1380,7 +1385,21 @@ impl UserHistory {
 
     /// The history encoded as a binary snapshot (what `save` writes).
     pub fn encode_snapshot(&self) -> Vec<u8> {
+        Self::finish_snapshot(self.encode_snapshot_body())
+    }
+
+    /// The snapshot without its trailing checksum: the part that needs the
+    /// history itself. Callers holding a lock take only this under it and add
+    /// the checksum (a pass over every byte) with `finish_snapshot` afterwards.
+    pub fn encode_snapshot_body(&self) -> Vec<u8> {
         self.encode_binary_ref()
+    }
+
+    /// Appends the checksum to a body from `encode_snapshot_body`.
+    pub fn finish_snapshot(mut body: Vec<u8>) -> Vec<u8> {
+        let checksum = fnv1a64(&body);
+        push_u64(&mut body, checksum);
+        body
     }
 
     /// バイナリスナップショットで保存する。親ディレクトリが無ければ作る。

@@ -2078,10 +2078,10 @@ impl Engine {
             if self.config.history_path.is_none() {
                 return Ok(true);
             }
-            history.encode_snapshot()
+            history.encode_snapshot_body()
         };
         if let Some(path) = &self.config.history_path {
-            UserHistory::write_snapshot(path, &bytes)?;
+            UserHistory::write_snapshot(path, &UserHistory::finish_snapshot(bytes))?;
         }
         Ok(true)
     }
@@ -2125,12 +2125,12 @@ impl Engine {
             return Ok(());
         };
         let _save_guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let bytes = self
+        let body = self
             .history
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .encode_snapshot();
-        UserHistory::write_snapshot(path, &bytes)
+            .encode_snapshot_body();
+        UserHistory::write_snapshot(path, &UserHistory::finish_snapshot(body))
     }
 
     /// Initializes the calling thread's conversion scratch buffers and the
