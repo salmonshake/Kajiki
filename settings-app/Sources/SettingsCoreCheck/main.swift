@@ -140,11 +140,45 @@ do {
 do {
     let dir = makeTempDir("reset-seq")
     defer { try? FileManager.default.removeItem(at: dir) }
+    let historyURL = dir.appendingPathComponent("history.json")
     expect(SettingsCore.nextResetHistorySeq(current: 0, directory: dir) == 1, "missing history.json")
 
-    try! #"{"reset_seq":10}"#.data(using: .utf8)!.write(to: dir.appendingPathComponent("history.json"))
+    try! #"{"reset_seq":10}"#.data(using: .utf8)!.write(to: historyURL)
     expect(SettingsCore.nextResetHistorySeq(current: 3, directory: dir) == 11, "history seq larger")
     expect(SettingsCore.nextResetHistorySeq(current: 20, directory: dir) == 21, "current seq larger")
+
+    func makeBinaryHistory(resetSeq: UInt64) -> Data {
+        var data = Data("RMZCHIST".utf8)
+        data.append(contentsOf: [1, 0, 0, 0])
+        for index in 0..<8 {
+            data.append(UInt8((resetSeq >> UInt64(index * 8)) & 0xFF))
+        }
+        return data
+    }
+
+    try! makeBinaryHistory(resetSeq: 42).write(to: historyURL)
+    expect(
+        SettingsCore.nextResetHistorySeq(current: 10, directory: dir) == 43,
+        "binary history seq larger"
+    )
+    expect(
+        SettingsCore.nextResetHistorySeq(current: 50, directory: dir) == 51,
+        "binary current seq larger"
+    )
+
+    var badMagic = makeBinaryHistory(resetSeq: 42)
+    badMagic[0] = UInt8(ascii: "X")
+    try! badMagic.write(to: historyURL)
+    expect(
+        SettingsCore.nextResetHistorySeq(current: 0, directory: dir) == 1,
+        "binary history with invalid magic falls back to 0"
+    )
+
+    try! Data("RMZCHIST".utf8).write(to: historyURL)
+    expect(
+        SettingsCore.nextResetHistorySeq(current: 0, directory: dir) == 1,
+        "short binary history falls back to 0"
+    )
 }
 
 // 7. 言語の解決

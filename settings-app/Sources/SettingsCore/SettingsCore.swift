@@ -91,11 +91,44 @@ public enum SettingsCore {
         let reset_seq: UInt64?
     }
 
+    private static let historyBinaryMagic = Array("RMZCHIST".utf8)
+    private static let historyBinaryMagicLength = 8
+    private static let historyBinaryVersionLength = 4
+    private static let historyBinaryResetSeqOffset = 12
+    private static let historyBinaryHeaderLength = 20
+
+    private static func decodeHistoryBinaryResetSeq(from data: Data) -> UInt64? {
+        guard data.count >= historyBinaryHeaderLength else {
+            return nil
+        }
+        let bytes = Array(data.prefix(historyBinaryHeaderLength))
+        guard Array(bytes[0..<historyBinaryMagicLength]) == historyBinaryMagic else {
+            return nil
+        }
+        var version: UInt32 = 0
+        for index in 0..<historyBinaryVersionLength {
+            version |= UInt32(bytes[historyBinaryMagicLength + index]) << UInt32(index * 8)
+        }
+        guard version == 1 else {
+            return nil
+        }
+        var seq: UInt64 = 0
+        for index in 0..<8 {
+            seq |= UInt64(bytes[historyBinaryResetSeqOffset + index]) << UInt64(index * 8)
+        }
+        return seq
+    }
+
     public static func readHistoryResetSeq(from directory: URL? = nil, fileManager: FileManager = .default) -> UInt64 {
         let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
         let historyURL = dir.appendingPathComponent(historyFileName)
-        guard let data = try? Data(contentsOf: historyURL),
-              let header = try? JSONDecoder().decode(HistoryHeader.self, from: data),
+        guard let data = try? Data(contentsOf: historyURL) else {
+            return 0
+        }
+        if let seq = decodeHistoryBinaryResetSeq(from: data) {
+            return seq
+        }
+        guard let header = try? JSONDecoder().decode(HistoryHeader.self, from: data),
               let seq = header.reset_seq else {
             return 0
         }
