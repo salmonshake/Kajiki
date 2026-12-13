@@ -102,6 +102,9 @@ pub struct Ivars {
     last_anchor: Cell<Option<Rect>>,
     /// Whether this controller last set non-empty marked text.
     had_marked_text: Cell<bool>,
+    /// Whether the marked text is the invisible placeholder held while
+    /// next-word predictions are shown with nothing typed.
+    placeholder: Cell<bool>,
 }
 
 define_class!(
@@ -133,6 +136,7 @@ define_class!(
                 secret_mode: Cell::new(secret_mode),
                 last_anchor: Cell::new(None),
                 had_marked_text: Cell::new(false),
+                placeholder: Cell::new(false),
             });
             unsafe { msg_send![super(this), initWithServer: server, delegate: delegate, client: client] }
         }
@@ -162,6 +166,7 @@ define_class!(
                 if dismissed {
                     self.hide_ui();
                 }
+                self.clear_placeholder(client);
                 return Bool::NO;
             };
             let response = {
@@ -318,6 +323,14 @@ impl Controller {
     /// Commits whatever is pending (focus moved, app switched) and hides the UI.
     fn commit_pending(&self, sender: Option<&AnyObject>) {
         let text = self.ivars().session.borrow_mut().as_mut().and_then(|s| s.commit_all());
+        if self.ivars().placeholder.get()
+            && text.as_deref().is_none_or(str::is_empty)
+            && let Some(client) = sender
+        {
+            // Never commit the invisible placeholder itself.
+            insert_text(client, "");
+        }
+        self.ivars().placeholder.set(false);
         if let (Some(text), Some(client)) = (text, sender)
             && !text.is_empty()
         {
@@ -328,6 +341,14 @@ impl Controller {
         }
         self.hide_ui();
         self.ivars().had_marked_text.set(false);
+    }
+
+    /// Removes the invisible placeholder marked text, if it is there.
+    fn clear_placeholder(&self, client: &AnyObject) {
+        if self.ivars().placeholder.replace(false) {
+            clear_marked_text(client);
+            self.ivars().had_marked_text.set(false);
+        }
     }
 
     fn hide_ui(&self) {
@@ -397,15 +418,34 @@ impl Controller {
     fn apply_inner(&self, response: &Response, client: &AnyObject, select_input_source: bool) {
         let settings = self.ivars().settings.get();
         if let Some(text) = &response.commit {
+            // Replaces the marked text, the placeholder included.
             insert_text(client, text);
+            self.ivars().placeholder.set(false);
         }
-        let should_set_marked = response.handled
-            && (response.commit.is_some()
-                || !response.preedit.is_empty()
-                || self.ivars().had_marked_text.get());
-        if should_set_marked {
-            self.set_marked_text(response, client);
-            self.ivars().had_marked_text.set(!response.preedit.is_empty());
+        // Next-word predictions with nothing typed: hold an invisible marked
+        // text so the client routes Tab / arrows / Return to us first (with no
+        // marked text, editors handle them before the input method).
+        let wants_placeholder = response.preedit.is_empty()
+            && response.predictions.is_some()
+            && response.candidates.is_none();
+        if wants_placeholder {
+            set_placeholder_marked_text(client);
+            self.ivars().placeholder.set(true);
+            self.ivars().had_marked_text.set(true);
+        } else if response.preedit.is_empty() && self.ivars().placeholder.get() {
+            // The panel went away (or a key passes through to the client):
+            // drop the placeholder before the client sees the key.
+            self.clear_placeholder(client);
+        } else {
+            let should_set_marked = response.handled
+                && (response.commit.is_some()
+                    || !response.preedit.is_empty()
+                    || self.ivars().had_marked_text.get());
+            if should_set_marked {
+                self.set_marked_text(response, client);
+                self.ivars().had_marked_text.set(!response.preedit.is_empty());
+                self.ivars().placeholder.set(false);
+            }
         }
         if let Some(view) = &response.candidates {
             let anchor = caret_rect(client, response.preedit.focus_utf16());
@@ -540,6 +580,29 @@ fn settings_menu_title(locale: Locale) -> &'static str {
     match locale {
         Locale::Ja => "ReMozc の設定…",
         Locale::En => "ReMozc Settings…",
+    }
+}
+
+/// Zero-width space held as marked text while next-word predictions are
+/// shown with nothing typed.
+const PLACEHOLDER: &str = "\u{200B}";
+
+fn set_placeholder_marked_text(client: &AnyObject) {
+    let text = NSString::from_str(PLACEHOLDER);
+    let selection = NSRange::new(PLACEHOLDER.encode_utf16().count(), 0);
+    let not_found = NSRange::new(NSNotFound as usize, 0);
+    // SAFETY: the client conforms to IMKTextInput.
+    unsafe {
+        let _: () = msg_send![client, setMarkedText: &*text, selectionRange: selection, replacementRange: not_found];
+    }
+}
+
+fn clear_marked_text(client: &AnyObject) {
+    let text = NSString::from_str("");
+    let not_found = NSRange::new(NSNotFound as usize, 0);
+    // SAFETY: the client conforms to IMKTextInput.
+    unsafe {
+        let _: () = msg_send![client, setMarkedText: &*text, selectionRange: NSRange::new(0, 0), replacementRange: not_found];
     }
 }
 
