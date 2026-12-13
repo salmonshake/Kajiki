@@ -322,6 +322,56 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Largest history file that is read (a full history is about 2 MiB).
+const MAX_HISTORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many `<history>.corrupt-<secs>` backups are kept.
+const KEPT_CORRUPT_BACKUPS: usize = 2;
+
+/// Reads `path` without following a symlink at its last component, refusing
+/// files larger than `max_bytes` (InvalidData).
+fn read_private_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "history file is too large"));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "history file is too large"));
+    }
+    Ok(bytes)
+}
+
+/// Deletes all but the newest `keep` `<path>.corrupt-<secs>` backups.
+fn remove_old_corrupt_backups(path: &Path, keep: usize) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let prefix = format!("{name}.corrupt-");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut backups: Vec<(u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let secs = file_name.to_str()?.strip_prefix(&prefix)?.parse::<u64>().ok()?;
+            Some((secs, entry.path()))
+        })
+        .collect();
+    backups.sort_unstable();
+    let excess = backups.len().saturating_sub(keep);
+    for (_, old) in backups.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
 fn invalid_snapshot() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid history snapshot")
 }
@@ -1484,22 +1534,39 @@ impl UserHistory {
     pub fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::MetadataExt as _;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
+            // Only write into a directory this user owns.
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            if std::fs::metadata(parent)?.uid() != uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "history directory is owned by another user",
+                ));
+            }
         }
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp_path = PathBuf::from(tmp);
+        // A stale temp file (or a link planted there) is removed, and the new
+        // one is created exclusively without following links: the write can
+        // only land in a fresh file of ours.
+        match std::fs::remove_file(&tmp_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         // The history is what the user typed: readable by the user only. Flush
         // it to disk before the rename, so a crash or power loss right after
         // leaves either the old file or the complete new one, never a torn one.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -1512,7 +1579,7 @@ impl UserHistory {
     /// 先頭が `RMZCHIST` ならバイナリ、それ以外は従来の JSON として読む。
     /// どちらも壊れていれば Err(InvalidData)。
     pub fn load(path: &Path) -> std::io::Result<Self> {
-        match std::fs::read(path) {
+        match read_private_file(path, MAX_HISTORY_FILE_BYTES) {
             Ok(bytes) => {
                 if bytes.starts_with(SNAPSHOT_MAGIC) {
                     decode_binary(&bytes)
@@ -1540,6 +1607,10 @@ impl UserHistory {
                 let mut backup = path.as_os_str().to_owned();
                 backup.push(format!(".corrupt-{secs}"));
                 let moved = std::fs::rename(path, &backup);
+                if moved.is_ok() {
+                    // Backups hold what the user typed: keep only the newest few.
+                    remove_old_corrupt_backups(path, KEPT_CORRUPT_BACKUPS);
+                }
                 let note = match moved {
                     Ok(()) => format!(
                         "history was unreadable ({e}); moved it to {}",
@@ -1620,6 +1691,70 @@ impl<'de> Deserialize<'de> for UserHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn secure_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ime-core-history-secure-{}-{name}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_does_not_write_through_a_planted_temp_symlink() {
+        let dir = secure_test_dir("symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let path = dir.join("history.json");
+        std::os::unix::fs::symlink(&victim, dir.join("history.json.tmp")).unwrap();
+        let mut h = UserHistory::default();
+        h.record("きょう", "今日");
+        h.save(&path).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(UserHistory::load(&path).unwrap(), h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_does_not_follow_a_symlinked_history() {
+        let dir = secure_test_dir("load-link");
+        let mut h = UserHistory::default();
+        h.record("きょう", "今日");
+        let real = dir.join("elsewhere.bin");
+        h.save(&real).unwrap();
+        let path = dir.join("history.json");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(UserHistory::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_newest_corrupt_backups_are_kept() {
+        let dir = secure_test_dir("backups");
+        let path = dir.join("history.json");
+        for secs in [100, 300, 200, 50] {
+            std::fs::write(dir.join(format!("history.json.corrupt-{secs}")), b"x").unwrap();
+        }
+        std::fs::write(dir.join("history.json.corrupt-notes"), b"x").unwrap();
+        std::fs::write(&path, b"not json").unwrap();
+        let (h, note) = UserHistory::load_or_recover(&path);
+        assert_eq!(h, UserHistory::default());
+        assert!(note.is_some());
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        // The fresh backup (now) and the newest old one (300) remain; the
+        // non-numeric name is not ours and stays.
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(left.contains(&"history.json.corrupt-300".to_string()));
+        assert!(left.contains(&"history.json.corrupt-notes".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unreadable_json_history_error_does_not_quote_contents() {
