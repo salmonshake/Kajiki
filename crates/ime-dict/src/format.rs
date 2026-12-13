@@ -385,9 +385,10 @@ impl<'a> EntryTable<'a> {
         self.sec.entry_count == 0
     }
 
-    /// Internal-iteration decoder for group `key_id` (keeps bit-buffer & delta state in registers).
+    /// Internal-iteration decoder for group `key_id` (keeps bit-buffer & delta state in
+    /// registers). Stops early when `f` returns `false`.
     #[inline]
-    pub fn for_each_in_group(self, key_id: usize, mut f: impl FnMut(u16, i16, u32)) {
+    pub fn for_each_in_group_while(self, key_id: usize, mut f: impl FnMut(u16, i16, u32) -> bool) {
         let sec = self.sec;
         if key_id >= sec.key_count {
             return;
@@ -516,8 +517,19 @@ impl<'a> EntryTable<'a> {
             if r.pos() >= end_bit {
                 tail |= LAST_IN_GROUP_BIT;
             }
-            f(pair, cost_i32 as i16, tail);
+            if !f(pair, cost_i32 as i16, tail) {
+                break;
+            }
         }
+    }
+
+    /// Internal-iteration decoder for group `key_id` (keeps bit-buffer & delta state in registers).
+    #[inline]
+    pub fn for_each_in_group(self, key_id: usize, mut f: impl FnMut(u16, i16, u32)) {
+        self.for_each_in_group_while(key_id, |pair, cost, tail| {
+            f(pair, cost, tail);
+            true
+        });
     }
 
     /// Decodes all `(pair_idx, cost, tail)` records in the reading group `key_id`.
@@ -1265,6 +1277,13 @@ impl Dictionary {
             .map(|model| model.step_cost(self.bytes(), prev2, prev1, cur))
     }
 
+    /// Builds the flat `29^3` typing-cost table (None when no `TYPO` section).
+    #[inline]
+    pub fn build_typing_step_table(&self) -> Option<Box<[u16; crate::typing::TYPO_TABLE_LEN]>> {
+        self.typo
+            .map(|model| model.build_ascii_step_table(self.bytes()))
+    }
+
     /// Whether the dictionary carries a `SYMB` section.
     #[inline]
     pub fn has_symbols(&self) -> bool {
@@ -1695,11 +1714,21 @@ impl Dictionary {
     /// Iterates entries in the group `first` without decoding their surfaces.
     #[inline]
     pub fn for_each_group_entry(&self, first: u32, mut f: impl FnMut(EntryMeta)) {
+        self.for_each_group_entry_while(first, |meta| {
+            f(meta);
+            true
+        });
+    }
+
+    /// Iterates entries in the group `first` without decoding their surfaces.
+    /// Stops early when `f` returns `false`.
+    #[inline]
+    pub fn for_each_group_entry_while(&self, first: u32, mut f: impl FnMut(EntryMeta) -> bool) {
         let mut off = 0u32;
         self.entry_table()
-            .for_each_in_group(first as usize, |pair_idx, cost, tail| {
+            .for_each_in_group_while(first as usize, |pair_idx, cost, tail| {
                 let (lid, rid) = self.pos_pair(pair_idx as usize);
-                f(EntryMeta {
+                let keep_going = f(EntryMeta {
                     index: first.wrapping_add(off),
                     lid,
                     rid,
@@ -1707,6 +1736,7 @@ impl Dictionary {
                     tail,
                 });
                 off += 1;
+                keep_going
             });
     }
 
@@ -1905,6 +1935,18 @@ impl Dictionary {
                 (reading, PrefixMatch { len, first, count })
             })
             .collect()
+    }
+
+    /// Visits up to `limit` readings starting with `prefix`, stopping early when
+    /// `f` returns `false`.
+    pub fn for_each_predictive(
+        &self,
+        prefix: &str,
+        limit: usize,
+        f: impl FnMut(&str, u32) -> bool,
+    ) {
+        self.keys
+            .for_each_predictive(self.bytes(), prefix, limit, f);
     }
 }
 
@@ -3729,5 +3771,58 @@ mod tests {
         }
         assert_eq!(seen.iter().filter(|&&b| b).count(), dict.entry_count());
         assert!(seen.iter().all(|&b| b));
+    }
+
+    #[test]
+    fn for_each_group_entry_while_matches_and_stops_early() {
+        let dict = subset();
+        let mut keys = Vec::new();
+        dict.for_each_key(|key, key_id| keys.push((key.to_string(), key_id)));
+        assert!(!keys.is_empty());
+
+        let mut saw_multi = false;
+        for (reading, first) in keys {
+            let mut full = Vec::new();
+            dict.for_each_group_entry(first, |meta| full.push(meta));
+            assert!(!full.is_empty(), "{reading}");
+
+            let mut while_all = Vec::new();
+            dict.for_each_group_entry_while(first, |meta| {
+                while_all.push(meta);
+                true
+            });
+            assert_eq!(while_all, full, "{reading}");
+
+            if full.len() > 1 {
+                saw_multi = true;
+                let mut stopped = Vec::new();
+                dict.for_each_group_entry_while(first, |meta| {
+                    stopped.push(meta);
+                    false
+                });
+                assert_eq!(stopped, full[..1].to_vec(), "{reading}");
+            }
+        }
+        assert!(saw_multi);
+    }
+
+    #[test]
+    fn dictionary_for_each_predictive_matches_predictive_search() {
+        let dict = subset();
+        for prefix in ["", "あ", "き", "きょう", "にほ", "てんき", "みつからない"] {
+            for limit in [0usize, 1, 3, 10, usize::MAX] {
+                let expected: Vec<(String, u32)> = dict
+                    .predictive_search(prefix, limit)
+                    .into_iter()
+                    .map(|(reading, m)| (reading, m.first))
+                    .collect();
+                let mut got = Vec::new();
+                dict.for_each_predictive(prefix, limit, |reading, first| {
+                    got.push((reading.to_string(), first));
+                    true
+                });
+                assert_eq!(got, expected, "prefix={prefix:?} limit={limit}");
+            }
+        }
     }
 }

@@ -20,6 +20,23 @@ use crate::error::{DictError, Result};
 const HEADER_SIZE: usize = 8;
 const BACKOFF_PENALTY: u16 = 300;
 
+/// Number of symbols in the typo typing-model alphabet (BOS, `a`..=`z`, `-`, `'`).
+pub const TYPO_ALPHA: usize = 29;
+/// Length of the flat `TYPO_ALPHA^3` step-cost table.
+pub const TYPO_TABLE_LEN: usize = TYPO_ALPHA * TYPO_ALPHA * TYPO_ALPHA;
+
+/// Maps a typing-model byte to its index in the `TYPO_ALPHA` alphabet.
+#[inline]
+pub fn typo_sym_index(b: u8) -> Option<usize> {
+    match b {
+        0 => Some(0),
+        b'a'..=b'z' => Some((b - b'a') as usize + 1),
+        b'-' => Some(27),
+        b'\'' => Some(28),
+        _ => None,
+    }
+}
+
 /// A parsed typing-model entry before it is serialized into the dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawTypingEntry {
@@ -398,6 +415,140 @@ impl TypingModel {
         }
         self.default_cost
     }
+
+    /// Builds a flat `29^3` lookup table indexed by
+    /// `i2 * (TYPO_ALPHA * TYPO_ALPHA) + i1 * TYPO_ALPHA + ic`
+    /// whose values equal `self.step_cost(data, b2, b1, bc)` for every symbol in
+    /// `typo_sym_index`.
+    pub fn build_ascii_step_table(&self, data: &[u8]) -> Box<[u16; TYPO_TABLE_LEN]> {
+        if self.keys_end > data.len() || self.costs_end > data.len() {
+            return vec![self.default_cost; TYPO_TABLE_LEN]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap();
+        }
+
+        let mut unigram = [None::<u16>; TYPO_ALPHA];
+        let mut bos_unigram = [None::<u16>; TYPO_ALPHA];
+        let mut bigram = [[None::<u16>; TYPO_ALPHA]; TYPO_ALPHA];
+        let mut bos_bigram = [[None::<u16>; TYPO_ALPHA]; TYPO_ALPHA];
+
+        for i in 0..self.count {
+            let packed = read_u32(data, self.keys_start + i * 4);
+            let cost = read_u16(data, self.costs_start + i * 2);
+            let len = (packed & 0xff) as u8;
+            let b0 = (packed >> 24) as u8;
+            let b1 = (packed >> 16) as u8;
+            let b2 = (packed >> 8) as u8;
+            match len {
+                1 => {
+                    if let Some(c) = typo_sym_index(b0)
+                        && c > 0
+                    {
+                        unigram[c] = Some(cost);
+                    }
+                }
+                2 => {
+                    if b0 == b'^' {
+                        if let Some(c) = typo_sym_index(b1)
+                            && c > 0
+                        {
+                            bos_unigram[c] = Some(cost);
+                        }
+                    } else if let (Some(p1), Some(c)) = (typo_sym_index(b0), typo_sym_index(b1))
+                        && p1 > 0
+                        && c > 0
+                    {
+                        bigram[p1][c] = Some(cost);
+                    }
+                }
+                3 => {
+                    if b0 == b'^'
+                        && let (Some(p1), Some(c)) = (typo_sym_index(b1), typo_sym_index(b2))
+                        && p1 > 0
+                        && c > 0
+                    {
+                        bos_bigram[p1][c] = Some(cost);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let default_cost = self.default_cost;
+        let plane = TYPO_ALPHA * TYPO_ALPHA;
+        let mut table: Box<[u16; TYPO_TABLE_LEN]> = vec![default_cost; TYPO_TABLE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        for (i2, plane_slice) in table.chunks_exact_mut(plane).enumerate() {
+            for (i1, row) in plane_slice
+                .as_chunks_mut::<TYPO_ALPHA>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                for (ic, slot) in row.iter_mut().enumerate() {
+                    *slot = if ic == 0 {
+                        default_cost
+                    } else if i1 == 0 {
+                        if self.has_bos_caret {
+                            bos_unigram[ic]
+                        } else {
+                            None
+                        }
+                        .or(unigram[ic])
+                        .unwrap_or(default_cost)
+                    } else if i2 == 0 {
+                        let trigram = if self.has_bos_caret {
+                            bos_bigram[i1][ic]
+                        } else {
+                            None
+                        };
+                        trigram
+                            .or(bigram[i1][ic])
+                            .or_else(|| {
+                                unigram[ic]
+                                    .map(|u| u.saturating_add(BACKOFF_PENALTY).min(default_cost))
+                            })
+                            .unwrap_or(default_cost)
+                    } else {
+                        bigram[i1][ic]
+                            .map(|b| b.saturating_add(BACKOFF_PENALTY).min(default_cost))
+                            .or_else(|| {
+                                unigram[ic].map(|u| {
+                                    u.saturating_add(BACKOFF_PENALTY * 2).min(default_cost)
+                                })
+                            })
+                            .unwrap_or(default_cost)
+                    };
+                }
+            }
+        }
+
+        for i in 0..self.count {
+            let packed = read_u32(data, self.keys_start + i * 4);
+            if (packed & 0xff) as u8 != 3 {
+                continue;
+            }
+            let b0 = (packed >> 24) as u8;
+            if b0 == b'^' {
+                continue;
+            }
+            let b1 = (packed >> 16) as u8;
+            let b2 = (packed >> 8) as u8;
+            if let (Some(i2), Some(i1), Some(ic)) =
+                (typo_sym_index(b0), typo_sym_index(b1), typo_sym_index(b2))
+                && i2 > 0
+                && i1 > 0
+                && ic > 0
+            {
+                table[i2 * plane + i1 * TYPO_ALPHA + ic] = read_u16(data, self.costs_start + i * 2);
+            }
+        }
+
+        table
+    }
 }
 
 #[cfg(test)]
@@ -653,5 +804,87 @@ mod tests {
         ]);
         bad[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&second.to_le_bytes());
         assert!(TypingModel::parse(&bad, 0..bad.len()).is_err());
+    }
+
+    fn typo_symbol(index: usize) -> u8 {
+        match index {
+            0 => 0,
+            1..=26 => b'a' + (index as u8 - 1),
+            27 => b'-',
+            28 => b'\'',
+            _ => unreachable!(),
+        }
+    }
+
+    fn assert_step_table_matches(entries: &[(&str, u16)], default_cost: u16) {
+        let model = raw_model(entries, default_cost, 100);
+        let (bytes, parsed) = decode(&model);
+        let table = parsed.build_ascii_step_table(&bytes);
+        assert_eq!(table.len(), TYPO_TABLE_LEN);
+        for i2 in 0..TYPO_ALPHA {
+            for i1 in 0..TYPO_ALPHA {
+                for ic in 0..TYPO_ALPHA {
+                    let idx = i2 * (TYPO_ALPHA * TYPO_ALPHA) + i1 * TYPO_ALPHA + ic;
+                    let b2 = typo_symbol(i2);
+                    let b1 = typo_symbol(i1);
+                    let bc = typo_symbol(ic);
+                    assert_eq!(
+                        table[idx],
+                        parsed.step_cost(&bytes, b2, b1, bc),
+                        "i2={i2} i1={i1} ic={ic}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_table_matches_step_cost_for_all_symbols() {
+        let with_bos = [
+            ("a", 10),
+            ("b", 20),
+            ("c", 30),
+            ("-", 40),
+            ("'", 50),
+            ("z", 400),
+            ("ab", 100),
+            ("bc", 110),
+            ("-c", 120),
+            ("'a", 130),
+            ("yz", 450),
+            ("^a", 200),
+            ("^b", 210),
+            ("abc", 300),
+            ("^ab", 400),
+            ("-ab", 500),
+            ("'ab", 510),
+            ("xyz", 700),
+        ];
+        let with_bos_model = raw_model(&with_bos, 500, 100);
+        let (_, with_bos_parsed) = decode(&with_bos_model);
+        assert!(with_bos_parsed.has_bos_caret());
+        assert_step_table_matches(&with_bos, 500);
+
+        let without_bos = [
+            ("a", 10),
+            ("b", 20),
+            ("c", 30),
+            ("-", 40),
+            ("'", 50),
+            ("z", 400),
+            ("ab", 100),
+            ("bc", 110),
+            ("-c", 120),
+            ("'a", 130),
+            ("yz", 450),
+            ("abc", 300),
+            ("-ab", 500),
+            ("'ab", 510),
+            ("xyz", 700),
+        ];
+        let without_bos_model = raw_model(&without_bos, 500, 100);
+        let (_, without_bos_parsed) = decode(&without_bos_model);
+        assert!(!without_bos_parsed.has_bos_caret());
+        assert_step_table_matches(&without_bos, 500);
     }
 }

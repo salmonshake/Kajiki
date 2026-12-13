@@ -1126,6 +1126,89 @@ impl KeysTrie {
         results
     }
 
+    /// Visits up to `limit` readings starting with `prefix` in exact UTF-8 byte order,
+    /// reusing a single internal string buffer. Stops early when `f` returns `false`.
+    pub fn for_each_predictive(
+        &self,
+        bytes: &[u8],
+        prefix: &str,
+        limit: usize,
+        mut f: impl FnMut(&str, u32) -> bool,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let mut enc_buf = Vec::with_capacity(prefix.len());
+        let mut node = 0u32;
+        let mut tail_node = 0u32;
+        for c in prefix.chars() {
+            let (buf, len) = self.encode_char(c);
+            if len == 0 {
+                return;
+            }
+            for &b in &buf[..len] {
+                enc_buf.push(b);
+                let Some(nxt) = self.step_byte(bytes, node, tail_node, b) else {
+                    return;
+                };
+                node = nxt.0;
+                tail_node = nxt.1;
+            }
+        }
+        if tail_node != 0 {
+            self.append_tail_bytes(bytes, tail_node, &mut enc_buf);
+        }
+
+        let mut key_buf = String::new();
+        let mut remaining = limit;
+        self.for_each_predictive_dfs(
+            bytes,
+            node as usize,
+            &mut enc_buf,
+            &mut key_buf,
+            &mut remaining,
+            &mut f,
+        );
+    }
+
+    fn for_each_predictive_dfs(
+        &self,
+        bytes: &[u8],
+        u: usize,
+        enc_buf: &mut Vec<u8>,
+        key_buf: &mut String,
+        remaining: &mut usize,
+        f: &mut impl FnMut(&str, u32) -> bool,
+    ) -> bool {
+        if self.term.get(bytes, u) {
+            let key_id = self.term.rank1(bytes, u) as u32;
+            key_buf.clear();
+            self.codec.decode_syms_into(enc_buf, key_buf);
+            let keep_going = f(key_buf, key_id);
+            *remaining -= 1;
+            if !keep_going || *remaining == 0 {
+                return false;
+            }
+        }
+        let (first_edge, deg) = self.children_range(bytes, u);
+        for i in 0..deg {
+            let edge = first_edge + i;
+            let saved_len = enc_buf.len();
+            enc_buf.push(self.label_at(bytes, self.labels1_off, edge));
+            let tn = self.edge_tail_node(bytes, edge);
+            if tn != 0 {
+                self.append_tail_bytes(bytes, tn, enc_buf);
+            }
+            let keep_going =
+                self.for_each_predictive_dfs(bytes, edge + 1, enc_buf, key_buf, remaining, f);
+            enc_buf.truncate(saved_len);
+            if !keep_going {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Visits every reading in UTF-8 byte order along with its `key_id`.
     pub fn for_each_key(&self, bytes: &[u8], mut f: impl FnMut(&str, u32)) {
         let mut enc_buf: Vec<u8> = Vec::new();
@@ -1329,5 +1412,61 @@ mod tests {
             got.windows(2)
                 .all(|w| w[0].0.as_bytes() < w[1].0.as_bytes())
         );
+    }
+
+    #[test]
+    fn for_each_predictive_matches_predictive_search_and_stops() {
+        let mut words = vec![
+            "あ",
+            "あい",
+            "あいすくりーむ",
+            "あいすこーひー",
+            "あいう",
+            "い",
+            "いい",
+            "いいてんき",
+            "きょう",
+            "きょうと",
+            "です",
+            "でしょう",
+            "にほん",
+            "にほんご",
+            "ぬるまゆ",
+            "ヴぁ",
+            "CJKとうごう",
+            "0123",
+            "漢じ",
+        ];
+        words.sort();
+        words.dedup();
+        let (sec, _) = build(&words).unwrap();
+        let trie = KeysTrie::parse(&sec, 0, sec.len()).unwrap();
+
+        for prefix in ["", "あ", "あい", "い", "きょ", "ぬるま", "CJK", "漢", "ん"] {
+            for limit in [0usize, 1, 2, 5, 100, usize::MAX] {
+                let expected = trie.predictive_search(&sec, prefix, limit);
+                let mut got = Vec::new();
+                trie.for_each_predictive(&sec, prefix, limit, |key, key_id| {
+                    got.push((key.to_string(), key_id));
+                    true
+                });
+                assert_eq!(got, expected, "prefix={prefix:?} limit={limit}");
+            }
+        }
+
+        let expected = trie.predictive_search(&sec, "あ", 100);
+        let mut stopped = Vec::new();
+        trie.for_each_predictive(&sec, "あ", 100, |key, key_id| {
+            stopped.push((key.to_string(), key_id));
+            stopped.len() < 3
+        });
+        assert_eq!(stopped, expected[..3].to_vec());
+
+        let mut called = 0usize;
+        trie.for_each_predictive(&sec, "あ", 100, |_, _| {
+            called += 1;
+            false
+        });
+        assert_eq!(called, 1);
     }
 }
