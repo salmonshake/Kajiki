@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "ReMozc's InputMethodKit server: key events in, marked and committed text out"
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 ime-core = { version = "0.1.0", path = "../ime-core" }

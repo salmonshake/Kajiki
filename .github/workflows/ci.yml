@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Apple Silicon runner; ReMozc only targets macOS on arm64. `macos-latest`
+    # rather than a pinned version, since GitHub retires old macOS images.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # The tests use the small dictionary in data/test; the full dictionary
+      # (scripts/build-dictionary.sh) is not needed. The keychain test is
+      # ignored by default and does not run here.
+      - name: Test
+        run: cargo test --workspace
+      - name: Release build
+        run: cargo build --release --workspace
+      - name: Settings app checks
+        run: swift run --package-path settings-app SettingsCoreCheck
+      - name: Settings app build
+        run: scripts/build-settings-app.sh

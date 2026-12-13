@@ -6,6 +6,8 @@ members = ["crates/ime-dict", "crates/ime-dictc", "crates/ime-core", "crates/ime
 version = "0.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
+repository = "https://github.com/salmonshake/ReMozc"
+publish = false
 
 [profile.release]
 lto = "thin"
