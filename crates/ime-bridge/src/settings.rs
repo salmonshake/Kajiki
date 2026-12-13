@@ -487,6 +487,28 @@ mod tests {
     }
 
     #[test]
+    fn next_word_prediction_setting_is_reloaded() {
+        let path = temp_path("next-word-prediction");
+        std::fs::write(&path, r#"{"next_word_prediction_enabled":true}"#)
+            .expect("write settings");
+        let (mut store, warning) = SettingsStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert!(store.settings().next_word_prediction_enabled);
+
+        std::fs::write(&path, r#"{"next_word_prediction_enabled":false}"#)
+            .expect("write settings");
+        match store.reload_if_changed() {
+            ReloadOutcome::Reloaded { settings, warning } => {
+                assert!(!settings.next_word_prediction_enabled);
+                assert_eq!(warning, None);
+            }
+            ReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        assert_eq!(store.generation(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn atomic_rename_with_same_length_is_detected() {
         let path = temp_path("renamed");
         std::fs::write(&path, r#"{"prediction_count":3}"#).expect("write settings");

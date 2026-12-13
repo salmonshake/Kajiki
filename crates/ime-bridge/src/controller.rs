@@ -79,6 +79,10 @@ pub struct Ivars {
     settings_gen: Cell<u64>,
     /// The volatile "do not learn" mode this controller last applied.
     secret_mode: Cell<bool>,
+    /// The last caret rectangle used to place a panel.
+    last_anchor: Cell<Option<Rect>>,
+    /// Whether this controller last set non-empty marked text.
+    had_marked_text: Cell<bool>,
 }
 
 define_class!(
@@ -108,6 +112,8 @@ define_class!(
                 settings: Cell::new(settings),
                 settings_gen: Cell::new(settings_gen),
                 secret_mode: Cell::new(secret_mode),
+                last_anchor: Cell::new(None),
+                had_marked_text: Cell::new(false),
             });
             unsafe { msg_send![super(this), initWithServer: server, delegate: delegate, client: client] }
         }
@@ -128,6 +134,15 @@ define_class!(
             };
             let characters = event.characters().map(|s| s.to_string()).unwrap_or_default();
             let Some(key) = map_key(event.keyCode(), &characters, mods) else {
+                let dismissed = self
+                    .ivars()
+                    .session
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|session| session.dismiss_zero_query());
+                if dismissed {
+                    self.hide_ui();
+                }
                 return Bool::NO;
             };
             let response = {
@@ -147,6 +162,8 @@ define_class!(
         #[unsafe(method(deactivateServer:))]
         fn deactivate_server(&self, sender: Option<&AnyObject>) {
             self.commit_pending(sender);
+            self.ivars().last_anchor.set(None);
+            self.ivars().had_marked_text.set(false);
             ACTIVE.with(|a| {
                 let mut active = a.borrow_mut();
                 let is_self = active.as_ref().and_then(Weak::load).is_some_and(|c| std::ptr::eq(&*c, self));
@@ -277,6 +294,7 @@ impl Controller {
             }
         }
         self.hide_ui();
+        self.ivars().had_marked_text.set(false);
     }
 
     fn hide_ui(&self) {
@@ -288,6 +306,32 @@ impl Controller {
     fn show_ui(&self, content: Content, anchor: Rect) {
         with_panel(|panel| panel.show(content, anchor));
         self.ivars().ui_shown.set(true);
+    }
+
+    /// The anchor for a prediction panel: the caret when the client can report
+    /// it, otherwise the last anchor seen, otherwise nothing (the panel is
+    /// hidden rather than shown at the screen origin).
+    fn resolve_prediction_anchor(&self, response: &Response, client: &AnyObject) -> Option<Rect> {
+        if !response.preedit.is_empty() {
+            let r = caret_rect(client, 0);
+            if is_valid_anchor(r) {
+                self.ivars().last_anchor.set(Some(r));
+                Some(r)
+            } else {
+                self.ivars().last_anchor.get()
+            }
+        } else {
+            if let Some(r) = caret_rect_at_selection(client) {
+                self.ivars().last_anchor.set(Some(r));
+                return Some(r);
+            }
+            let r = caret_rect(client, 0);
+            if is_valid_anchor(r) {
+                self.ivars().last_anchor.set(Some(r));
+                return Some(r);
+            }
+            self.ivars().last_anchor.get()
+        }
     }
 
     /// Writes a response to the client and panel. A mode change made inside
@@ -302,11 +346,19 @@ impl Controller {
         if let Some(text) = &response.commit {
             insert_text(client, text);
         }
-        if response.handled {
+        let should_set_marked = response.handled
+            && (response.commit.is_some()
+                || !response.preedit.is_empty()
+                || self.ivars().had_marked_text.get());
+        if should_set_marked {
             self.set_marked_text(response, client);
+            self.ivars().had_marked_text.set(!response.preedit.is_empty());
         }
         if let Some(view) = &response.candidates {
             let anchor = caret_rect(client, response.preedit.focus_utf16());
+            if is_valid_anchor(anchor) {
+                self.ivars().last_anchor.set(Some(anchor));
+            }
             let items = view.items.iter().map(item).collect();
             self.show_ui(
                 Content::Candidates {
@@ -321,17 +373,20 @@ impl Controller {
             ACTIVE.with(|a| *a.borrow_mut() = Some(Weak::new(self)));
         } else if let Some(view) = &response.predictions {
             // Predictions hang under the start of the composition.
-            let anchor = caret_rect(client, 0);
             let items = view.items.iter().map(item).collect();
-            self.show_ui(
-                Content::Prediction {
-                    items,
-                    selected: view.selected,
-                    locale: locale(),
-                    font_size: settings.candidate_font_size,
-                },
-                anchor,
-            );
+            if let Some(anchor) = self.resolve_prediction_anchor(response, client) {
+                self.show_ui(
+                    Content::Prediction {
+                        items,
+                        selected: view.selected,
+                        locale: locale(),
+                        font_size: settings.candidate_font_size,
+                    },
+                    anchor,
+                );
+            } else {
+                self.hide_ui();
+            }
         } else {
             self.hide_ui();
         }
@@ -443,6 +498,40 @@ fn insert_text(client: &AnyObject, text: &str) {
     }
 }
 
+/// Whether `rect` is a usable caret anchor rather than the zero rectangle some
+/// clients report when they cannot tell where the caret is.
+fn is_valid_anchor(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && (rect.height > 0.0 || rect.x != 0.0 || rect.y != 0.0)
+}
+
+/// The caret rectangle from the client's current selection, when the client
+/// can report both the selection and a rectangle for a character range.
+fn caret_rect_at_selection(client: &AnyObject) -> Option<Rect> {
+    let responds_range: Bool =
+        unsafe { msg_send![client, respondsToSelector: sel!(selectedRange)] };
+    let responds_rect: Bool = unsafe {
+        msg_send![client, respondsToSelector: sel!(firstRectForCharacterRange:actualRange:)]
+    };
+    if !responds_range.as_bool() || !responds_rect.as_bool() {
+        return None;
+    }
+    let sel_range: NSRange = unsafe { msg_send![client, selectedRange] };
+    if sel_range.location == NSNotFound as usize {
+        return None;
+    }
+    let query = NSRange::new(sel_range.location, 0);
+    let mut actual = NSRange::new(0, 0);
+    let rect: NSRect = unsafe {
+        msg_send![client, firstRectForCharacterRange: query, actualRange: &mut actual]
+    };
+    let rect = Rect::new(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
+    is_valid_anchor(rect).then_some(rect)
+}
+
 /// The screen rectangle of marked-text character `index`, in AppKit screen
 /// coordinates (what the panel placement uses).
 fn caret_rect(client: &AnyObject, index: usize) -> Rect {
@@ -506,6 +595,18 @@ mod tests {
         assert_eq!(annotation(CandidateSource::Emoji), Some(Annotation::Emoji));
         assert_eq!(annotation(CandidateSource::Symbol), Some(Annotation::Symbol));
         assert_eq!(annotation(CandidateSource::Emoticon), Some(Annotation::Emoticon));
+    }
+
+    #[test]
+    fn is_valid_anchor_rejects_zero_and_non_finite_rects() {
+        assert!(!is_valid_anchor(Rect::new(0.0, 0.0, 0.0, 0.0)));
+        assert!(!is_valid_anchor(Rect::new(f64::NAN, 0.0, 0.0, 18.0)));
+        assert!(!is_valid_anchor(Rect::new(0.0, f64::NAN, 0.0, 18.0)));
+        assert!(!is_valid_anchor(Rect::new(0.0, 0.0, f64::NAN, 18.0)));
+        assert!(!is_valid_anchor(Rect::new(0.0, 0.0, 0.0, f64::NAN)));
+        assert!(!is_valid_anchor(Rect::new(f64::INFINITY, 0.0, 0.0, 18.0)));
+        assert!(is_valid_anchor(Rect::new(300.0, 600.0, 0.0, 18.0)));
+        assert!(is_valid_anchor(Rect::new(100.0, 200.0, 1.0, 16.0)));
     }
 
     #[test]
