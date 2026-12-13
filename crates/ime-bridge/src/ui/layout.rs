@@ -22,8 +22,8 @@ pub const GRID_COL_GAP: f64 = 4.0;
 /// Horizontal padding inside a grid cell.
 pub const GRID_CELL_PADDING_X: f64 = 8.0;
 
-// Metrics (points). design/candidate-window had 14 pt text and 28 pt rows;
-// in use that read too small, so text is 17 pt and rows 32 pt.
+// Metrics (points). The first design had 14 pt text and 28 pt rows; in use
+// that read too small, so text is 17 pt and rows 32 pt.
 pub const PADDING: f64 = 4.0;
 pub const ROW_HEIGHT: f64 = 32.0;
 pub const ROW_PADDING_X: f64 = 10.0;
