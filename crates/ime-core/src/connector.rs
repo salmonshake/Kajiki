@@ -35,6 +35,16 @@ impl Connector {
         Connector { noun, conjugating, bonus }
     }
 
+    /// Builds a connector from precomputed per-POS flags. `noun` is indexed by
+    /// right id and `conjugating` by left id.
+    pub(crate) fn from_flags(noun: Vec<bool>, conjugating: Vec<bool>, bonus: i32) -> Self {
+        Connector {
+            noun,
+            conjugating,
+            bonus,
+        }
+    }
+
     /// Cost of connecting a word with right id `rid` to a following word with left id `lid`.
     #[inline]
     pub fn cost(&self, dict: &Dictionary, rid: u16, lid: u16) -> i32 {
@@ -67,7 +77,7 @@ impl Connector {
 
 /// Mozc pos_matcher `ContentNoun` (`^名詞,(一般|固有名詞|副詞可能|サ変接続),`) or
 /// `Pronoun` (`^名詞,代名詞,`).
-fn is_content_noun_or_pronoun(name: &str) -> bool {
+pub(crate) fn is_content_noun_or_pronoun(name: &str) -> bool {
     let mut f = name.split(',');
     f.next() == Some("名詞")
         && matches!(f.next(), Some("一般" | "固有名詞" | "副詞可能" | "サ変接続" | "代名詞"))
@@ -76,13 +86,16 @@ fn is_content_noun_or_pronoun(name: &str) -> bool {
 
 /// Mozc pos_matcher `ContentWordWithConjugation`
 /// (`^(動詞,自立,*,*,五段|動詞,自立,*,*,一段|形容詞,自立)`, `*` = one field).
-fn is_content_word_with_conjugation(name: &str) -> bool {
-    let f: Vec<&str> = name.split(',').collect();
-    match f.as_slice() {
-        ["動詞", "自立", a, b, kind, ..] => {
+pub(crate) fn is_content_word_with_conjugation(name: &str) -> bool {
+    let mut f = name.split(',');
+    match (f.next(), f.next()) {
+        (Some("動詞"), Some("自立")) => {
+            let (Some(a), Some(b), Some(kind)) = (f.next(), f.next(), f.next()) else {
+                return false;
+            };
             !a.is_empty() && !b.is_empty() && (kind.starts_with("五段") || kind.starts_with("一段"))
         }
-        ["形容詞", "自立", ..] => true,
+        (Some("形容詞"), Some("自立")) => true,
         _ => false,
     }
 }

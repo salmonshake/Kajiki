@@ -14,6 +14,7 @@ use rustc_hash::{FxHashSet, FxHasher};
 
 use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::collocation;
+use crate::connector;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
 use crate::history::{MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory};
 use crate::kana;
@@ -395,10 +396,9 @@ pub struct Engine {
     dict: Arc<Dictionary>,
     lattice_opts: LatticeOptions,
     history: RwLock<UserHistory>,
-    /// Over-approximation of the readings stored in `history`, for O(1) checks
-    /// on the conversion hot path. It may contain stale readings after prunes;
-    /// false positives only fall back to the full path, never change a result.
-    history_readings: RwLock<FxHashSet<String>>,
+    /// Serializes snapshot writes (and reset writes) without holding the
+    /// history lock during file I/O. Always taken before `history`.
+    save_lock: std::sync::Mutex<()>,
     /// What went wrong loading the history, if anything (the engine still starts).
     history_warning: Option<String>,
     /// Validated user dictionary entries used by conversion and prediction.
@@ -438,7 +438,54 @@ impl Engine {
             Some(path) => UserHistory::load_or_recover(path),
             None => (UserHistory::default(), None),
         };
-        let lattice_opts = LatticeOptions::for_dictionary(&dict);
+
+        let pos_count = dict.pos_count();
+        let mut unknown_sahen: Option<u16> = None;
+        let mut unknown_ippan: Option<u16> = None;
+        let mut num_arabic: Option<u16> = None;
+        let mut num_any: Option<u16> = None;
+        let mut surname_id: Option<u16> = None;
+        let mut given_id: Option<u16> = None;
+        let mut adverb_ids = vec![false; pos_count];
+        let mut predict_ok = vec![true; pos_count];
+        let mut lex_tags = vec![LEX_TAG_IGNORE; pos_count];
+        let mut conn_noun = vec![false; pos_count];
+        let mut conn_conj = vec![false; pos_count];
+        dict.for_each_pos_name(|id, name| {
+            if unknown_sahen.is_none() && name.starts_with("名詞,サ変接続") {
+                unknown_sahen = Some(id);
+            }
+            if unknown_ippan.is_none() && name.starts_with("名詞,一般") {
+                unknown_ippan = Some(id);
+            }
+            if num_arabic.is_none() && name.starts_with("名詞,数,アラビア数字") {
+                num_arabic = Some(id);
+            }
+            if num_any.is_none() && name.starts_with("名詞,数") {
+                num_any = Some(id);
+            }
+            if surname_id.is_none() && name.starts_with("名詞,固有名詞,人名,姓") {
+                surname_id = Some(id);
+            }
+            if given_id.is_none() && name.starts_with("名詞,固有名詞,人名,名") {
+                given_id = Some(id);
+            }
+
+            let idx = id as usize;
+            if idx < pos_count {
+                adverb_ids[idx] = name.starts_with("副詞,");
+                // Field 6 of an IPA POS name is the conjugation form.
+                let form = name.split(',').nth(5).unwrap_or("*");
+                predict_ok[idx] = form == "*" || form == "基本形";
+                lex_tags[idx] = lex_pos_tag(dict.pos_class(id), name);
+                conn_noun[idx] = connector::is_content_noun_or_pronoun(name);
+                conn_conj[idx] = connector::is_content_word_with_conjugation(name);
+            }
+        });
+
+        let unknown_id = unknown_sahen.or(unknown_ippan).unwrap_or(0);
+        let number_id = num_arabic.or(num_any).unwrap_or(unknown_id);
+        let lattice_opts = LatticeOptions::with_pos_ids(unknown_id, number_id);
         let (user_dict, user_dict_warning) = match &config.user_dictionary_path {
             Some(path) => {
                 let (user_dict, warning) = UserDictionary::load_or_default(path);
@@ -453,24 +500,7 @@ impl Engine {
             ),
         };
         let has_user_dict = AtomicBool::new(!user_dict.is_empty());
-        let name_ids = ["名詞,固有名詞,人名,姓", "名詞,固有名詞,人名,名"]
-            .iter()
-            .filter_map(|p| dict.find_pos(p))
-            .collect();
-        let pos_count = dict.pos_count();
-        let mut adverb_ids = vec![false; pos_count];
-        let mut predict_ok = vec![true; pos_count];
-        let mut lex_tags = vec![LEX_TAG_IGNORE; pos_count];
-        dict.for_each_pos_name(|id, name| {
-            let idx = id as usize;
-            if idx < pos_count {
-                adverb_ids[idx] = name.starts_with("副詞,");
-                // Field 6 of an IPA POS name is the conjugation form.
-                let form = name.split(',').nth(5).unwrap_or("*");
-                predict_ok[idx] = form == "*" || form == "基本形";
-                lex_tags[idx] = lex_pos_tag(dict.pos_class(id), name);
-            }
-        });
+        let name_ids: Vec<u16> = [surname_id, given_id].into_iter().flatten().collect();
         for (idx, ok) in predict_ok.iter_mut().enumerate() {
             if dict.pos_class(idx as u16).is_functional() {
                 *ok = false;
@@ -492,8 +522,11 @@ impl Engine {
                 f
             })
             .collect();
-        let connector = Connector::new(&dict, config.particle_omission_bonus);
-        let history_readings = RwLock::new(history.collect_readings());
+        let connector = Connector::from_flags(
+            conn_noun,
+            conn_conj,
+            config.particle_omission_bonus,
+        );
         Ok(Engine {
             engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             connector,
@@ -505,7 +538,7 @@ impl Engine {
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
-            history_readings,
+            save_lock: std::sync::Mutex::new(()),
             history_warning,
             user_dict: RwLock::new(Arc::new(user_dict)),
             has_user_dict,
@@ -873,21 +906,7 @@ impl Engine {
         }
 
         let has_history = !history.is_empty();
-        let history_readings = if has_history {
-            Some(
-                self.history_readings
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner),
-            )
-        } else {
-            None
-        };
-        let has_hist_reading = |r: &str| {
-            has_history
-                && history_readings
-                    .as_ref()
-                    .is_some_and(|readings| readings.contains(r))
-        };
+        let has_hist_reading = |r: &str| has_history && history.has_reading(r);
 
         let mut bufs = AssembleBuffers {
             path_nodes: &mut scratch.path_nodes,
@@ -903,7 +922,6 @@ impl Engine {
         if scratch.spans.len() == 1 {
             if has_hist_reading(reading) {
                 // History can rerank the whole sentence, so use the full path.
-                drop(history_readings);
                 drop(history);
                 return self
                     .convert_sequential(reading, scratch)
@@ -1799,7 +1817,7 @@ impl Engine {
         let mut history_seen: FxHashSet<String> = FxHashSet::default();
         {
             let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
-            for (reading, surface, _) in history.starting_with(prefix) {
+            for (reading, surface, _) in history.starting_with_top(prefix, limit) {
                 if results.len() >= limit {
                     break;
                 }
@@ -1869,10 +1887,8 @@ impl Engine {
 
     /// Records the bigram `prev_surface -> next_surface` in the user history.
     pub fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
-        self.history
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_bigram(prev_surface, next_surface);
+        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
+        history.record_bigram(prev_surface, next_surface);
     }
 
     /// Predicts the words following `prev_surface`, best first, at most `limit`.
@@ -2053,45 +2069,27 @@ impl Engine {
     /// Clears the history when `seq` is newer than the last applied reset and
     /// persists the result. Replaying an old `seq` keeps what was learned since.
     pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
-        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
-        if !history.reset_if_newer(seq) {
-            return Ok(false);
-        }
-        // Keep the history write lock while clearing the index, so a concurrent
-        // `learn` cannot insert a reading that this clear then drops.
-        self.history_readings
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let _save_guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = {
+            let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
+            if !history.reset_if_newer(seq) {
+                return Ok(false);
+            }
+            if self.config.history_path.is_none() {
+                return Ok(true);
+            }
+            history.encode_snapshot()
+        };
         if let Some(path) = &self.config.history_path {
-            // Keep the write lock while saving: a concurrent `save_history` takes
-            // the read lock and could otherwise clobber the cleared file with the
-            // old history, or race on the `.tmp` file.
-            history.save(path)?;
+            UserHistory::write_snapshot(path, &bytes)?;
         }
         Ok(true)
     }
 
     /// Records a committed candidate (sentence or segment) and its words.
     pub fn learn(&self, candidate: &Candidate) {
-        {
-            let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
-            history.record_candidate(candidate);
-        }
-        // Update the reading index only after releasing the history lock, so the
-        // two locks are never held at the same time in this direction.
-        let mut readings = self
-            .history_readings
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !candidate.reading.is_empty() {
-            readings.insert(candidate.reading.clone());
-        }
-        for (reading, _) in &candidate.words {
-            if !reading.is_empty() {
-                readings.insert(reading.clone());
-            }
-        }
+        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
+        history.record_candidate(candidate);
     }
 
     /// Records a user segment-boundary edit (`initial_lengths` -> `final_lengths`,
@@ -2112,22 +2110,44 @@ impl Engine {
         initial_lengths: &[usize],
         final_lengths: &[usize],
     ) {
-        self.history
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_boundary_edit(reading, initial_lengths, final_lengths);
+        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
+        history.record_boundary_edit(reading, initial_lengths, final_lengths);
     }
 
-    /// Writes the history to `config.history_path`, if set.
+    /// Writes a snapshot of the history to `config.history_path`, if set.
+    ///
+    /// The history read lock is held only while the snapshot is encoded (well
+    /// under a millisecond for a full history); the file write and fsync happen
+    /// after it is released, so a concurrent `learn` does not wait for disk I/O.
+    /// `save_lock` keeps concurrent saves and resets in order.
     pub fn save_history(&self) -> std::io::Result<()> {
-        match &self.config.history_path {
-            Some(path) => self
-                .history
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .save(path),
-            None => Ok(()),
+        let Some(path) = &self.config.history_path else {
+            return Ok(());
+        };
+        let _save_guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = self
+            .history
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .encode_snapshot();
+        UserHistory::write_snapshot(path, &bytes)
+    }
+
+    /// Initializes the calling thread's conversion scratch buffers and the
+    /// typing-cost table, so the first real conversion does not pay for them.
+    pub fn warm_up(&self) {
+        let _ = self.convert("きょうは");
+        let _ = self.typing_step_table();
+    }
+
+    /// Touches every page of the dictionary body once (without `unsafe`), so
+    /// the first lookups do not take mmap page faults.
+    pub fn prefault_dictionary(&self) {
+        let mut acc = 0u8;
+        for chunk in self.dict.raw_bytes().chunks(16_384) {
+            acc = acc.wrapping_add(chunk[0]);
         }
+        std::hint::black_box(acc);
     }
 
     fn today_cached(&self, cache: Option<&mut Option<(std::time::Instant, NaiveDate)>>) -> NaiveDate {
@@ -3487,6 +3507,15 @@ mod tests {
     use super::*;
     use crate::testutil::subset_dictionary;
     use crate::user_dict::{USER_DICT_COST, UserDictEntry, UserPos};
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        std::env::temp_dir().join(format!(
+            "remozc-engine-{}-{name}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
 
     fn engine() -> Engine {
         let config = EngineConfig {
@@ -5042,5 +5071,150 @@ mod tests {
         assert_eq!(got[0].reading, "あめ");
         assert_eq!(got[0].cost, 50);
         assert_eq!(got[1].reading, "あい");
+    }
+
+    #[test]
+    fn concurrent_save_and_learn_keep_both_results() {
+        let dir = unique_temp_dir("concurrent-save-learn");
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            ..EngineConfig::default()
+        };
+        let engine = Arc::new(Engine::new(subset_dictionary(), config.clone()).expect("engine"));
+        for i in 0..5_000 {
+            engine.learn(&Candidate::new(
+                format!("京{i:05}"),
+                format!("きょう{i:05}"),
+                0,
+                CandidateSource::Conversion,
+            ));
+        }
+        engine.save_history().expect("initial save");
+
+        let saver = Arc::clone(&engine);
+        let save = std::thread::spawn(move || saver.save_history());
+        // Let the save start copying the snapshot, then learn concurrently.
+        std::thread::sleep(std::time::Duration::from_micros(500));
+        let learned = Candidate::new("学習", "がくしゅう", 0, CandidateSource::Conversion);
+        engine.learn(&learned);
+        save.join().expect("save thread").expect("save");
+
+        // The learn raced with the snapshot; it stays in memory and the next
+        // save persists it without losing the 5,000 pre-existing entries.
+        assert!(engine.history.read().unwrap().get("がくしゅう", "学習").is_some());
+        engine.save_history().expect("second save");
+        assert_eq!(
+            UserHistory::load(&path).expect("load"),
+            *engine.history.read().unwrap()
+        );
+        drop(engine);
+
+        let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
+        let history = reloaded.history.read().unwrap();
+        assert_eq!(history.len(), 5_001);
+        assert!(history.get("がくしゅう", "学習").is_some());
+        assert!(history.get("きょう04999", "京04999").is_some());
+        drop(history);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn save_history_replaces_the_snapshot_and_reloads_every_entry() {
+        let dir = unique_temp_dir("two-saves");
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
+        for i in 0..50 {
+            engine.learn(&Candidate::new(
+                format!("語{i:02}"),
+                format!("ご{i:02}"),
+                0,
+                CandidateSource::Conversion,
+            ));
+        }
+        engine.save_history().expect("first save");
+        let first = std::fs::read(&path).expect("first snapshot");
+        assert!(first.starts_with(b"RMZCHIST"));
+
+        engine.learn(&Candidate::new(
+            "追加",
+            "ついか",
+            0,
+            CandidateSource::Conversion,
+        ));
+        engine.learn_boundaries("きょうは", &[3, 1], &[2, 2]);
+        engine.learn_next_word("今日", "は");
+        engine.save_history().expect("second save");
+        let second = std::fs::read(&path).expect("second snapshot");
+        assert!(second.starts_with(b"RMZCHIST"));
+        assert!(second.len() > first.len(), "the snapshot grew by one entry");
+        assert_eq!(
+            UserHistory::load(&path).expect("load"),
+            *engine.history.read().unwrap()
+        );
+
+        let mut wal = path.as_os_str().to_owned();
+        wal.push(".wal");
+        assert!(!PathBuf::from(wal).exists(), "no WAL is written");
+        drop(engine);
+
+        let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
+        let history = reloaded.history.read().unwrap();
+        assert_eq!(history.len(), 51);
+        assert!(history.get("ついか", "追加").is_some());
+        assert!(history.get("ご49", "語49").is_some());
+        assert_eq!(
+            history.get_boundary("きょうは").expect("boundary").lengths,
+            vec![2, 2]
+        );
+        assert_eq!(history.next_words("今日").len(), 1);
+        drop(history);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn history_reset_is_saved_and_keeps_the_reset_sequence() {
+        let dir = unique_temp_dir("reset-wal");
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
+        engine.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        engine.save_history().expect("save");
+
+        assert!(engine.apply_history_reset(7).expect("reset"));
+        assert!(engine.history.read().unwrap().is_empty());
+        drop(engine);
+
+        let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
+        let history = reloaded.history.read().unwrap();
+        assert!(history.is_empty());
+        assert_eq!(history.reset_seq(), 7);
+        drop(history);
+        assert!(!reloaded.apply_history_reset(7).expect("replayed reset"));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn warm_up_and_prefault_dictionary_do_not_change_conversion() {
+        let engine = engine();
+        let before = engine.convert("きょうは");
+        engine.warm_up();
+        engine.prefault_dictionary();
+        let after = engine.convert("きょうは");
+        assert_eq!(before, after);
+        assert_eq!(
+            engine.convert_best("きょうは"),
+            after.candidates.first().cloned()
+        );
     }
 }

@@ -1378,10 +1378,21 @@ impl UserHistory {
         ))
     }
 
+    /// The history encoded as a binary snapshot (what `save` writes).
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        self.encode_binary_ref()
+    }
+
     /// バイナリスナップショットで保存する。親ディレクトリが無ければ作る。
     /// path に ".tmp" を付けたファイル（例: history.json → history.json.tmp）に
     /// 書いてから rename する。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        Self::write_snapshot(path, &self.encode_snapshot())
+    }
+
+    /// Writes snapshot `bytes` (from `encode_snapshot`) to `path` atomically:
+    /// `<path>.tmp` (user-only), fsync, rename.
+    pub fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         if let Some(parent) = path.parent()
@@ -1389,7 +1400,6 @@ impl UserHistory {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = self.encode_binary_ref();
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp_path = PathBuf::from(tmp);
@@ -1402,7 +1412,7 @@ impl UserHistory {
             .truncate(true)
             .mode(0o600)
             .open(&tmp_path)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp_path, path)?;

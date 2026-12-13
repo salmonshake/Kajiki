@@ -1247,6 +1247,20 @@ pub struct LatticeOptions {
 }
 
 impl LatticeOptions {
+    /// Builds options with the given unknown / number POS ids and Mozc's default
+    /// costs.
+    pub(crate) fn with_pos_ids(unknown_id: u16, number_id: u16) -> Self {
+        LatticeOptions {
+            unknown_id,
+            number_id,
+            unknown_cost: i16::MAX as i32,
+            unknown_run_cost: i16::MAX as i32 / 2,
+            number_cost: 3_000,
+            arabic_entry_penalty: 2_000,
+            boundary_penalties: true,
+        }
+    }
+
     /// Picks POS ids from the dictionary's id.def names.
     pub fn for_dictionary(dict: &Dictionary) -> Self {
         let unknown_id = dict
@@ -1257,15 +1271,7 @@ impl LatticeOptions {
             .find_pos("名詞,数,アラビア数字")
             .or_else(|| dict.find_pos("名詞,数"))
             .unwrap_or(unknown_id);
-        LatticeOptions {
-            unknown_id,
-            number_id,
-            unknown_cost: i16::MAX as i32,
-            unknown_run_cost: i16::MAX as i32 / 2,
-            number_cost: 3_000,
-            arabic_entry_penalty: 2_000,
-            boundary_penalties: true,
-        }
+        Self::with_pos_ids(unknown_id, number_id)
     }
 }
 
