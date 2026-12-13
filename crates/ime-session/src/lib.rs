@@ -51,6 +51,14 @@ const MAX_TYPO_CANDIDATES: usize = 3;
 pub trait Converter {
     fn convert(&self, reading: &str) -> Conversion;
     fn learn(&self, candidate: &Candidate);
+    /// Records a user segment-boundary edit (char lengths before and after).
+    fn learn_boundaries(
+        &self,
+        _reading: &str,
+        _initial_lengths: &[usize],
+        _final_lengths: &[usize],
+    ) {
+    }
     /// Completions of a partly typed reading, best first. Default: none.
     fn predict(&self, _prefix: &str, _limit: usize) -> Vec<Candidate> {
         Vec::new()
@@ -148,6 +156,10 @@ struct Converting {
     segments: Vec<Seg>,
     focus: usize,
     window_open: bool,
+    /// Char lengths of the segments when conversion started.
+    initial_lengths: Vec<usize>,
+    /// Whether a `ShiftLeft`/`ShiftRight` edit changed the segments.
+    resized: bool,
 }
 
 impl Converter for Engine {
@@ -157,6 +169,15 @@ impl Converter for Engine {
 
     fn learn(&self, candidate: &Candidate) {
         self.learn(candidate);
+    }
+
+    fn learn_boundaries(
+        &self,
+        reading: &str,
+        initial_lengths: &[usize],
+        final_lengths: &[usize],
+    ) {
+        self.learn_boundaries(reading, initial_lengths, final_lengths);
     }
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
@@ -180,6 +201,15 @@ impl<T: Converter + ?Sized> Converter for std::sync::Arc<T> {
 
     fn learn(&self, candidate: &Candidate) {
         (**self).learn(candidate);
+    }
+
+    fn learn_boundaries(
+        &self,
+        reading: &str,
+        initial_lengths: &[usize],
+        final_lengths: &[usize],
+    ) {
+        (**self).learn_boundaries(reading, initial_lengths, final_lengths);
     }
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
@@ -410,6 +440,25 @@ impl<C: Converter> Session<C> {
                         if self.should_learn() {
                             self.converter.learn(cand);
                         }
+                    }
+                }
+                if self.should_learn() && converting.resized {
+                    let final_lengths: Vec<usize> = converting
+                        .segments
+                        .iter()
+                        .map(|s| s.reading.chars().count())
+                        .collect();
+                    if final_lengths != converting.initial_lengths {
+                        let full_reading: String = converting
+                            .segments
+                            .iter()
+                            .map(|s| s.reading.as_str())
+                            .collect();
+                        self.converter.learn_boundaries(
+                            &full_reading,
+                            &converting.initial_lengths,
+                            &final_lengths,
+                        );
                     }
                 }
                 Some(committed)
@@ -857,6 +906,7 @@ impl<C: Converter> Session<C> {
         conv.segments.push(focused_seg);
         conv.segments.extend(tail);
         conv.window_open = false;
+        conv.resized = true;
         self.respond(true, None)
     }
 
@@ -864,11 +914,17 @@ impl<C: Converter> Session<C> {
         self.prediction = None;
         let conversion = self.converter.convert(&reading);
         let segments = Self::segs_from(conversion, &reading);
+        let initial_lengths: Vec<usize> = segments
+            .iter()
+            .map(|s| s.reading.chars().count())
+            .collect();
         self.state = State::Converting(Converting {
             segments,
             focus: 0,
             // The candidate window opens with the first conversion.
             window_open: true,
+            initial_lengths,
+            resized: false,
         });
         self.respond(true, None)
     }

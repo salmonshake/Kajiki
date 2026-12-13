@@ -6,12 +6,16 @@ use ime_core::{Punctuation, SlashKey};
 
 use super::*;
 
+/// (full reading, initial lengths, final lengths) of a boundary edit.
+pub(crate) type BoundaryEdit = (String, Vec<usize>, Vec<usize>);
+
 pub(crate) struct Fake {
     table: HashMap<String, Conversion>,
     pred: HashMap<String, Vec<String>>,
     typos: HashMap<String, Vec<Candidate>>,
     typo_calls: Cell<usize>,
     pub(crate) learned: RefCell<Vec<String>>,
+    pub(crate) boundary_edits: RefCell<Vec<BoundaryEdit>>,
 }
 
 impl Converter for Fake {
@@ -21,6 +25,19 @@ impl Converter for Fake {
 
     fn learn(&self, c: &Candidate) {
         self.learned.borrow_mut().push(c.surface.clone());
+    }
+
+    fn learn_boundaries(
+        &self,
+        reading: &str,
+        initial_lengths: &[usize],
+        final_lengths: &[usize],
+    ) {
+        self.boundary_edits.borrow_mut().push((
+            reading.to_string(),
+            initial_lengths.to_vec(),
+            final_lengths.to_vec(),
+        ));
     }
 
     fn predict(&self, prefix: &str, limit: usize) -> Vec<Candidate> {
@@ -123,6 +140,7 @@ pub(crate) fn fake() -> Fake {
         typos: HashMap::new(),
         typo_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
+        boundary_edits: RefCell::new(Vec::new()),
     }
 }
 
@@ -545,6 +563,84 @@ fn shift_closes_window() {
     type_str(&mut s, "kishaninoru");
     let resp = press(&mut s, &[Key::Space, Key::Space, Key::ShiftLeft]);
     assert!(resp.candidates.is_none());
+}
+
+#[test]
+fn resize_and_enter_learns_boundaries() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    press(&mut s, &[Key::Space, Key::ShiftLeft]);
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+    assert_eq!(
+        *s.converter.boundary_edits.borrow(),
+        vec![("きしゃにのる".to_string(), vec![4, 2], vec![3, 3])]
+    );
+    // The per-segment learning still happens.
+    assert_eq!(*s.converter.learned.borrow(), vec!["記者", "に乗る"]);
+}
+
+#[test]
+fn commit_without_resize_does_not_learn_boundaries() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    let resp = press(&mut s, &[Key::Space, Key::Enter]);
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+    assert!(s.converter.boundary_edits.borrow().is_empty());
+}
+
+#[test]
+fn resize_back_to_original_does_not_learn_boundaries() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    press(
+        &mut s,
+        &[Key::Space, Key::ShiftLeft, Key::ShiftRight, Key::Enter],
+    );
+    assert!(s.converter.boundary_edits.borrow().is_empty());
+}
+
+#[test]
+fn resize_cancelled_with_escape_does_not_learn_boundaries() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    press(&mut s, &[Key::Space, Key::ShiftLeft]);
+    let resp = s.handle(Key::Escape);
+    assert_eq!(resp.commit, None);
+    assert!(s.converter.boundary_edits.borrow().is_empty());
+}
+
+#[test]
+fn resize_respects_learning_disabled_and_secret_mode() {
+    let mut s = Session::with_settings(
+        fake(),
+        Settings {
+            learning_enabled: false,
+            ..Settings::default()
+        },
+    );
+    type_str(&mut s, "kishaninoru");
+    press(&mut s, &[Key::Space, Key::ShiftLeft, Key::Enter]);
+    assert!(s.converter.boundary_edits.borrow().is_empty());
+
+    let mut s = Session::new(fake());
+    s.set_secret_mode(true);
+    type_str(&mut s, "kishaninoru");
+    press(&mut s, &[Key::Space, Key::ShiftLeft, Key::Enter]);
+    assert!(s.converter.boundary_edits.borrow().is_empty());
+}
+
+#[test]
+fn resize_then_type_char_learns_boundaries() {
+    let mut s = Session::new(fake());
+    type_str(&mut s, "kishaninoru");
+    press(&mut s, &[Key::Space, Key::ShiftLeft]);
+    let resp = s.handle(Key::Char('k'));
+    assert_eq!(resp.commit, Some("記者に乗る".to_string()));
+    assert_eq!(
+        *s.converter.boundary_edits.borrow(),
+        vec![("きしゃにのる".to_string(), vec![4, 2], vec![3, 3])]
+    );
 }
 
 #[test]
@@ -1026,6 +1122,7 @@ fn fake_with_count(count: usize) -> Fake {
         typos: HashMap::new(),
         typo_calls: Cell::new(0),
         learned: RefCell::new(Vec::new()),
+        boundary_edits: RefCell::new(Vec::new()),
     }
 }
 
