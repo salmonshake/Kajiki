@@ -64,6 +64,8 @@ const TAG_BDRY: [u8; 4] = *b"BDRY";
 const TAG_LEXB: [u8; 4] = *b"LEXB";
 /// Optional: symbols / emoji / emoticons (see [`crate::symbols`]).
 const TAG_SYMB: [u8; 4] = *b"SYMB";
+/// Optional: typing model costs (see [`crate::typing`]).
+const TAG_TYPO: [u8; 4] = *b"TYPO";
 const HEADER_SIZE: usize = 16;
 const SECTION_ENTRY_SIZE: usize = 20;
 
@@ -953,6 +955,8 @@ pub struct Dictionary {
     lexb: Option<crate::lex::LexBigramTable>,
     /// Symbol / emoji / emoticon table, when present.
     symb: Option<crate::symbols::SymbolTable>,
+    /// Typing model costs, when present.
+    typo: Option<crate::typing::TypingModel>,
 }
 
 impl Dictionary {
@@ -1135,6 +1139,11 @@ impl Dictionary {
             Some(r) => Some(crate::symbols::SymbolTable::parse(b, r.clone())?),
         };
 
+        let typo = match sections.get(&TAG_TYPO) {
+            None => None,
+            Some(r) => Some(crate::typing::TypingModel::parse(b, r.clone())?),
+        };
+
         Ok(Dictionary {
             keys,
             posp: posp_sec.start + 4..posp_sec.end,
@@ -1152,6 +1161,7 @@ impl Dictionary {
             bdry,
             lexb,
             symb,
+            typo,
             data,
         })
     }
@@ -1203,6 +1213,46 @@ impl Dictionary {
             Some(table) => table.get(self.bytes(), hash),
             None => 0,
         }
+    }
+
+    /// Whether the dictionary carries a `TYPO` section.
+    #[inline]
+    pub fn has_typing_model(&self) -> bool {
+        self.typo.is_some()
+    }
+
+    /// Number of typing-model keys (0 when absent).
+    #[inline]
+    pub fn typing_model_count(&self) -> usize {
+        self.typo.as_ref().map_or(0, |model| model.entry_count())
+    }
+
+    /// Typing-model 25th percentile cost (0 when absent).
+    #[inline]
+    pub fn typing_base_cost(&self) -> u16 {
+        self.typo.as_ref().map_or(0, |model| model.base_cost())
+    }
+
+    /// Typing-model fallback cost (0 when absent).
+    #[inline]
+    pub fn typing_default_cost(&self) -> u16 {
+        self.typo.as_ref().map_or(0, |model| model.default_cost())
+    }
+
+    /// Looks up a typing-model cost by exact key sequence.
+    #[inline]
+    pub fn typing_lookup(&self, key: &[u8]) -> Option<u16> {
+        self.typo
+            .as_ref()
+            .and_then(|model| model.lookup(self.bytes(), key))
+    }
+
+    /// Typing cost of `cur` after `prev2 prev1` (None when absent).
+    #[inline]
+    pub fn typing_step_cost(&self, prev2: u8, prev1: u8, cur: u8) -> Option<u16> {
+        self.typo
+            .as_ref()
+            .map(|model| model.step_cost(self.bytes(), prev2, prev1, cur))
     }
 
     /// Whether the dictionary carries a `SYMB` section.
@@ -1815,6 +1865,7 @@ pub struct DictionaryBuilder {
     penalties: Option<PenaltyTable>,
     lex_bigrams: Option<(Vec<(u64, i32)>, i16)>,
     symbols: Vec<crate::symbols::RawSymbolEntry>,
+    typing_model: Option<crate::typing::RawTypingModel>,
 }
 
 impl DictionaryBuilder {
@@ -1852,6 +1903,10 @@ impl DictionaryBuilder {
 
     pub fn add_symbols(&mut self, entries: Vec<crate::symbols::RawSymbolEntry>) {
         self.symbols.extend(entries);
+    }
+
+    pub fn set_typing_model(&mut self, model: crate::typing::RawTypingModel) {
+        self.typing_model = Some(model);
     }
 
     pub fn entry_count(&self) -> usize {
@@ -2380,6 +2435,11 @@ impl DictionaryBuilder {
             crate::symbols::encode_symbols(&self.symbols)
         };
 
+        let typo = match &self.typing_model {
+            Some(model) if !model.entries.is_empty() => crate::typing::encode_typing_model(model),
+            _ => Vec::new(),
+        };
+
         let mut sections: Vec<([u8; 4], &[u8])> = vec![
             (TAG_KEYS, &keys_bytes),
             (TAG_POSP, &posp),
@@ -2403,6 +2463,9 @@ impl DictionaryBuilder {
         }
         if !self.symbols.is_empty() {
             sections.push((TAG_SYMB, &symb));
+        }
+        if !typo.is_empty() {
+            sections.push((TAG_TYPO, &typo));
         }
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
@@ -2944,6 +3007,70 @@ mod tests {
         let mut none = 0;
         dict.for_each_symbol("えがお", |_, _| none += 1);
         assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn typing_model_roundtrip_through_builder() {
+        let build = |with_typing: bool| {
+            let mut b = DictionaryBuilder::new();
+            b.add_entries(vec![RawEntry {
+                reading: "あめ".into(),
+                lid: 1,
+                rid: 1,
+                cost: 100,
+                surface: "雨".into(),
+            }]);
+            b.set_connection(ConnectionMatrix {
+                size: 2,
+                costs: vec![0; 4],
+            });
+            b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+            if with_typing {
+                b.set_typing_model(
+                    crate::typing::parse_typing_tsv("a\t100\nb\t200\n^a\t50\nUNDEFINED\t5000\n")
+                        .unwrap(),
+                );
+            }
+            Dictionary::from_bytes(b.build().unwrap()).unwrap()
+        };
+
+        let dict = build(true);
+        assert!(dict.has_typing_model());
+        assert_eq!(dict.typing_model_count(), 3);
+        assert_eq!(dict.typing_base_cost(), 50);
+        assert_eq!(dict.typing_default_cost(), 5_000);
+        assert_eq!(dict.typing_lookup(b"a"), Some(100));
+        assert_eq!(dict.typing_lookup(b"b"), Some(200));
+        assert_eq!(dict.typing_lookup(b"c"), None);
+        assert_eq!(dict.typing_step_cost(0, 0, b'a'), Some(50));
+        assert_eq!(dict.typing_step_cost(b'x', b'a', b'b'), Some(800));
+        assert_eq!(dict.typing_step_cost(0, 0, b'z'), Some(5_000));
+
+        let dict = build(false);
+        assert!(!dict.has_typing_model());
+        assert_eq!(dict.typing_model_count(), 0);
+        assert_eq!(dict.typing_base_cost(), 0);
+        assert_eq!(dict.typing_default_cost(), 0);
+        assert_eq!(dict.typing_lookup(b"a"), None);
+        assert_eq!(dict.typing_step_cost(0, 0, b'a'), None);
+    }
+
+    #[test]
+    fn empty_typing_model_is_not_written() {
+        let mut b = DictionaryBuilder::new();
+        b.set_connection(ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        b.set_typing_model(crate::typing::RawTypingModel {
+            entries: Vec::new(),
+            default_cost: 5_000,
+            base_cost: 1_500,
+        });
+        let dict = Dictionary::from_bytes(b.build().unwrap()).unwrap();
+        assert!(!dict.has_typing_model());
+        assert_eq!(dict.typing_model_count(), 0);
     }
 
     #[test]

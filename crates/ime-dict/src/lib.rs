@@ -13,6 +13,7 @@ pub mod pos;
 pub mod segmenter;
 pub(crate) mod strings;
 pub mod symbols;
+pub mod typing;
 
 pub use boundary::PenaltyTable;
 
@@ -28,3 +29,4 @@ pub use mozc::{ConnectionMatrix, ParseStats, RawEntry};
 pub use pos::PosClass;
 pub use segmenter::BoundaryTable;
 pub use symbols::{RawSymbolEntry, SymbolEntry, SymbolKind};
+pub use typing::{RawTypingEntry, RawTypingModel, TypingModel, parse_typing_tsv};
