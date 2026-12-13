@@ -431,6 +431,7 @@ fn annotation(source: CandidateSource) -> Option<Annotation> {
         CandidateSource::Emoji => Some(Annotation::Emoji),
         CandidateSource::Symbol => Some(Annotation::Symbol),
         CandidateSource::Emoticon => Some(Annotation::Emoticon),
+        CandidateSource::TypoCorrection => Some(Annotation::Corrected),
         _ => None,
     }
 }
@@ -465,6 +466,11 @@ mod tests {
         assert_eq!(annotation(CandidateSource::Emoji), Some(Annotation::Emoji));
         assert_eq!(annotation(CandidateSource::Symbol), Some(Annotation::Symbol));
         assert_eq!(annotation(CandidateSource::Emoticon), Some(Annotation::Emoticon));
+    }
+
+    #[test]
+    fn annotation_marks_typo_correction() {
+        assert_eq!(annotation(CandidateSource::TypoCorrection), Some(Annotation::Corrected));
     }
 
     #[test]

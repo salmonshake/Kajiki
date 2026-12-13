@@ -251,6 +251,7 @@ pub enum Annotation {
     Emoji,
     Symbol,
     Emoticon,
+    Corrected,
 }
 
 impl Annotation {
@@ -268,6 +269,8 @@ impl Annotation {
             (Annotation::Symbol, Locale::En) => "Symbol",
             (Annotation::Emoticon, Locale::Ja) => "顔文字",
             (Annotation::Emoticon, Locale::En) => "Emoticon",
+            (Annotation::Corrected, Locale::Ja) => "修正",
+            (Annotation::Corrected, Locale::En) => "Corrected",
         }
     }
 }
@@ -485,6 +488,8 @@ mod tests {
         assert_eq!(Annotation::Symbol.label(Locale::En), "Symbol");
         assert_eq!(Annotation::Emoticon.label(Locale::Ja), "顔文字");
         assert_eq!(Annotation::Emoticon.label(Locale::En), "Emoticon");
+        assert_eq!(Annotation::Corrected.label(Locale::Ja), "修正");
+        assert_eq!(Annotation::Corrected.label(Locale::En), "Corrected");
         assert_eq!(footer_hint(Locale::En), "Space Next");
         assert_eq!(prediction_hint(Locale::Ja, true), "Enter で確定");
         assert_eq!(Locale::from_first_language(Some("en-JP")), Locale::En);
