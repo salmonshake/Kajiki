@@ -52,6 +52,9 @@ struct BuildArgs {
     /// emoticon.tsv. Defaults to <mozc-dir>/../emoticon/emoticon.tsv when present.
     #[arg(long)]
     emoticon: Option<PathBuf>,
+    /// qwerty.tsv (typing language model). Defaults to <mozc-dir>/../typing/qwerty.tsv when present.
+    #[arg(long)]
+    typing: Option<PathBuf>,
     /// Skip Mozc's extra data (aux_dictionary.tsv, dictionary_filter.tsv,
     /// ../dictionary_manual/*.tsv, collocation.txt) found next to --mozc-dir.
     #[arg(long)]
@@ -92,6 +95,7 @@ fn main() -> Result<()> {
                 emoji,
                 symbol,
                 emoticon,
+                typing,
                 no_extras,
                 cost_deltas,
                 conn_deltas,
@@ -107,6 +111,7 @@ fn main() -> Result<()> {
                 emoji,
                 symbol,
                 emoticon,
+                typing,
                 no_extras,
                 &cost_deltas,
                 &conn_deltas,
@@ -163,6 +168,7 @@ fn build(
     emoji: Option<PathBuf>,
     symbol: Option<PathBuf>,
     emoticon: Option<PathBuf>,
+    typing: Option<PathBuf>,
     no_extras: bool,
     cost_deltas: &[PathBuf],
     conn_deltas: &[PathBuf],
@@ -309,18 +315,28 @@ fn build(
         emoticon.or_else(|| extra("../emoticon/emoticon.tsv")),
         parse_emoticon_tsv,
     )?;
+    // Mozc's qwerty.tsv typing model follows the same explicit/auto rules.
+    let typing_path = typing.or_else(|| extra("../typing/qwerty.tsv"));
+    if let Some(path) = typing_path.filter(|p| p.exists()) {
+        let model = ime_dict::parse_typing_tsv(&read(&path)?)?;
+        eprintln!("{}: {} typing entries", path.display(), model.entries.len());
+        if !model.entries.is_empty() {
+            builder.set_typing_model(model);
+        }
+    }
     let bytes = builder.build()?;
     std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
 
     let dict = Dictionary::open(output)?;
     eprintln!(
-        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams, {} symbols) in {:.2?}",
+        "wrote {} ({:.1} MiB, {} entries, {} readings, {} lex bigrams, {} symbols, {} typing) in {:.2?}",
         output.display(),
         bytes.len() as f64 / (1024.0 * 1024.0),
         dict.entry_count(),
         dict.key_count(),
         dict.lex_bigram_count(),
         dict.symbol_count(),
+        dict.typing_model_count(),
         start.elapsed()
     );
     Ok(())
@@ -432,6 +448,7 @@ fn info(path: &Path) -> Result<()> {
     println!("penalties:  {}", if dict.has_penalties() { "yes" } else { "no" });
     println!("lex_bigrams: {}", dict.lex_bigram_count());
     println!("symbols:    {}", dict.symbol_count());
+    println!("typing:     {}", dict.typing_model_count());
     Ok(())
 }
 
@@ -459,4 +476,111 @@ fn lookup(path: &Path, reading: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build;
+    use ime_dict::Dictionary;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_data() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/test")
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("ime-dictc-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_qwerty(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("qwerty.tsv");
+        std::fs::write(&path, "ka\t1000\n").unwrap();
+        path
+    }
+
+    fn build_test_dict(mozc_dir: &Path, typing: Option<PathBuf>, no_extras: bool, output: &Path) {
+        build(
+            Some(mozc_dir),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            typing,
+            no_extras,
+            &[],
+            &[],
+            None,
+            output,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn build_with_explicit_typing_model() {
+        let root = TempDir::new("explicit-typing");
+        let qwerty = write_qwerty(&root.path().join("typing"));
+        let output = root.path().join("dict.bin");
+
+        build_test_dict(&test_data(), Some(qwerty), true, &output);
+
+        let dict = Dictionary::open(&output).unwrap();
+        assert!(dict.has_typing_model());
+        assert_eq!(dict.typing_model_count(), 1);
+        assert_eq!(dict.typing_lookup(b"ka"), Some(1000));
+    }
+
+    #[test]
+    fn no_extras_disables_typing_autodiscovery() {
+        let root = TempDir::new("no-extras-typing");
+        let mozc_dir = root.path().join("mozc");
+        std::fs::create_dir_all(&mozc_dir).unwrap();
+        for name in [
+            "dictionary00.txt",
+            "dictionary01.txt",
+            "connection_single_column.txt",
+            "id.def",
+        ] {
+            std::fs::copy(test_data().join(name), mozc_dir.join(name)).unwrap();
+        }
+        write_qwerty(&root.path().join("typing"));
+
+        let without = root.path().join("without.bin");
+        build_test_dict(&mozc_dir, None, true, &without);
+        let dict = Dictionary::open(&without).unwrap();
+        assert!(!dict.has_typing_model());
+        assert_eq!(dict.typing_model_count(), 0);
+        assert_eq!(dict.typing_lookup(b"ka"), None);
+
+        let with = root.path().join("with.bin");
+        build_test_dict(&mozc_dir, None, false, &with);
+        let dict = Dictionary::open(&with).unwrap();
+        assert!(dict.has_typing_model());
+        assert_eq!(dict.typing_lookup(b"ka"), Some(1000));
+    }
 }
