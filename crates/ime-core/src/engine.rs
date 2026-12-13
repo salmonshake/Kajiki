@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use chrono::NaiveDate;
 use ime_dict::lex::{LEX_TAG_IGNORE, lex_pos_tag};
-use ime_dict::{Dictionary, Kana2Cache, PosClass, SymbolKind};
+use ime_dict::{Dictionary, Kana2Cache, PosClass, SymbolKind, ZeroQueryKind};
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
 
@@ -370,6 +370,23 @@ thread_local! {
 
 /// Cost added per extra reading char of a dictionary prediction.
 const PREDICT_EXTRA_CHAR_COST: i32 = 200;
+
+/// Appends `surface` to a next-word prediction unless the limit is reached or
+/// the surface is already present. Returns whether the candidate was added.
+#[inline]
+fn push_prediction(
+    results: &mut Vec<Candidate>,
+    limit: usize,
+    surface: &str,
+    cost: i32,
+    source: CandidateSource,
+) -> bool {
+    if results.len() >= limit || results.iter().any(|c| c.surface == surface) {
+        return false;
+    }
+    results.push(Candidate::new(surface, "", cost, source));
+    true
+}
 
 /// Thread-safe conversion engine. Conversions take a read lock on the history;
 /// learning takes a short write lock.
@@ -1340,6 +1357,132 @@ impl Engine {
         let mut seen = std::collections::HashSet::with_capacity(results.len());
         results.retain(|c| seen.insert(c.surface.clone()));
         results.truncate(limit);
+        results
+    }
+
+    /// Records the bigram `prev_surface -> next_surface` in the user history.
+    pub fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
+        self.history
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_bigram(prev_surface, next_surface);
+    }
+
+    /// Predicts the words following `prev_surface`, best first, at most `limit`.
+    ///
+    /// User bigram history comes first, then the dictionary's `ZQRY` general
+    /// table (matched against suffixes of `prev_surface`), and finally the
+    /// number-counter table (matched against trailing digits, then `"default"`).
+    pub fn predict_next(&self, prev_surface: &str, limit: usize) -> Vec<Candidate> {
+        if prev_surface.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut results: Vec<Candidate> = Vec::with_capacity(limit);
+
+        // Priority 1: user bigram history. The lock is released before touching
+        // the dictionary.
+        {
+            let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+            for (surface, _) in history.next_words(prev_surface) {
+                if results.len() >= limit {
+                    break;
+                }
+                push_prediction(&mut results, limit, &surface, 0, CandidateSource::History);
+            }
+        }
+
+        let mut cost: i32 = 0;
+        // Priority 2: the dictionary's general zero-query table, longest suffix
+        // of `prev_surface` first.
+        if results.len() < limit && self.dict.has_zero_query() {
+            let max_chars = self.dict.zero_query_max_key_chars().min(16);
+            if max_chars > 0 {
+                // Start byte offsets of at most the last `max_chars` chars,
+                // collected shortest suffix first.
+                let mut starts = [0usize; 16];
+                let mut count = 0;
+                for (idx, _) in prev_surface.char_indices().rev() {
+                    if count == max_chars {
+                        break;
+                    }
+                    starts[count] = idx;
+                    count += 1;
+                }
+                for &start in starts[..count].iter().rev() {
+                    let suffix = &prev_surface[start..];
+                    self.dict
+                        .for_each_zero_query(ZeroQueryKind::General, suffix, |surface| {
+                            if push_prediction(
+                                &mut results,
+                                limit,
+                                surface,
+                                cost,
+                                CandidateSource::Conversion,
+                            ) {
+                                cost += 1;
+                            }
+                        });
+                }
+            }
+        }
+
+        // Priority 3: the number-counter zero-query table, keyed by the trailing
+        // run of ASCII or full-width digits.
+        if results.len() < limit && self.dict.has_zero_query() {
+            let mut digit_start = prev_surface.len();
+            for (idx, c) in prev_surface.char_indices().rev() {
+                if c.is_ascii_digit() || matches!(c, '０'..='９') {
+                    digit_start = idx;
+                } else {
+                    break;
+                }
+            }
+            let mut digits = String::new();
+            if digit_start < prev_surface.len() {
+                digits.reserve(prev_surface.len() - digit_start);
+                for c in prev_surface[digit_start..].chars() {
+                    let ascii = match c {
+                        '０'..='９' => {
+                            char::from_u32(u32::from(c) - u32::from('０') + u32::from('0'))
+                                .unwrap_or(c)
+                        }
+                        other => other,
+                    };
+                    digits.push(ascii);
+                }
+            }
+            if !digits.is_empty() {
+                if digits.len() <= 16 {
+                    self.dict
+                        .for_each_zero_query(ZeroQueryKind::Number, &digits, |surface| {
+                            if push_prediction(
+                                &mut results,
+                                limit,
+                                surface,
+                                cost,
+                                CandidateSource::Conversion,
+                            ) {
+                                cost += 1;
+                            }
+                        });
+                }
+                if results.len() < limit {
+                    self.dict
+                        .for_each_zero_query(ZeroQueryKind::Number, "default", |surface| {
+                            if push_prediction(
+                                &mut results,
+                                limit,
+                                surface,
+                                cost,
+                                CandidateSource::Conversion,
+                            ) {
+                                cost += 1;
+                            }
+                        });
+                }
+            }
+        }
+
         results
     }
 
@@ -3160,6 +3303,112 @@ mod tests {
         let cands = e.predict("てん", 10);
         assert_eq!(surfaces(&cands), vec!["転機", "天気"]);
         assert_eq!(cands[0].source, CandidateSource::History);
+    }
+
+    fn zero_query_engine(with_zero_query: bool) -> Engine {
+        use ime_dict::zero_query::{RawZeroQueryEntry, ZeroQueryKind};
+
+        let mut b = ime_dict::DictionaryBuilder::new();
+        b.add_entries(vec![ime_dict::RawEntry {
+            reading: "よろしく".into(),
+            lid: 1,
+            rid: 1,
+            cost: 1000,
+            surface: "宜しく".into(),
+        }]);
+        b.set_connection(ime_dict::ConnectionMatrix {
+            size: 2,
+            costs: vec![0; 4],
+        });
+        b.set_pos_names(vec!["BOS/EOS,*".into(), "名詞,一般".into()]);
+        if with_zero_query {
+            b.add_zero_query(vec![
+                RawZeroQueryEntry {
+                    kind: ZeroQueryKind::General,
+                    key: "よろしく".into(),
+                    values: vec!["お願いします".into(), "お願いいたします".into()],
+                },
+                RawZeroQueryEntry {
+                    kind: ZeroQueryKind::General,
+                    key: "@".into(),
+                    values: vec!["gmail.com".into(), "example.com".into()],
+                },
+                RawZeroQueryEntry {
+                    kind: ZeroQueryKind::Number,
+                    key: "3".into(),
+                    values: vec!["人".into(), "つ".into()],
+                },
+                RawZeroQueryEntry {
+                    kind: ZeroQueryKind::Number,
+                    key: "default".into(),
+                    values: vec!["個".into(), "円".into(), "人".into()],
+                },
+            ]);
+        }
+        Engine::new(
+            Dictionary::from_bytes(b.build().expect("build zero query test dict"))
+                .expect("load zero query test dict"),
+            EngineConfig::default(),
+        )
+        .expect("zero query engine")
+    }
+
+    #[test]
+    fn predict_next_merges_history_before_static_without_duplicates() {
+        let e = zero_query_engine(true);
+        e.learn_next_word("よろしく", "お願いします");
+        e.learn_next_word("よろしく", "ありがとうございます");
+
+        let cands = e.predict_next("よろしく", 10);
+        assert_eq!(
+            surfaces(&cands),
+            vec!["ありがとうございます", "お願いします", "お願いいたします"]
+        );
+        assert_eq!(cands[0].source, CandidateSource::History);
+        assert_eq!(cands[1].source, CandidateSource::History);
+        assert_eq!(cands[2].source, CandidateSource::Conversion);
+    }
+
+    #[test]
+    fn predict_next_matches_general_exact_and_suffix() {
+        let e = zero_query_engine(true);
+        assert_eq!(
+            surfaces(&e.predict_next("よろしく", 10)),
+            vec!["お願いします", "お願いいたします"]
+        );
+        assert_eq!(
+            surfaces(&e.predict_next("今後ともよろしく", 10)),
+            vec!["お願いします", "お願いいたします"]
+        );
+        assert_eq!(
+            surfaces(&e.predict_next("user@", 10)),
+            vec!["gmail.com", "example.com"]
+        );
+    }
+
+    #[test]
+    fn predict_next_matches_number_halfwidth_fullwidth_and_default() {
+        let e = zero_query_engine(true);
+        for prev in ["3", "３", "合計3"] {
+            assert_eq!(
+                surfaces(&e.predict_next(prev, 10)),
+                vec!["人", "つ", "個", "円"],
+                "prev={prev:?}"
+            );
+        }
+        assert_eq!(surfaces(&e.predict_next("42", 10)), vec!["個", "円", "人"]);
+    }
+
+    #[test]
+    fn predict_next_empty_and_no_zqry() {
+        let e = zero_query_engine(true);
+        assert!(e.predict_next("", 5).is_empty());
+        assert!(e.predict_next("よろしく", 0).is_empty());
+
+        let e = zero_query_engine(false);
+        assert!(!e.dictionary().has_zero_query());
+        e.learn_next_word("今日", "は");
+        assert_eq!(surfaces(&e.predict_next("今日", 10)), vec!["は"]);
     }
 
     fn build_lex_test_dict(with_lex: bool) -> Dictionary {
