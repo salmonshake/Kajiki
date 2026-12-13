@@ -300,19 +300,18 @@ impl Controller {
         if response.commit.is_some() && settings.learning_enabled {
             crate::save_history_soon();
         }
-        if let Some(mode) = response.mode_changed {
-            self.show_ui(Content::Hud { symbol: hud_symbol(mode) }, caret_rect(client, 0));
-            if select_input_source {
-                // Not every client implements the IMKTextInput mode selector.
-                // SAFETY: `client` is the IMK client object.
-                let responds: Bool =
-                    unsafe { msg_send![client, respondsToSelector: sel!(selectInputMode:)] };
-                if responds.as_bool() {
-                    let name = NSString::from_str(mode_name(mode));
-                    // SAFETY: the client conforms to IMKTextInput.
-                    unsafe {
-                        let _: () = msg_send![client, selectInputMode: &*name];
-                    }
+        if let Some(mode) = response.mode_changed
+            && select_input_source
+        {
+            // Not every client implements the IMKTextInput mode selector.
+            // SAFETY: `client` is the IMK client object.
+            let responds: Bool =
+                unsafe { msg_send![client, respondsToSelector: sel!(selectInputMode:)] };
+            if responds.as_bool() {
+                let name = NSString::from_str(mode_name(mode));
+                // SAFETY: the client conforms to IMKTextInput.
+                unsafe {
+                    let _: () = msg_send![client, selectInputMode: &*name];
                 }
             }
         }
@@ -378,17 +377,6 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::HalfWidthKatakana => MODE_HALFWIDTH_KANA,
         Mode::FullWidthRoman => MODE_FULLWIDTH_ROMAN,
         Mode::Direct => MODE_ROMAN,
-    }
-}
-
-/// Symbol shown in the HUD for an input mode.
-fn hud_symbol(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Hiragana => "あ",
-        Mode::Katakana => "ア",
-        Mode::FullWidthRoman => "Ａ",
-        Mode::HalfWidthKatakana => "ｱ",
-        Mode::Direct => "A",
     }
 }
 
@@ -472,15 +460,5 @@ mod tests {
     fn annotation_marks_typo_correction() {
         assert_eq!(annotation(CandidateSource::TypoCorrection), Some(Annotation::Corrected));
     }
-
-    #[test]
-    fn hud_symbol_matches_each_mode() {
-        assert_eq!(hud_symbol(Mode::Hiragana), "あ");
-        assert_eq!(hud_symbol(Mode::Katakana), "ア");
-        assert_eq!(hud_symbol(Mode::FullWidthRoman), "Ａ");
-        assert_eq!(hud_symbol(Mode::HalfWidthKatakana), "ｱ");
-        assert_eq!(hud_symbol(Mode::Direct), "A");
-    }
-
 
 }
