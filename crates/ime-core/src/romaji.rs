@@ -1,5 +1,7 @@
 //! Romaji-to-hiragana incremental composer.
 
+use std::sync::OnceLock;
+
 use crate::settings::RomajiConfig;
 
 const TABLE: &[(&str, &str)] = &[
@@ -77,13 +79,67 @@ fn is_consonant(c: char) -> bool {
     )
 }
 
-fn lookup_table(pending: &str, config: RomajiConfig) -> Option<&'static str> {
-    match pending {
-        "," => Some(config.punctuation.comma()),
-        "." => Some(config.punctuation.period()),
-        "/" => Some(config.slash_key.as_str()),
-        _ => TABLE.iter().find(|&&(k, _)| k == pending).map(|&(_, v)| v),
+/// `TABLE` sorted by key, with an index of each ASCII first byte.
+struct RomajiIndex {
+    entries: Vec<(&'static str, &'static str)>,
+    buckets: [(u16, u16); 128],
+}
+
+fn romaji_index() -> &'static RomajiIndex {
+    static INDEX: OnceLock<RomajiIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut entries: Vec<(&'static str, &'static str)> = TABLE.to_vec();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let mut buckets = [(0u16, 0u16); 128];
+        let mut i = 0;
+        while i < entries.len() {
+            let b0 = entries[i].0.as_bytes()[0] as usize;
+            let start = i;
+            while i < entries.len() && entries[i].0.as_bytes()[0] as usize == b0 {
+                i += 1;
+            }
+            if b0 < 128 {
+                buckets[b0] = (start as u16, i as u16);
+            }
+        }
+
+        RomajiIndex { entries, buckets }
+    })
+}
+
+/// Returns `(exact_match, has_longer_prefix)` for non-empty ASCII `pending`.
+fn lookup_state(pending: &str, config: RomajiConfig) -> (Option<&'static str>, bool) {
+    if pending.is_empty() {
+        return (None, false);
     }
+    match pending {
+        "," => return (Some(config.punctuation.comma()), false),
+        "." => return (Some(config.punctuation.period()), false),
+        "/" => return (Some(config.slash_key.as_str()), false),
+        _ => {}
+    }
+    let b0 = pending.as_bytes()[0];
+    if b0 >= 128 {
+        return (None, false);
+    }
+
+    let index = romaji_index();
+    let (start, end) = index.buckets[b0 as usize];
+    let mut exact = None;
+    let mut longer = false;
+    for &(k, v) in &index.entries[start as usize..end as usize] {
+        if k == pending {
+            exact = Some(v);
+        } else if k.len() > pending.len() && k.starts_with(pending) {
+            longer = true;
+        }
+    }
+    (exact, longer)
+}
+
+fn lookup_table(pending: &str, config: RomajiConfig) -> Option<&'static str> {
+    lookup_state(pending, config).0
 }
 
 fn flush_str(pending: &str, config: RomajiConfig) -> &str {
@@ -178,13 +234,15 @@ impl Composer {
                     // 未変換の ASCII 列は 1 文字ずつ戻せるように分割する。
                     let pending = std::mem::take(&mut self.pending);
                     for b in pending.bytes() {
-                        let raw = (b as char).to_string();
-                        self.push_committed_chunk(&raw, &raw);
+                        let mut buf = [0u8; 4];
+                        let raw = (b as char).encode_utf8(&mut buf);
+                        self.push_committed_chunk(raw, raw);
                     }
                 }
             }
-            let raw = c.to_string();
-            self.push_committed_chunk(&raw, &raw);
+            let mut buf = [0u8; 4];
+            let raw = c.encode_utf8(&mut buf);
+            self.push_committed_chunk(raw, raw);
             return;
         }
 
@@ -194,10 +252,7 @@ impl Composer {
             if self.pending.is_empty() {
                 break;
             }
-            let exact = lookup_table(&self.pending, self.config);
-            let longer = TABLE
-                .iter()
-                .any(|&(k, _)| k.len() > self.pending.len() && k.starts_with(&self.pending));
+            let (exact, longer) = lookup_state(&self.pending, self.config);
 
             if let Some(kana) = exact
                 && !longer
@@ -215,27 +270,31 @@ impl Composer {
                 break;
             };
             let Some(second) = chars.next() else {
-                let raw = first.to_string();
+                let mut buf = [0u8; 4];
+                let raw = first.encode_utf8(&mut buf);
                 self.pending.clear();
-                self.push_committed_chunk(&raw, &raw);
+                self.push_committed_chunk(raw, raw);
                 continue;
             };
 
             if first == 'n' && second != 'y' {
-                let raw = first.to_string();
-                self.push_committed_chunk("ん", &raw);
+                let mut buf = [0u8; 4];
+                let raw = first.encode_utf8(&mut buf);
+                self.push_committed_chunk("ん", raw);
                 self.pending.remove(0);
                 continue;
             }
             if (first == second && is_consonant(first)) || (first == 't' && second == 'c') {
-                let raw = first.to_string();
-                self.push_committed_chunk("っ", &raw);
+                let mut buf = [0u8; 4];
+                let raw = first.encode_utf8(&mut buf);
+                self.push_committed_chunk("っ", raw);
                 self.pending.remove(0);
                 continue;
             }
 
-            let raw = first.to_string();
-            self.push_committed_chunk(&raw, &raw);
+            let mut buf = [0u8; 4];
+            let raw = first.encode_utf8(&mut buf);
+            self.push_committed_chunk(raw, raw);
             self.pending.remove(0);
         }
     }
@@ -315,18 +374,89 @@ impl Composer {
     }
 }
 
+/// Converts `input` to hiragana and appends to `out` (after clearing `out`),
+/// matching `Composer::with_config(config)` + `push_str` + `finish` exactly,
+/// without tracking raw-key spans or allocating intermediate strings.
+pub(crate) fn romaji_to_hiragana_into(input: &str, config: RomajiConfig, out: &mut String) {
+    out.clear();
+    out.reserve(input.len());
+
+    // `TABLE` の最長キーは 4 バイトなので、8 バイトあれば常に収まる。
+    let mut pending = [0u8; 8];
+    let mut plen = 0usize;
+
+    for c in input.chars() {
+        if !c.is_ascii() || c.is_ascii_digit() {
+            if plen > 0 {
+                let p = std::str::from_utf8(&pending[..plen]).unwrap();
+                out.push_str(flush_str(p, config));
+                plen = 0;
+            }
+            out.push(c);
+            continue;
+        }
+
+        if plen == pending.len() {
+            // 安全弁: 通常は到達しないが、バッファ溢れを避ける。
+            out.push(pending[0] as char);
+            pending.copy_within(1..plen, 0);
+            plen -= 1;
+        }
+        pending[plen] = (c as u8).to_ascii_lowercase();
+        plen += 1;
+
+        while plen > 0 {
+            let p = std::str::from_utf8(&pending[..plen]).unwrap();
+            let (exact, longer) = lookup_state(p, config);
+            if let Some(kana) = exact
+                && !longer
+            {
+                out.push_str(kana);
+                plen = 0;
+                break;
+            }
+            if longer {
+                break;
+            }
+            if plen == 1 {
+                out.push(pending[0] as char);
+                plen = 0;
+                continue;
+            }
+
+            let (first, second) = (pending[0], pending[1]);
+            if first == b'n' && second != b'y' {
+                out.push('ん');
+            } else if (first == second && is_consonant(first as char))
+                || (first == b't' && second == b'c')
+            {
+                out.push('っ');
+            } else {
+                out.push(first as char);
+            }
+            pending.copy_within(1..plen, 0);
+            plen -= 1;
+        }
+    }
+
+    if plen > 0 {
+        let p = std::str::from_utf8(&pending[..plen]).unwrap();
+        out.push_str(flush_str(p, config));
+    }
+}
+
 /// Composer で文字列全体を変換して finish した結果。
 pub fn romaji_to_hiragana(input: &str) -> String {
-    let mut composer = Composer::new();
-    composer.push_str(input);
-    composer.finish()
+    let mut out = String::new();
+    romaji_to_hiragana_into(input, RomajiConfig::default(), &mut out);
+    out
 }
 
 /// 指定した設定で文字列全体を変換して finish した結果。
 pub fn romaji_to_hiragana_with_config(input: &str, config: RomajiConfig) -> String {
-    let mut composer = Composer::with_config(config);
-    composer.push_str(input);
-    composer.finish()
+    let mut out = String::new();
+    romaji_to_hiragana_into(input, config, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -559,5 +689,88 @@ mod tests {
         let composer = Composer::with_config(config);
         assert_eq!(composer.config(), config);
         assert!(composer.preedit().is_empty());
+    }
+
+    fn all_configs() -> [RomajiConfig; 8] {
+        [
+            config(Punctuation::ToutenKuten, SlashKey::Nakaguro),
+            config(Punctuation::ToutenKuten, SlashKey::Slash),
+            config(Punctuation::CommaPeriod, SlashKey::Nakaguro),
+            config(Punctuation::CommaPeriod, SlashKey::Slash),
+            config(Punctuation::ToutenPeriod, SlashKey::Nakaguro),
+            config(Punctuation::ToutenPeriod, SlashKey::Slash),
+            config(Punctuation::CommaKuten, SlashKey::Nakaguro),
+            config(Punctuation::CommaKuten, SlashKey::Slash),
+        ]
+    }
+
+    fn assert_into_matches_composer(input: &str, config: RomajiConfig) {
+        let mut composer = Composer::with_config(config);
+        composer.push_str(input);
+        let expected = composer.finish();
+
+        let mut out = String::from("dirty");
+        romaji_to_hiragana_into(input, config, &mut out);
+        assert_eq!(out, expected, "input: {input:?}, config: {config:?}");
+    }
+
+    #[test]
+    fn romaji_to_hiragana_into_matches_composer_for_all_table_keys() {
+        let configs = all_configs();
+        let mut inputs: Vec<String> = Vec::new();
+        for &(key, _) in TABLE {
+            inputs.push(key.to_string());
+            inputs.push(format!("{key}a"));
+            inputs.push(format!("k{key}"));
+            inputs.push(key.to_uppercase());
+            for end in 1..key.len() {
+                inputs.push(key[..end].to_string());
+            }
+        }
+
+        for config in configs {
+            for input in &inputs {
+                assert_into_matches_composer(input, config);
+            }
+        }
+    }
+
+    #[test]
+    fn romaji_to_hiragana_into_matches_composer_for_punctuation_and_slash_configs() {
+        let inputs = [
+            ",", ".", "/", ",.", "./", "/,", "z,", "z.", "z/", "kan,", "kan.", "kan/", "n,",
+        ];
+        for config in all_configs() {
+            for input in inputs {
+                assert_into_matches_composer(input, config);
+            }
+        }
+    }
+
+    #[test]
+    fn romaji_to_hiragana_into_matches_composer_for_complex_inputs() {
+        let inputs = [
+            "",
+            "kpnnichiha",
+            "matcha",
+            "ltsu",
+            "xtsu",
+            "n'a",
+            "konnnichiha",
+            "z,z.z/",
+            "123en",
+            "ky1",
+            "kaあ",
+            "KYOU",
+            "n",
+            "k",
+            "zzzz",
+            "ttsu",
+        ];
+        for config in all_configs() {
+            for input in inputs {
+                assert_into_matches_composer(input, config);
+            }
+        }
     }
 }
