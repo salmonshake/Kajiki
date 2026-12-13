@@ -25,6 +25,9 @@ cp "$DIC" "$APP/Contents/Resources/remozc.dic"
 # The dictionary carries statistics from Tatoeba (CC-BY 2.0 FR) and Wikipedia
 # (CC BY-SA 4.0): ship the attribution.
 cp data/tuning/ATTRIBUTION.md "$APP/Contents/Resources/ATTRIBUTION.md"
+# Notices of the data compiled into the dictionary (Mozc, SudachiDict, UniDic, NEologd).
+mkdir -p "$APP/Contents/Resources/Licenses"
+cp licenses/README.md licenses/Mozc-LICENSE.txt licenses/Apache-2.0.txt licenses/SudachiDict-LEGAL.txt "$APP/Contents/Resources/Licenses/"
 swift scripts/make-icon.swift "$APP/Contents/Resources/icon.tiff"
 # One icon per input mode, as Mozc has (menu, palette and alternate menu icons).
 swift scripts/make-icon.swift "$APP/Contents/Resources/hiragana.tiff" "あ"

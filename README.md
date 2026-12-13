@@ -23,9 +23,18 @@ cargo test --workspace
 # Mozc の OSS 辞書を取得してコンパイル（data/mozc/ は .gitignore 済み）
 git clone --depth 1 --filter=blob:none --sparse https://github.com/google/mozc data/mozc/repo
 git -C data/mozc/repo sparse-checkout set src/data/dictionary_oss src/data/rules src/data/emoji src/data/symbol src/data/emoticon src/data/typing src/data/zero_query
+# SudachiDict の名詞（20261015 の small_lex.zip と core_lex.zip を
+# http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict-raw/v1 から取得して
+# data/sudachi/20261015/ に展開）を Mozc 形式に変換する
+S=data/sudachi/20261015
+python3 scripts/sudachi_to_mozc.py --mozc-dir data/mozc/repo/src/data/dictionary_oss \
+    --source $S/small_lex.csv:1500 --source $S/core_lex.csv:1500 \
+    --exclude-pos small_lex=固有名詞,地名,一般 --exclude-pos core_lex=固有名詞,地名,一般 \
+    --out data/sudachi/sudachi_nouns.tsv
 cargo run --release -p ime-dictc -- build --mozc-dir data/mozc/repo/src/data/dictionary_oss \
     --cost-deltas data/tuning/word_deltas.tsv --conn-deltas data/tuning/conn_deltas.tsv \
-    --lex-bigrams data/tuning/lex_bigrams.tsv -o data/mozc/remozc.dic
+    --lex-bigrams data/tuning/lex_bigrams.tsv --dict data/sudachi/sudachi_nouns.tsv \
+    -o data/mozc/remozc.dic
 
 # 変換してみる
 cargo run --release -p ime-core --example convert -- data/mozc/remozc.dic kyouhaiitenkidesu
