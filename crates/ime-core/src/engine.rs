@@ -17,7 +17,8 @@ use crate::collocation;
 use crate::connector;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
 use crate::history::{
-    MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory, is_sensitive_text,
+    HistoryCipher, MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory,
+    encrypt_snapshot, is_sensitive_text, load_for_engine,
 };
 use crate::kana;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
@@ -65,6 +66,8 @@ pub struct EngineConfig {
     /// Whether emoji, symbol, and emoticon candidates are appended to
     /// segment candidates.
     pub emoji_candidates_enabled: bool,
+    /// Encrypts the saved history; `None` writes it in the clear.
+    pub history_cipher: Option<Arc<dyn HistoryCipher>>,
 }
 
 impl Default for EngineConfig {
@@ -81,6 +84,7 @@ impl Default for EngineConfig {
             parallel_min_chars: 64,
             particle_omission_bonus: PARTICLE_OMISSION_BONUS,
             emoji_candidates_enabled: true,
+            history_cipher: None,
         }
     }
 }
@@ -394,14 +398,43 @@ fn push_prediction(
 
 /// Thread-safe conversion engine. Conversions take a read lock on the history;
 /// learning takes a short write lock.
+/// Where the history is saved, and whether it may be.
+#[derive(Debug)]
+struct HistoryStore {
+    path: Option<PathBuf>,
+    cipher: Option<Arc<dyn HistoryCipher>>,
+    /// False when the file exists but could not be read for a reason other
+    /// than corruption (no key, permissions): writing would destroy it.
+    persist: bool,
+}
+
+impl HistoryStore {
+    fn writable_path(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|_| self.persist)
+    }
+
+    /// Finishes `body` (checksum, then encryption if there is a cipher) and
+    /// writes it. Call with the store locked and the history lock released.
+    fn write(&self, body: Vec<u8>) -> std::io::Result<()> {
+        let Some(path) = self.writable_path() else { return Ok(()) };
+        let snapshot = UserHistory::finish_snapshot(body);
+        let snapshot = match &self.cipher {
+            Some(cipher) => encrypt_snapshot(&snapshot, cipher.as_ref())?,
+            None => snapshot,
+        };
+        UserHistory::write_snapshot(path, &snapshot)
+    }
+}
+
 pub struct Engine {
     engine_id: u64,
     dict: Arc<Dictionary>,
     lattice_opts: LatticeOptions,
     history: RwLock<UserHistory>,
-    /// Serializes snapshot writes (and reset writes) without holding the
-    /// history lock during file I/O. Always taken before `history`.
-    save_lock: std::sync::Mutex<()>,
+    /// Where and how the history is saved. The lock also serializes snapshot
+    /// writes (and reset writes) without holding the history lock during file
+    /// I/O. Always taken before `history`.
+    save_lock: std::sync::Mutex<HistoryStore>,
     /// What went wrong loading the history, if anything (the engine still starts).
     history_warning: Option<String>,
     /// Validated user dictionary entries used by conversion and prediction.
@@ -437,9 +470,12 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(dict: Dictionary, config: EngineConfig) -> std::io::Result<Self> {
-        let (history, history_warning) = match &config.history_path {
-            Some(path) => UserHistory::load_or_recover(path),
-            None => (UserHistory::default(), None),
+        let (history, history_warning, persist_history) = match &config.history_path {
+            Some(path) => {
+                let outcome = load_for_engine(path, config.history_cipher.as_deref());
+                (outcome.history, outcome.note, outcome.persist)
+            }
+            None => (UserHistory::default(), None, true),
         };
 
         let pos_count = dict.pos_count();
@@ -541,7 +577,11 @@ impl Engine {
             dict: Arc::new(dict),
             lattice_opts,
             history: RwLock::new(history),
-            save_lock: std::sync::Mutex::new(()),
+            save_lock: std::sync::Mutex::new(HistoryStore {
+                path: config.history_path.clone(),
+                cipher: config.history_cipher.clone(),
+                persist: persist_history,
+            }),
             history_warning,
             user_dict: RwLock::new(Arc::new(user_dict)),
             has_user_dict,
@@ -2024,6 +2064,28 @@ impl Engine {
         self.history_warning.as_deref()
     }
 
+    /// Whether saves reach the history file.
+    pub fn history_persisted(&self) -> bool {
+        let store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        store.path.is_some() && store.persist
+    }
+
+    /// Starts saving to `path` (encrypted with `cipher`) after the engine was
+    /// opened without a history, for hosts that obtain the key later. The file
+    /// is loaded and replaces what was learned in memory meanwhile; returns
+    /// what happened loading it, for the log.
+    pub fn attach_history(
+        &self,
+        path: PathBuf,
+        cipher: Option<Arc<dyn HistoryCipher>>,
+    ) -> Option<String> {
+        let mut store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = load_for_engine(&path, cipher.as_deref());
+        *self.history.write().unwrap_or_else(PoisonError::into_inner) = outcome.history;
+        *store = HistoryStore { path: Some(path), cipher, persist: outcome.persist };
+        outcome.note
+    }
+
     /// A problem met while loading the user dictionary (the engine started with
     /// an empty one), for the caller to log.
     pub fn user_dictionary_warning(&self) -> Option<&str> {
@@ -2078,20 +2140,18 @@ impl Engine {
     /// Clears the history when `seq` is newer than the last applied reset and
     /// persists the result. Replaying an old `seq` keeps what was learned since.
     pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
-        let _save_guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let bytes = {
+        let store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let body = {
             let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
             if !history.reset_if_newer(seq) {
                 return Ok(false);
             }
-            if self.config.history_path.is_none() {
+            if store.writable_path().is_none() {
                 return Ok(true);
             }
             history.encode_snapshot_body()
         };
-        if let Some(path) = &self.config.history_path {
-            UserHistory::write_snapshot(path, &UserHistory::finish_snapshot(bytes))?;
-        }
+        store.write(body)?;
         Ok(true)
     }
 
@@ -2131,23 +2191,23 @@ impl Engine {
         history.record_boundary_edit(reading, initial_lengths, final_lengths);
     }
 
-    /// Writes a snapshot of the history to `config.history_path`, if set.
+    /// Writes a snapshot of the history to its file, if there is one to write.
     ///
     /// The history read lock is held only while the snapshot is encoded (well
     /// under a millisecond for a full history); the file write and fsync happen
     /// after it is released, so a concurrent `learn` does not wait for disk I/O.
     /// `save_lock` keeps concurrent saves and resets in order.
     pub fn save_history(&self) -> std::io::Result<()> {
-        let Some(path) = &self.config.history_path else {
+        let store = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if store.writable_path().is_none() {
             return Ok(());
-        };
-        let _save_guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        }
         let body = self
             .history
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .encode_snapshot_body();
-        UserHistory::write_snapshot(path, &UserHistory::finish_snapshot(body))
+        store.write(body)
     }
 
     /// Initializes the calling thread's conversion scratch buffers and the
@@ -3528,6 +3588,51 @@ mod tests {
     use crate::testutil::subset_dictionary;
     use crate::user_dict::{USER_DICT_COST, UserDictEntry, UserPos};
 
+    #[derive(Debug)]
+    struct XorCipher;
+
+    fn test_fnv1a64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    impl HistoryCipher for XorCipher {
+        fn seal(&self, aad: &[u8], plain: &[u8]) -> std::io::Result<Vec<u8>> {
+            let mut sealed: Vec<u8> = plain.iter().map(|byte| byte ^ 0x5A).collect();
+            let mut tagged = Vec::with_capacity(aad.len() + sealed.len());
+            tagged.extend_from_slice(aad);
+            tagged.extend_from_slice(&sealed);
+            sealed.extend_from_slice(&test_fnv1a64(&tagged).to_le_bytes());
+            Ok(sealed)
+        }
+
+        fn open(&self, aad: &[u8], sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+            if sealed.len() < 8 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "short sealed history",
+                ));
+            }
+            let (ciphertext, stored) = sealed.split_at(sealed.len() - 8);
+            let mut tagged = Vec::with_capacity(aad.len() + ciphertext.len());
+            tagged.extend_from_slice(aad);
+            tagged.extend_from_slice(ciphertext);
+            let mut stored_tag = [0u8; 8];
+            stored_tag.copy_from_slice(stored);
+            if test_fnv1a64(&tagged) != u64::from_le_bytes(stored_tag) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "history authentication failed",
+                ));
+            }
+            Ok(ciphertext.iter().map(|byte| byte ^ 0x5A).collect())
+        }
+    }
+
     fn unique_temp_dir(name: &str) -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         std::env::temp_dir().join(format!(
@@ -3861,6 +3966,209 @@ mod tests {
         e.save_history().expect("save");
         let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
         assert_eq!(reloaded.convert("きょう").candidates[0].surface, "教");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn encrypted_history_roundtrip_hides_the_words() {
+        let dir = unique_temp_dir("encrypted-roundtrip");
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            history_cipher: Some(Arc::new(XorCipher)),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
+        assert!(engine.apply_history_reset(5).expect("reset"));
+        engine.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        engine.save_history().expect("save");
+
+        let bytes = std::fs::read(&path).expect("snapshot");
+        assert!(bytes.starts_with(b"RMZCHIST"));
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().expect("version")),
+            crate::history::SNAPSHOT_VERSION_ENCRYPTED
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[12..20].try_into().expect("reset seq")),
+            5
+        );
+        assert!(
+            !bytes
+                .windows("きょう".len())
+                .any(|window| window == "きょう".as_bytes()),
+            "the reading must not appear in the clear"
+        );
+
+        let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
+        assert!(reloaded.history.read().unwrap().get("きょう", "今日").is_some());
+        assert!(reloaded.history_persisted());
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn plaintext_history_is_migrated_to_an_encrypted_snapshot() {
+        let dir = unique_temp_dir("encrypted-migration");
+        let path = dir.join("history.json");
+        let mut plain = UserHistory::new();
+        plain.record("きょう", "今日");
+        plain.save(&path).expect("plain save");
+        let plain_bytes = std::fs::read(&path).expect("plain snapshot");
+        assert_eq!(
+            u32::from_le_bytes(plain_bytes[8..12].try_into().expect("version")),
+            1
+        );
+
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            history_cipher: Some(Arc::new(XorCipher)),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config).expect("engine");
+        assert!(engine.history.read().unwrap().get("きょう", "今日").is_some());
+        engine.save_history().expect("encrypted save");
+
+        let bytes = std::fs::read(&path).expect("encrypted snapshot");
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().expect("version")),
+            crate::history::SNAPSHOT_VERSION_ENCRYPTED
+        );
+        assert!(
+            !bytes
+                .windows("きょう".len())
+                .any(|window| window == "きょう".as_bytes())
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn encrypted_history_without_a_key_is_left_alone() {
+        let dir = unique_temp_dir("encrypted-no-key");
+        let path = dir.join("history.json");
+        let encrypted_config = EngineConfig {
+            history_path: Some(path.clone()),
+            history_cipher: Some(Arc::new(XorCipher)),
+            ..EngineConfig::default()
+        };
+        let encrypted = Engine::new(subset_dictionary(), encrypted_config).expect("engine");
+        encrypted.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        encrypted.save_history().expect("save");
+        let before = std::fs::read(&path).expect("snapshot");
+
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config).expect("engine starts without key");
+        assert!(engine.history.read().unwrap().is_empty());
+        assert!(!engine.history_persisted());
+        engine.save_history().expect("save is a no-op");
+        assert_eq!(std::fs::read(&path).expect("snapshot"), before);
+        assert!(engine.apply_history_reset(1).expect("reset"));
+        assert_eq!(std::fs::read(&path).expect("snapshot"), before);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn tampered_encrypted_history_is_moved_aside() {
+        let dir = unique_temp_dir("encrypted-tampered");
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            history_cipher: Some(Arc::new(XorCipher)),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config.clone()).expect("engine");
+        engine.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        engine.save_history().expect("save");
+
+        let mut bytes = std::fs::read(&path).expect("snapshot");
+        bytes[crate::history::ENCRYPTED_HEADER_LEN] ^= 0x01;
+        std::fs::write(&path, &bytes).expect("tamper");
+
+        let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
+        assert!(reloaded.history.read().unwrap().is_empty());
+        assert!(reloaded.history_persisted());
+        let corrupt = std::fs::read_dir(&dir)
+            .expect("directory")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("history.json.corrupt-")
+            });
+        assert!(corrupt, "the tampered file should be kept as a backup");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn history_attached_later_is_loaded_and_saved_encrypted() {
+        let dir = unique_temp_dir("attach-later");
+        let path = dir.join("history.json");
+        let first = Engine::new(
+            subset_dictionary(),
+            EngineConfig {
+                history_path: Some(path.clone()),
+                history_cipher: Some(Arc::new(XorCipher)),
+                ..EngineConfig::default()
+            },
+        )
+        .expect("engine");
+        first.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        first.save_history().expect("save");
+
+        // Opened without a history (the key was not available yet).
+        let engine = Engine::new(subset_dictionary(), EngineConfig::default()).expect("engine");
+        assert!(!engine.history_persisted());
+        engine.learn(&Candidate::new("強", "きょう", 0, CandidateSource::Conversion));
+        engine.save_history().expect("no file yet");
+        assert!(engine.attach_history(path.clone(), Some(Arc::new(XorCipher))).is_none());
+        assert!(engine.history_persisted());
+        {
+            let history = engine.history.read().unwrap();
+            assert!(history.get("きょう", "今日").is_some(), "the file's history is loaded");
+            assert!(history.get("きょう", "強").is_none(), "it replaces the interim one");
+        }
+        engine.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        engine.save_history().expect("save after attach");
+        let reloaded = UserHistory::load_with(&path, Some(&XorCipher)).expect("encrypted file");
+        assert!(reloaded.get("きょう", "京").is_some());
+
+        // Attaching a file that is encrypted, without the key: nothing is written.
+        let no_key = Engine::new(subset_dictionary(), EngineConfig::default()).expect("engine");
+        let before = std::fs::read(&path).expect("snapshot");
+        assert!(no_key.attach_history(path.clone(), None).is_some());
+        assert!(!no_key.history_persisted());
+        no_key.save_history().expect("no-op");
+        assert_eq!(std::fs::read(&path).expect("snapshot"), before);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn changed_clear_reset_seq_is_rejected() {
+        let dir = unique_temp_dir("encrypted-clear-reset");
+        let path = dir.join("history.json");
+        let config = EngineConfig {
+            history_path: Some(path.clone()),
+            history_cipher: Some(Arc::new(XorCipher)),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(subset_dictionary(), config).expect("engine");
+        engine.learn(&Candidate::new("今日", "きょう", 0, CandidateSource::Conversion));
+        engine.save_history().expect("save");
+
+        let mut bytes = std::fs::read(&path).expect("snapshot");
+        bytes[12] ^= 0x01;
+        std::fs::write(&path, &bytes).expect("tamper");
+        let err = UserHistory::load_with(&path, Some(&XorCipher)).expect_err("rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

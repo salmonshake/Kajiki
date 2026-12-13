@@ -37,9 +37,22 @@ const OVERLAY_MERGE_THRESHOLD: usize = 512;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"RMZCHIST";
 const SNAPSHOT_VERSION: u32 = 1;
+/// Version of the encrypted snapshot (see [`HistoryCipher`]).
+pub const SNAPSHOT_VERSION_ENCRYPTED: u32 = 2;
+/// Size of the clear v2 header: magic, version, reset_seq and reserved u32.
+pub const ENCRYPTED_HEADER_LEN: usize = 24;
 const SNAPSHOT_HEADER_LEN: usize = 44;
 const SNAPSHOT_ENTRY_LEN: usize = 20;
 const SNAPSHOT_CHECKSUM_LEN: usize = 8;
+
+/// Authenticated encryption for history snapshots, supplied by the host (the
+/// macOS input method keeps its key in the keychain).
+pub trait HistoryCipher: Send + Sync + std::fmt::Debug {
+    /// Encrypts and authenticates `plain`, also authenticating `aad`.
+    fn seal(&self, aad: &[u8], plain: &[u8]) -> std::io::Result<Vec<u8>>;
+    /// Inverse of `seal`. A failed authentication is `ErrorKind::InvalidData`.
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> std::io::Result<Vec<u8>>;
+}
 
 /// 最小の boundary レコード長: r_len(4) + r(0) + len_count(2) + lengths(0)
 /// + count(4) + last_used(8)。
@@ -1579,10 +1592,22 @@ impl UserHistory {
     /// 先頭が `RMZCHIST` ならバイナリ、それ以外は従来の JSON として読む。
     /// どちらも壊れていれば Err(InvalidData)。
     pub fn load(path: &Path) -> std::io::Result<Self> {
+        Self::load_with(path, None)
+    }
+
+    /// Like [`Self::load`], but decrypts a v2 snapshot with `cipher`. An
+    /// encrypted snapshot without a cipher is `PermissionDenied`.
+    pub fn load_with(path: &Path, cipher: Option<&dyn HistoryCipher>) -> std::io::Result<Self> {
         match read_private_file(path, MAX_HISTORY_FILE_BYTES) {
             Ok(bytes) => {
                 if bytes.starts_with(SNAPSHOT_MAGIC) {
-                    decode_binary(&bytes)
+                    if bytes.len() >= 12
+                        && le_u32_at(&bytes, 8)? == SNAPSHOT_VERSION_ENCRYPTED
+                    {
+                        decode_encrypted(&bytes, cipher)
+                    } else {
+                        decode_binary(&bytes)
+                    }
                 } else {
                     Self::from_json_bytes(&bytes)
                 }
@@ -1595,38 +1620,117 @@ impl UserHistory {
     /// Loads the history for an engine that must start regardless. A missing
     /// file gives an empty history. A file that cannot be parsed is renamed to
     /// `<name>.corrupt-<unix seconds>` (kept for inspection, not overwritten by
-    /// the next save) and an empty history is used. Any other read error also
-    /// gives an empty history. The second value says what happened, for the log.
+    /// the next save) and an empty history is used. Any other read error (a
+    /// missing key, permissions) also gives an empty history but leaves the
+    /// file alone. The second value says what happened, for the log.
     pub fn load_or_recover(path: &Path) -> (Self, Option<String>) {
-        match Self::load(path) {
-            Ok(history) => (history, None),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let mut backup = path.as_os_str().to_owned();
-                backup.push(format!(".corrupt-{secs}"));
-                let moved = std::fs::rename(path, &backup);
-                if moved.is_ok() {
-                    // Backups hold what the user typed: keep only the newest few.
-                    remove_old_corrupt_backups(path, KEPT_CORRUPT_BACKUPS);
-                }
-                let note = match moved {
-                    Ok(()) => format!(
-                        "history was unreadable ({e}); moved it to {}",
-                        PathBuf::from(&backup).display()
-                    ),
-                    Err(m) => {
-                        format!("history was unreadable ({e}) and could not be moved aside ({m})")
-                    }
-                };
-                (Self::default(), Some(note))
+        let outcome = load_for_engine(path, None);
+        (outcome.history, outcome.note)
+    }
+}
+
+/// Decodes a v2 snapshot: the header is the AAD, the rest is the sealed v1
+/// snapshot.
+fn decode_encrypted(
+    bytes: &[u8],
+    cipher: Option<&dyn HistoryCipher>,
+) -> std::io::Result<UserHistory> {
+    let Some(cipher) = cipher else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "history is encrypted and no key is available",
+        ));
+    };
+    if bytes.len() < ENCRYPTED_HEADER_LEN || le_u32_at(bytes, 20)? != 0 {
+        return Err(invalid_snapshot());
+    }
+    let plain = cipher.open(&bytes[..ENCRYPTED_HEADER_LEN], &bytes[ENCRYPTED_HEADER_LEN..])?;
+    let history = decode_binary(&plain)?;
+    if le_u64_at(bytes, 12)? != history.reset_seq() {
+        return Err(invalid_snapshot());
+    }
+    Ok(history)
+}
+
+/// Encrypts a complete v1 `snapshot` into a v2 snapshot: the clear header
+/// (magic, version 2, reset_seq, reserved) followed by the sealed v1 bytes.
+pub fn encrypt_snapshot(
+    snapshot: &[u8],
+    cipher: &dyn HistoryCipher,
+) -> std::io::Result<Vec<u8>> {
+    if snapshot.len() < 20
+        || snapshot.get(..8) != Some(SNAPSHOT_MAGIC.as_slice())
+        || le_u32_at(snapshot, 8)? != SNAPSHOT_VERSION
+    {
+        return Err(invalid_snapshot());
+    }
+    let mut header = [0u8; ENCRYPTED_HEADER_LEN];
+    header[..8].copy_from_slice(SNAPSHOT_MAGIC);
+    header[8..12].copy_from_slice(&SNAPSHOT_VERSION_ENCRYPTED.to_le_bytes());
+    header[12..20].copy_from_slice(&snapshot[12..20]);
+    // The reserved u32 stays zero.
+    let sealed = cipher.seal(&header, snapshot)?;
+    let mut encrypted = Vec::with_capacity(ENCRYPTED_HEADER_LEN + sealed.len());
+    encrypted.extend_from_slice(&header);
+    encrypted.extend_from_slice(&sealed);
+    Ok(encrypted)
+}
+
+/// What [`load_for_engine`] found.
+#[derive(Debug, Clone)]
+pub struct LoadOutcome {
+    pub history: UserHistory,
+    /// What happened, for the log (never contains history text).
+    pub note: Option<String>,
+    /// Whether saving may overwrite the file. False when it exists but could
+    /// not be read for a reason other than corruption (no key, permissions):
+    /// writing then would destroy the user's history.
+    pub persist: bool,
+}
+
+/// Loads the history for an engine that must start regardless, keeping the
+/// encrypted file intact when no key is available.
+pub fn load_for_engine(path: &Path, cipher: Option<&dyn HistoryCipher>) -> LoadOutcome {
+    match UserHistory::load_with(path, cipher) {
+        Ok(history) => LoadOutcome {
+            history,
+            note: None,
+            persist: true,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(format!(".corrupt-{secs}"));
+            let moved = std::fs::rename(path, &backup);
+            if moved.is_ok() {
+                // Backups hold what the user typed: keep only the newest few.
+                remove_old_corrupt_backups(path, KEPT_CORRUPT_BACKUPS);
             }
-            Err(e) => (
-                Self::default(),
-                Some(format!("history could not be read ({e}); starting empty")),
-            ),
+            let note = match moved {
+                Ok(()) => format!(
+                    "history was unreadable ({e}); moved it to {}",
+                    PathBuf::from(&backup).display()
+                ),
+                Err(m) => {
+                    format!("history was unreadable ({e}) and could not be moved aside ({m})")
+                }
+            };
+            LoadOutcome {
+                history: UserHistory::default(),
+                note: Some(note),
+                persist: true,
+            }
         }
+        Err(e) => LoadOutcome {
+            history: UserHistory::default(),
+            note: Some(format!(
+                "history could not be read ({:?}); learning is kept in memory only",
+                e.kind()
+            )),
+            persist: false,
+        },
     }
 }
 
