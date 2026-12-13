@@ -26,7 +26,7 @@ MOZC_SRC = ROOT / "data/mozc/repo/src"
 MOZC_BIN = MOZC_SRC / "bazel-bin/converter/quality_regression_main"
 MOZC_DATA = MOZC_SRC / "bazel-bin/data_manager/oss/mozc.data"
 EVAL = MOZC_SRC / "data/dictionary_oss/evaluation.tsv"
-DIC = ROOT / "data/mozc/remozc.dic"
+DIC = Path(os.environ.get("COMPARE_DIC", ROOT / "data/mozc/remozc.dic"))
 REPEAT = int(os.environ.get("REPEAT", "20"))
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 OURS = TARGET / "release/examples/evaluate"
@@ -84,12 +84,14 @@ def run_mozc(cases, work):
         [MOZC_BIN, f"--test_files={inp}", f"--data_file={MOZC_DATA}", "--data_type=oss",
          "--engine_type=desktop", f"--output={out}"],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    outputs, oks = {}, {}
+    outputs, oks = {"_order": []}, {"_order": []}
     for line in out.read_text(encoding="utf-8").splitlines():
         cols = line.split("\t")
         if len(cols) >= 3 and cols[0] in ("OK:", "FAILED:"):
             outputs[cols[1]] = cols[2]
             oks[cols[1]] = cols[0] == "OK:"
+            outputs["_order"].append(cols[2])
+            oks["_order"].append(cols[0] == "OK:")
     return outputs, oks
 
 
@@ -98,12 +100,14 @@ def run_ours(cases, work):
     write_ours_input(inp, cases)
     subprocess.run([OURS, DIC, inp, "--dump", dump], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    outputs, oks = {}, {}
+    outputs, oks = {"_order": []}, {"_order": []}
     for line in dump.read_text(encoding="utf-8").splitlines():
         cols = line.split("\t")
         if len(cols) >= 5:
             outputs[cols[0]] = cols[4]
             oks[cols[0]] = cols[3] == "1"
+            outputs["_order"].append(cols[4])
+            oks["_order"].append(cols[3] == "1")
     return outputs, oks
 
 
@@ -179,14 +183,18 @@ def main():
         cases = evaluation_cases()
         mozc_out, mozc_ok = run_mozc(cases, work)
         ours_out, ours_ok = run_ours(cases, work)
-        readings = [c[0] for c in cases]
+        # Per case, in order: the set repeats some readings with other checks.
+        mozc_ok_list, ours_ok_list = mozc_ok["_order"], ours_ok["_order"]
+        mozc_out_list, ours_out_list = mozc_out["_order"], ours_out["_order"]
+        assert len(mozc_ok_list) == len(ours_ok_list) == len(cases)
+        pairs = list(zip(mozc_ok_list, ours_ok_list))
         result["sets"]["mozc_evaluation"] = {
             "cases": len(cases),
-            "mozc_ok": sum(mozc_ok.get(r, False) for r in readings),
-            "remozc_ok": sum(ours_ok.get(r, False) for r in readings),
-            "only_mozc": sum(mozc_ok.get(r, False) and not ours_ok.get(r, False) for r in readings),
-            "only_remozc": sum(ours_ok.get(r, False) and not mozc_ok.get(r, False) for r in readings),
-            "same_output": sum(mozc_out.get(r) == ours_out.get(r) for r in readings),
+            "mozc_ok": sum(m for m, _ in pairs),
+            "remozc_ok": sum(o for _, o in pairs),
+            "only_mozc": sum(m and not o for m, o in pairs),
+            "only_remozc": sum(o and not m for m, o in pairs),
+            "same_output": sum(a == b for a, b in zip(mozc_out_list, ours_out_list)),
         }
         all_cases = {"mozc_evaluation": cases}
 
@@ -215,20 +223,23 @@ def main():
             all_cases[name] = cases
 
         for name, cases in all_cases.items():
+            if os.environ.get("SKIP_TIMING"):
+                break
             if name == "tatoeba_dev":
                 continue
             result["timing"][name] = best_of(3, lambda c=cases: timing(c, work, REPEAT))
-        # Startup: a process converting one short reading, best of 5 for the
-        # counters; wall time is the median of 21 runs (time -l rounds to 10 ms).
-        one = [("きょう", "Conversion Match", ".*")]
-        result["startup"] = best_of(5, lambda: timing(one, work, 1))
-        write_mozc_input(work / "one_mozc.tsv", one)
-        write_ours_input(work / "one_ours.tsv", one)
-        mozc_cmd = [MOZC_BIN, f"--test_files={work / 'one_mozc.tsv'}", f"--data_file={MOZC_DATA}",
-                    "--data_type=oss", "--engine_type=desktop", "--output=/dev/null"]
-        ours_cmd = [OURS, DIC, work / "one_ours.tsv"]
-        result["startup"]["mozc"]["wall"] = median_wall(mozc_cmd)
-        result["startup"]["remozc"]["wall"] = median_wall(ours_cmd)
+        if not os.environ.get("SKIP_TIMING"):
+            # Startup: a process converting one short reading, best of 5 for the
+            # counters; wall time is the median of 21 runs (time -l rounds to 10 ms).
+            one = [("きょう", "Conversion Match", ".*")]
+            result["startup"] = best_of(5, lambda: timing(one, work, 1))
+            write_mozc_input(work / "one_mozc.tsv", one)
+            write_ours_input(work / "one_ours.tsv", one)
+            mozc_cmd = [MOZC_BIN, f"--test_files={work / 'one_mozc.tsv'}", f"--data_file={MOZC_DATA}",
+                        "--data_type=oss", "--engine_type=desktop", "--output=/dev/null"]
+            ours_cmd = [OURS, DIC, work / "one_ours.tsv"]
+            result["startup"]["mozc"]["wall"] = median_wall(mozc_cmd)
+            result["startup"]["remozc"]["wall"] = median_wall(ours_cmd)
 
     result["sizes"] = {
         "mozc_data_bytes": MOZC_DATA.stat().st_size,
