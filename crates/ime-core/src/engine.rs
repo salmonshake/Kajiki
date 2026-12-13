@@ -21,7 +21,7 @@ use crate::kana;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
 use crate::lex_search::{
     LexSearchScratch, PRUNE_MARGIN, SegmentLexContext, extract_segment_contexts,
-    segment_lex_bonus,
+    segment_lex_bonus_cached,
 };
 use crate::rewriter;
 use crate::romaji::romaji_to_hiragana;
@@ -293,6 +293,7 @@ struct SegPathScratch {
     nodes: Vec<u32>,
     paths: Vec<SegPath>,
     order: u32,
+    lex_cache: crate::lex_search::SegLexBonusCache,
 }
 
 impl SegPathScratch {
@@ -1007,6 +1008,7 @@ impl Engine {
             out
         };
 
+        scratch.seg_paths.lex_cache.clear_conversion();
         let seg_contexts = if lex_active {
             Some(extract_segment_contexts(
                 &self.dict,
@@ -1376,6 +1378,7 @@ impl Engine {
                 &mut bufs,
             );
 
+            scratch.seg_paths.lex_cache.clear_conversion();
             let seg_contexts = if lex_active && !forced_boundaries {
                 Some(extract_segment_contexts(
                     &self.dict,
@@ -3285,8 +3288,9 @@ impl Engine {
         let best_seg_nodes = &best_nodes[context.node_start..context.node_end];
 
         paths.clear();
+        paths.lex_cache.clear_segment();
         let base = span_path_base_cost(lattice, span, best_seg_nodes, conn);
-        let bonus = segment_lex_bonus(
+        let bonus = segment_lex_bonus_cached(
             &self.dict,
             lattice,
             ctx.reading,
@@ -3294,6 +3298,7 @@ impl Engine {
             context,
             &self.lex_tags,
             bufs.surf_cache,
+            &mut paths.lex_cache,
         );
         paths.push(base.saturating_add(bonus), true, best_seg_nodes);
 
@@ -3306,7 +3311,7 @@ impl Engine {
             if bufs.path_nodes.as_slice() == best_seg_nodes {
                 continue;
             }
-            let bonus = segment_lex_bonus(
+            let bonus = segment_lex_bonus_cached(
                 &self.dict,
                 lattice,
                 ctx.reading,
@@ -3314,6 +3319,7 @@ impl Engine {
                 context,
                 &self.lex_tags,
                 bufs.surf_cache,
+                &mut paths.lex_cache,
             );
             paths.push(cost.saturating_add(bonus), false, bufs.path_nodes.as_slice());
         }

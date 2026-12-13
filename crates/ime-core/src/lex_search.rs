@@ -435,15 +435,28 @@ impl LexSearchScratch {
             self.tmp_states.clear();
             self.tmp_states.extend_from_slice(&self.pos_states[pos]);
             let st_list = std::mem::take(&mut self.tmp_states);
+            debug_assert!(st_list.len() <= MAX_STATES_PER_POS);
+            // Homophones of one lattice node share the same `lid`, so the
+            // connection costs only have to be recomputed when the left id
+            // changes. `st_list` is already truncated right above.
+            let mut last_lid = u16::MAX;
+            let mut cached_conn = [INF; MAX_STATES_PER_POS];
 
             for v_idx in p_start..p_end {
                 let v = self.pnodes[v_idx];
                 let v_is_adv = v.lex_tag == LEX_TAG_ADV;
 
-                for &st_idx in &st_list {
+                if v.lid != last_lid {
+                    for (i, &st_idx) in st_list.iter().enumerate() {
+                        cached_conn[i] = conn.cost(self.states[st_idx as usize].rid, v.lid);
+                    }
+                    last_lid = v.lid;
+                }
+
+                for (st_pos, &st_idx) in st_list.iter().enumerate() {
                     let st = self.states[st_idx as usize];
 
-                    let c_conn = conn.cost(st.rid, v.lid);
+                    let c_conn = cached_conn[st_pos];
                     if c_conn >= INF {
                         continue;
                     }
@@ -756,13 +769,43 @@ struct PrevStem {
     region: u8,
 }
 
-/// Scores a candidate segment (`seg_nodes`) against its left/right lexical context
-/// using exactly the Pass-2 2-gram + adverb-skip rules.
+/// Per-conversion cache for the segment lexical bonus.
 ///
-/// Wired into `engine.rs` by the next task.
-#[allow(dead_code)]
+/// `single_node` is only valid for one segment (all of its candidate paths share
+/// the same left/right context), so it is cleared at the start of every segment.
+/// `pair_costs` mirrors the immutable `LEXB` table and is shared by all segments
+/// of a conversion to avoid re-reading the 6.29 MiB table for the same pair.
+#[derive(Default)]
+pub(crate) struct SegLexBonusCache {
+    /// `node_idx -> bonus` for paths whose segment has exactly one content word.
+    single_node: FxHashMap<u32, i32>,
+    /// `lex_pair_hash -> cost` shared across one conversion.
+    pair_costs: FxHashMap<u64, i32>,
+}
+
+impl SegLexBonusCache {
+    pub(crate) fn clear_conversion(&mut self) {
+        self.single_node.clear();
+        self.pair_costs.clear();
+    }
+
+    pub(crate) fn clear_segment(&mut self) {
+        self.single_node.clear();
+    }
+
+    pub(crate) fn score_pair(&mut self, dict: &Dictionary, hash: u64) -> i32 {
+        if let Some(&c) = self.pair_costs.get(&hash) {
+            return c;
+        }
+        let c = dict.lex_bigram_cost_by_hash(hash);
+        self.pair_costs.insert(hash, c);
+        c
+    }
+}
+
+/// Shared implementation of the streaming Pass-2 2-gram + adverb-skip rules.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn segment_lex_bonus(
+fn segment_lex_bonus_with<F>(
     dict: &Dictionary,
     lattice: &FastLattice,
     reading: &str,
@@ -770,7 +813,11 @@ pub(crate) fn segment_lex_bonus(
     ctx: &SegmentLexContext,
     lex_tags: &[u8],
     surf_cache: &mut NodeSurfCache,
-) -> i32 {
+    mut score_pair: F,
+) -> i32
+where
+    F: FnMut(u64) -> i32,
+{
     let mut total = 0i32;
     let mut prev: Option<PrevStem> = None;
     let mut prev_non_adv: Option<PrevStem> = None;
@@ -784,17 +831,21 @@ pub(crate) fn segment_lex_bonus(
                     need_next_prefix: bool| {
         if let Some(p) = prev {
             if p.region == 1 || cur_region == 1 {
-                total = total.saturating_add(dict.lex_bigram_cost_by_hash(
-                    lex_pair_hash_from_prefix(p.prefix_hash, cur_tag, cur_stem),
-                ));
+                total = total.saturating_add(score_pair(lex_pair_hash_from_prefix(
+                    p.prefix_hash,
+                    cur_tag,
+                    cur_stem,
+                )));
             }
             if p.tag == LEX_TAG_ADV
                 && let Some(pna) = prev_non_adv
                 && (pna.region == 1 || cur_region == 1 || p.region == 1)
             {
-                total = total.saturating_add(dict.lex_bigram_cost_by_hash(
-                    lex_pair_hash_from_prefix(pna.prefix_hash, cur_tag, cur_stem),
-                ));
+                total = total.saturating_add(score_pair(lex_pair_hash_from_prefix(
+                    pna.prefix_hash,
+                    cur_tag,
+                    cur_stem,
+                )));
             }
         }
         if prev.is_none_or(|p| p.tag != LEX_TAG_ADV) {
@@ -852,6 +903,105 @@ pub(crate) fn segment_lex_bonus(
         step(s.tag, &s.stem, Some(s.prefix_hash), 2, false);
     }
     total
+}
+
+/// Scores a candidate segment (`seg_nodes`) against its left/right lexical context
+/// using exactly the Pass-2 2-gram + adverb-skip rules.
+///
+/// Wired into `engine.rs` by the next task.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segment_lex_bonus(
+    dict: &Dictionary,
+    lattice: &FastLattice,
+    reading: &str,
+    seg_nodes: &[u32],
+    ctx: &SegmentLexContext,
+    lex_tags: &[u8],
+    surf_cache: &mut NodeSurfCache,
+) -> i32 {
+    segment_lex_bonus_with(
+        dict,
+        lattice,
+        reading,
+        seg_nodes,
+        ctx,
+        lex_tags,
+        surf_cache,
+        |hash| dict.lex_bigram_cost_by_hash(hash),
+    )
+}
+
+/// Cached variant of [`segment_lex_bonus`].
+///
+/// Short-circuits the two cases whose bonus is always zero (no content word, or
+/// a lone content word without any left/right context) and caches the remaining
+/// single-node bonus per segment plus the `LEXB` pair costs per conversion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segment_lex_bonus_cached(
+    dict: &Dictionary,
+    lattice: &FastLattice,
+    reading: &str,
+    seg_nodes: &[u32],
+    ctx: &SegmentLexContext,
+    lex_tags: &[u8],
+    surf_cache: &mut NodeSurfCache,
+    cache: &mut SegLexBonusCache,
+) -> i32 {
+    // Light scan: count content words (cap at two) and remember the only node.
+    let mut content_count = 0usize;
+    let mut only_idx = None;
+    for &idx in seg_nodes {
+        let node = lattice.node(idx);
+        let tag = lex_tags.get(node.lid as usize).copied().unwrap_or(LEX_TAG_IGNORE);
+        if tag == LEX_TAG_IGNORE {
+            continue;
+        }
+        content_count += 1;
+        if content_count == 1 {
+            only_idx = Some(idx);
+        } else {
+            break;
+        }
+    }
+
+    match content_count {
+        // No segment word is in region 1, so no pair (including the adverb
+        // skip) can ever be scored.
+        0 => 0,
+        1 => {
+            // A lone segment word has no pair without left/right context.
+            if ctx.left_count == 0 && ctx.right_count == 0 {
+                return 0;
+            }
+            let only_idx = only_idx.expect("one content word was seen");
+            if let Some(&bonus) = cache.single_node.get(&only_idx) {
+                return bonus;
+            }
+            let bonus = segment_lex_bonus_with(
+                dict,
+                lattice,
+                reading,
+                seg_nodes,
+                ctx,
+                lex_tags,
+                surf_cache,
+                |hash| cache.score_pair(dict, hash),
+            );
+            cache.single_node.insert(only_idx, bonus);
+            bonus
+        }
+        _ => segment_lex_bonus_with(
+            dict,
+            lattice,
+            reading,
+            seg_nodes,
+            ctx,
+            lex_tags,
+            surf_cache,
+            |hash| cache.score_pair(dict, hash),
+        ),
+    }
 }
 
 /// A decoded lattice node of an N-best path (public API for the trainer).
@@ -1906,5 +2056,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn segment_lex_bonus_cached_matches_uncached() {
+        let entries = vec![
+            e("は", 4, 4, 1000, "は"),
+            e("あめ", 1, 1, 1000, "雨"),
+            e("ひどく", 2, 2, 1000, "酷く"),
+            e("ふる", 3, 3, 1000, "降る"),
+        ];
+        let scored = [
+            (LEX_TAG_NOUN, "雨"),
+            (LEX_TAG_ADV, "酷く"),
+            (LEX_TAG_ADV, "とても"),
+            (LEX_TAG_VERB, "降"),
+        ];
+        let mut lex = Vec::new();
+        for (i, &(tag1, stem1)) in scored.iter().enumerate() {
+            for &(tag2, stem2) in &scored {
+                lex.push((
+                    lex_pair_hash(tag1, stem1, tag2, stem2),
+                    (i as i32) * 17 + i32::from(tag2) * 5 - 50,
+                ));
+            }
+        }
+        let dict = make_dict(entries, lex);
+        let lex_tags = lex_tags_for(&dict);
+
+        let left_variants: Vec<(u8, [Option<StemCtx>; 2])> = vec![
+            (0, [None, None]),
+            (1, [Some(stem_ctx(LEX_TAG_NOUN, "雨")), None]),
+            (1, [Some(stem_ctx(LEX_TAG_ADV, "酷く")), None]),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_NOUN, "雨")),
+                    Some(stem_ctx(LEX_TAG_ADV, "酷く")),
+                ],
+            ),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_VERB, "降")),
+                    Some(stem_ctx(LEX_TAG_ADV, "とても")),
+                ],
+            ),
+        ];
+        let right_variants: Vec<(u8, [Option<StemCtx>; 2])> = vec![
+            (0, [None, None]),
+            (1, [Some(stem_ctx(LEX_TAG_NOUN, "雨")), None]),
+            (1, [Some(stem_ctx(LEX_TAG_ADV, "酷く")), None]),
+            (1, [Some(stem_ctx(LEX_TAG_VERB, "降")), None]),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_ADV, "酷く")),
+                    Some(stem_ctx(LEX_TAG_NOUN, "雨")),
+                ],
+            ),
+            (
+                2,
+                [
+                    Some(stem_ctx(LEX_TAG_ADV, "とても")),
+                    Some(stem_ctx(LEX_TAG_VERB, "降")),
+                ],
+            ),
+        ];
+
+        // 0 content words, 1 noun, 1 adverb, and 2+ content words.
+        let readings = ["は", "あめ", "ひどく", "あめふる", "あめひどくふる"];
+        let mut cache = SegLexBonusCache::default();
+        for reading in readings {
+            let (lattice, nodes) = best_path_nodes(&dict, reading);
+            let mut surf_cache = NodeSurfCache::default();
+            surf_cache.reset(lattice.node_count(), lattice.homophone_count());
+            let seg_words = segment_content_words(
+                &dict,
+                &lattice,
+                reading,
+                &nodes,
+                &lex_tags,
+                &mut surf_cache,
+            );
+            let expected_words = match reading {
+                "は" => 0,
+                "あめ" => 1,
+                "ひどく" => 1,
+                "あめふる" => 2,
+                "あめひどくふる" => 3,
+                _ => unreachable!(),
+            };
+            assert_eq!(seg_words.len(), expected_words, "reading={reading:?}");
+            if reading == "ひどく" {
+                assert_eq!(seg_words[0].0, LEX_TAG_ADV);
+            }
+
+            for (li, left) in left_variants.iter().enumerate() {
+                for (ri, right) in right_variants.iter().enumerate() {
+                    let ctx = SegmentLexContext {
+                        node_start: 0,
+                        node_end: nodes.len(),
+                        left_count: left.0,
+                        left: left.1.clone(),
+                        right_count: right.0,
+                        right: right.1.clone(),
+                    };
+                    let want = segment_lex_bonus(
+                        &dict,
+                        &lattice,
+                        reading,
+                        &nodes,
+                        &ctx,
+                        &lex_tags,
+                        &mut surf_cache,
+                    );
+                    // `single_node` is per segment, exactly like the engine.
+                    cache.clear_segment();
+                    let got = segment_lex_bonus_cached(
+                        &dict,
+                        &lattice,
+                        reading,
+                        &nodes,
+                        &ctx,
+                        &lex_tags,
+                        &mut surf_cache,
+                        &mut cache,
+                    );
+                    // Repeated call for the same node must hit the cache too.
+                    let got_cached = segment_lex_bonus_cached(
+                        &dict,
+                        &lattice,
+                        reading,
+                        &nodes,
+                        &ctx,
+                        &lex_tags,
+                        &mut surf_cache,
+                        &mut cache,
+                    );
+                    assert_eq!(
+                        got, want,
+                        "reading={reading:?} left={li} right={ri} seg_words={seg_words:?}"
+                    );
+                    assert_eq!(
+                        got_cached, want,
+                        "cached reading={reading:?} left={li} right={ri} seg_words={seg_words:?}"
+                    );
+                }
+            }
+        }
+
+        // A fresh conversion clears both the per-segment and per-conversion maps.
+        cache.clear_conversion();
+        assert!(cache.single_node.is_empty());
+        assert!(cache.pair_costs.is_empty());
     }
 }
