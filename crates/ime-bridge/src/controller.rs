@@ -335,14 +335,26 @@ impl Controller {
                 self.ivars().last_anchor.get()
             }
         } else {
-            if let Some(r) = caret_rect_at_selection(client) {
-                crate::debug_log("next-word panel anchor: selection");
+            // The caret query first, as for marked text (Mozc does the same);
+            // right after a commit some clients report a stale or off-screen
+            // rectangle for the selection.
+            let r = caret_rect(client, 0);
+            let sel = caret_rect_at_selection(client);
+            crate::debug_log(&format!(
+                "next-word panel rects: caret=({:.0},{:.0},{:.0},{:.0}) selection={:?}",
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+                sel.map(|s| (s.x.round(), s.y.round(), s.width.round(), s.height.round()))
+            ));
+            if is_valid_anchor(r) {
+                crate::debug_log("next-word panel anchor: caret");
                 self.ivars().last_anchor.set(Some(r));
                 return Some(r);
             }
-            let r = caret_rect(client, 0);
-            if is_valid_anchor(r) {
-                crate::debug_log("next-word panel anchor: caret");
+            if let Some(r) = sel {
+                crate::debug_log("next-word panel anchor: selection");
                 self.ivars().last_anchor.set(Some(r));
                 return Some(r);
             }
