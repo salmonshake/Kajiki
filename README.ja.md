@@ -43,7 +43,7 @@ Mozc の回帰テストと、調整に使っていない Tatoeba の例文で、
 git clone https://github.com/salmonshake/ReMozc.git
 cd ReMozc
 
-# 1. 辞書の材料（版は固定、合わせて約 120 MB）を取得して、data/mozc/remozc.dic を作る
+# 1. 辞書の材料（版は固定、合わせて約 220 MB）を取得して、data/mozc/remozc.dic を作る
 scripts/build-dictionary.sh
 
 # 2. ReMozc.app（入力メソッド。設定アプリも中に入る）を作る

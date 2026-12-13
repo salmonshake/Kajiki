@@ -53,7 +53,7 @@ converts more sentences correctly than the current Mozc OSS engine, about
 git clone https://github.com/salmonshake/ReMozc.git
 cd ReMozc
 
-# 1. Fetch the dictionary sources (pinned versions, about 120 MB) and compile
+# 1. Fetch the dictionary sources (pinned versions, about 220 MB) and compile
 #    data/mozc/remozc.dic
 scripts/build-dictionary.sh
 

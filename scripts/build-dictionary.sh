@@ -4,7 +4,7 @@
 #
 #   scripts/build-dictionary.sh
 #
-# Downloads (about 120 MB in all; skipped when already present):
+# Downloads (about 220 MB in all; skipped when already present):
 #   - Mozc OSS at a fixed commit, only src/data (git sparse checkout)
 #     -> data/mozc/repo
 #   - SudachiDict 20261015 small_lex.zip and core_lex.zip (checked by SHA-256)
@@ -28,13 +28,18 @@ OUT=data/mozc/remozc.dic
 if [ ! -d "$MOZC_DIR/.git" ]; then
   echo "fetching Mozc OSS data ($MOZC_COMMIT)"
   mkdir -p data/mozc
-  git clone --quiet --filter=blob:none --no-checkout "$MOZC_URL" "$MOZC_DIR"
+  # --sparse checks out only the top level; then only src/data is added.
+  git clone --quiet --filter=blob:none --sparse "$MOZC_URL" "$MOZC_DIR"
   git -C "$MOZC_DIR" sparse-checkout set src/data
 fi
 if [ "$(git -C "$MOZC_DIR" rev-parse HEAD 2>/dev/null)" != "$MOZC_COMMIT" ]; then
   git -C "$MOZC_DIR" fetch --quiet origin "$MOZC_COMMIT" 2>/dev/null || true
-  git -C "$MOZC_DIR" checkout --quiet "$MOZC_COMMIT"
+  git -C "$MOZC_DIR" checkout --quiet --detach "$MOZC_COMMIT"
 fi
+[ -f "$MOZC_DIR/src/data/dictionary_oss/id.def" ] || {
+  echo "$MOZC_DIR has no src/data/dictionary_oss; remove it and run again" >&2
+  exit 1
+}
 
 # 2. SudachiDict sources, verified.
 fetch_sudachi() {
