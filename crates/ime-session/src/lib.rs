@@ -44,6 +44,10 @@ pub const CANDIDATE_GRID_PAGE_SIZE: usize = CANDIDATE_GRID_COLS * CANDIDATE_GRID
 /// From this many typed chars, the conversion of the whole input comes first.
 const REALTIME_FIRST_CHARS: usize = 4;
 
+/// Longest composition accepted, in chars of the preedit (Mozc's limit is of
+/// the same order).
+pub const MAX_COMPOSING_CHARS: usize = 512;
+
 /// Maximum number of typo-correction candidates appended to predictions.
 const MAX_TYPO_CANDIDATES: usize = 3;
 
@@ -777,6 +781,12 @@ impl<C: Converter> Session<C> {
         match key {
             Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
                 if let State::Composing(composer) = &mut self.state {
+                    // Lattice positions are u16 and conversion time grows with
+                    // the length: stop taking keys past MAX_COMPOSING_CHARS
+                    // (the key is swallowed; Space or Return still work).
+                    if composer.preedit().chars().count() >= MAX_COMPOSING_CHARS {
+                        return self.respond(true, None);
+                    }
                     composer.push(c);
                 }
                 self.update_prediction();

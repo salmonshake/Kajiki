@@ -258,11 +258,56 @@ impl Settings {
         serde_json::from_slice::<Self>(bytes).map(Self::normalized)
     }
 
+    /// Parses settings field by field: a field whose value does not fit (an
+    /// unknown enum value from a newer settings app, a wrong type) keeps its
+    /// default and the other fields are still used. Returns the settings and
+    /// how many fields were ignored. Fails only when the JSON itself is broken
+    /// or is not an object.
+    pub fn from_json_slice_lenient(bytes: &[u8]) -> Result<(Self, usize), serde_json::Error> {
+        if let Ok(settings) = Self::from_json_slice(bytes) {
+            return Ok((settings, 0));
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let serde_json::Value::Object(fields) = value else {
+            // Same error a strict parse gives for a non-object document.
+            return Self::from_json_slice(bytes).map(|s| (s, 0));
+        };
+        let mut merged = match serde_json::to_value(Self::default()) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => return Ok((Self::default(), fields.len())),
+        };
+        let mut ignored = 0;
+        for (key, field) in fields {
+            let previous = merged.insert(key.clone(), field);
+            if serde_json::from_value::<Self>(serde_json::Value::Object(merged.clone())).is_err() {
+                ignored += 1;
+                match previous {
+                    Some(previous) => {
+                        merged.insert(key, previous);
+                    }
+                    None => {
+                        merged.remove(&key);
+                    }
+                }
+            }
+        }
+        let settings = serde_json::from_value::<Self>(serde_json::Value::Object(merged))
+            .map(Self::normalized)
+            .unwrap_or_default();
+        Ok((settings, ignored))
+    }
+
     /// Load settings from `path`, falling back to defaults with a warning string.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
         match std::fs::read(path) {
-            Ok(bytes) => match Self::from_json_slice(&bytes) {
-                Ok(settings) => (settings, None),
+            Ok(bytes) => match Self::from_json_slice_lenient(&bytes) {
+                Ok((settings, 0)) => (settings, None),
+                // Field names are not logged: only the settings app writes the
+                // file, but a key could be anything.
+                Ok((settings, ignored)) => (
+                    settings,
+                    Some(format!("settings file has {ignored} unusable field(s); those use defaults")),
+                ),
                 Err(e) => (
                     Self::default(),
                     Some(format!(
@@ -288,6 +333,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unusable_field_keeps_the_others() {
+        let json = br#"{"punctuation":"comma_period","candidate_layout":"spiral","prediction_count":7,"learning_enabled":"yes"}"#;
+        let (s, ignored) = Settings::from_json_slice_lenient(json).expect("object");
+        assert_eq!(ignored, 2);
+        assert_eq!(s.punctuation, Punctuation::CommaPeriod);
+        assert_eq!(s.prediction_count, 7);
+        assert_eq!(s.candidate_layout, CandidateLayout::List);
+        assert!(s.learning_enabled);
+        assert!(Settings::from_json_slice_lenient(b"{broken").is_err());
+        assert!(Settings::from_json_slice_lenient(b"[1,2]").is_err());
+    }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -498,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_candidate_layout_uses_defaults_with_warning() {
+    fn invalid_candidate_layout_falls_back_alone_with_warning() {
         let path = temp_path("invalid-candidate-layout");
         std::fs::write(
             &path,
@@ -508,10 +566,11 @@ mod tests {
         let (settings, warning) = Settings::load_or_default(&path);
         std::fs::remove_file(&path).expect("remove invalid candidate layout settings");
 
-        assert_eq!(settings, Settings::default());
+        // Only the unusable field falls back; the valid one is kept.
         assert_eq!(settings.candidate_layout, CandidateLayout::List);
+        assert_eq!(settings.punctuation, Punctuation::CommaPeriod);
         let warning = warning.expect("warning for invalid candidate layout");
-        assert!(warning.contains("settings file is invalid"));
+        assert!(warning.contains("1 unusable field"));
         assert!(!warning.contains("columns"));
     }
 
@@ -569,16 +628,17 @@ mod tests {
     }
 
     #[test]
-    fn invalid_enum_uses_defaults_with_warning() {
+    fn invalid_enum_falls_back_alone_with_warning() {
         let path = temp_path("invalid-enum");
         std::fs::write(&path, br#"{"punctuation":"fullwidth","slash_key":"slash"}"#)
             .expect("write invalid enum settings");
         let (settings, warning) = Settings::load_or_default(&path);
         std::fs::remove_file(&path).expect("remove invalid enum settings");
 
-        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.punctuation, Punctuation::default());
+        assert_eq!(settings.slash_key, SlashKey::Slash);
         let warning = warning.expect("warning for invalid enum");
-        assert!(warning.contains("settings file is invalid"));
+        assert!(warning.contains("1 unusable field"));
         assert!(!warning.contains("fullwidth"));
     }
 

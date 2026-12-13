@@ -2167,3 +2167,14 @@ fn clicking_a_prediction_commits_it() {
     // Out of range or without a panel: nothing happens.
     assert!(!s.select_prediction(99).handled);
 }
+
+#[test]
+fn composition_stops_growing_at_the_limit() {
+    let mut s = Session::new(fake());
+    for _ in 0..(crate::MAX_COMPOSING_CHARS + 20) {
+        s.handle(Key::Char('a'));
+    }
+    let resp = s.handle(Key::Char('a'));
+    assert!(resp.handled);
+    assert_eq!(resp.preedit.text().chars().count(), crate::MAX_COMPOSING_CHARS);
+}
