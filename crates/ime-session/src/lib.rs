@@ -696,6 +696,10 @@ impl<C: Converter> Session<C> {
             self.prev_learnable = None;
             return;
         }
+        if ime_core::history::is_sensitive_text(committed) {
+            self.prev_learnable = None;
+            return;
+        }
         if ime_core::history::is_bigram_surface(committed) {
             if let Some(prev) = self.prev_learnable.as_deref() {
                 self.converter.learn_next_word(prev, committed);

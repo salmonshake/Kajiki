@@ -16,7 +16,9 @@ use crate::candidate::{Candidate, CandidateSource, dedup_candidates};
 use crate::collocation;
 use crate::connector;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
-use crate::history::{MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory};
+use crate::history::{
+    MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory, is_sensitive_text,
+};
 use crate::kana;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
 use crate::lex_search::{
@@ -1889,7 +1891,11 @@ impl Engine {
     }
 
     /// Records the bigram `prev_surface -> next_surface` in the user history.
+    /// Text that looks secret (`is_sensitive_text`) is not learned.
     pub fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
+        if is_sensitive_text(prev_surface) || is_sensitive_text(next_surface) {
+            return;
+        }
         let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
         history.record_bigram(prev_surface, next_surface);
     }
@@ -2090,7 +2096,11 @@ impl Engine {
     }
 
     /// Records a committed candidate (sentence or segment) and its words.
+    /// Text that looks secret (`is_sensitive_text`) is not learned.
     pub fn learn(&self, candidate: &Candidate) {
+        if is_sensitive_text(&candidate.surface) || is_sensitive_text(&candidate.reading) {
+            return;
+        }
         let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
         history.record_candidate(candidate);
     }
@@ -2107,12 +2117,16 @@ impl Engine {
         self.history.read().unwrap_or_else(PoisonError::into_inner).bigram_key_len()
     }
 
+    /// Text that looks secret (`is_sensitive_text`) is not learned.
     pub fn learn_boundaries(
         &self,
         reading: &str,
         initial_lengths: &[usize],
         final_lengths: &[usize],
     ) {
+        if is_sensitive_text(reading) {
+            return;
+        }
         let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
         history.record_boundary_edit(reading, initial_lengths, final_lengths);
     }
@@ -3788,6 +3802,30 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_text_is_not_learned() {
+        let e = engine();
+        e.learn(&Candidate::new(
+            "1234",
+            "せんにひゃくさんじゅうよん",
+            0,
+            CandidateSource::Conversion,
+        ));
+        assert!(
+            e.history
+                .read()
+                .unwrap()
+                .get("せんにひゃくさんじゅうよん", "1234")
+                .is_none()
+        );
+
+        e.learn(&Candidate::new("京", "きょう", 0, CandidateSource::Conversion));
+        assert!(e.history.read().unwrap().get("きょう", "京").is_some());
+
+        e.learn_next_word("今日", "1234");
+        assert_eq!(e.bigram_key_count(), 0);
+    }
+
+    #[test]
     fn learned_words_do_not_resegment_other_text() {
         let e = engine();
         let reading = "きょうはいいてんきです";
@@ -5088,10 +5126,20 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = Arc::new(Engine::new(subset_dictionary(), config.clone()).expect("engine"));
+        // Letter-only indices: digit runs would look like secrets and be skipped.
+        let index = |mut n: usize| {
+            let mut code = String::with_capacity(3);
+            for _ in 0..3 {
+                code.push((b'a' + (n % 26) as u8) as char);
+                n /= 26;
+            }
+            code
+        };
         for i in 0..5_000 {
+            let code = index(i);
             engine.learn(&Candidate::new(
-                format!("京{i:05}"),
-                format!("きょう{i:05}"),
+                format!("京{code}"),
+                format!("きょう{code}"),
                 0,
                 CandidateSource::Conversion,
             ));
@@ -5120,7 +5168,12 @@ mod tests {
         let history = reloaded.history.read().unwrap();
         assert_eq!(history.len(), 5_001);
         assert!(history.get("がくしゅう", "学習").is_some());
-        assert!(history.get("きょう04999", "京04999").is_some());
+        let last = index(4_999);
+        assert!(
+            history
+                .get(&format!("きょう{last}"), &format!("京{last}"))
+                .is_some()
+        );
         drop(history);
 
         std::fs::remove_dir_all(&dir).expect("cleanup");

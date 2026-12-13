@@ -72,6 +72,70 @@ pub fn is_bigram_surface(s: &str) -> bool {
     })
 }
 
+/// Whether `text` looks like something that must not be learned: a card
+/// number, PIN, phone number, e-mail address, URL or password.
+pub fn is_sensitive_text(text: &str) -> bool {
+    // Fold full-width ASCII and the ideographic space to ASCII so a secret
+    // typed in either width is recognised. One buffer, filled in one pass.
+    let mut mapped = String::with_capacity(text.len());
+    for c in text.chars() {
+        mapped.push(match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            other => other,
+        });
+    }
+
+    let mut digit_run = 0usize;
+    let mut graphic_run = 0usize;
+    let mut graphic_has_letter = false;
+    let mut graphic_has_digit = false;
+    let mut prev: Option<char> = None;
+
+    for (idx, c) in mapped.char_indices() {
+        if c == '@' {
+            let before_ok = prev.is_some_and(|p| !p.is_whitespace() && p != '@');
+            let after_ok = mapped[idx + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace() && next != '@');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+
+        if c.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 4 {
+                return true;
+            }
+        } else {
+            digit_run = 0;
+        }
+
+        if c.is_ascii_graphic() {
+            graphic_run += 1;
+            graphic_has_letter |= c.is_ascii_alphabetic();
+            graphic_has_digit |= c.is_ascii_digit();
+            if graphic_run >= 8 && graphic_has_letter && graphic_has_digit {
+                return true;
+            }
+        } else {
+            graphic_run = 0;
+            graphic_has_letter = false;
+            graphic_has_digit = false;
+        }
+
+        prev = Some(c);
+    }
+
+    mapped.contains("://")
+        || mapped
+            .as_bytes()
+            .windows(4)
+            .any(|window| window.eq_ignore_ascii_case(b"www."))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub count: u32,
@@ -1607,6 +1671,41 @@ mod tests {
         h.record("", "京");
         h.record("きょう", "");
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn is_sensitive_text_detects_secret_like_text() {
+        for text in [
+            "4111111111111111",
+            "暗証番号は1234です",
+            "０９０１２３４５６７８",
+            "090-1234-5678",
+            "foo@example.com",
+            "ｆｏｏ＠ｅｘａｍｐｌｅ．ｃｏｍ",
+            "https://example.com",
+            "WWW.example",
+            "abcd1234",
+            "pass12345word",
+        ] {
+            assert!(is_sensitive_text(text), "{text:?} should be sensitive");
+        }
+
+        for text in [
+            "",
+            "きょう",
+            "今日は晴れ",
+            "123",
+            "2月3日",
+            "@",
+            "abc",
+            "abcdefgh",
+            "12abc",
+            "ＡＢＣ",
+            "iPhone",
+            "1,234",
+        ] {
+            assert!(!is_sensitive_text(text), "{text:?} should not be sensitive");
+        }
     }
 
     #[test]
