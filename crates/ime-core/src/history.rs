@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::candidate::Candidate;
+use crate::private_file::read_private_file;
 
 /// 保持する最大件数。超えたら最も古いものから消す。
 pub const MAX_ENTRIES: usize = 50_000;
@@ -341,33 +342,6 @@ const MAX_HISTORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// How many `<history>.corrupt-<secs>` backups are kept.
 const KEPT_CORRUPT_BACKUPS: usize = 2;
 
-/// Reads `path` without following a symlink at its last component, refusing
-/// files larger than `max_bytes` (InvalidData).
-fn read_private_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    let len = file.metadata()?.len();
-    if len > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "history file is too large",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "history file is too large",
-        ));
-    }
-    Ok(bytes)
-}
-
 /// Deletes all but the newest `keep` `<path>.corrupt-<secs>` backups.
 fn remove_old_corrupt_backups(path: &Path, keep: usize) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
@@ -399,6 +373,16 @@ fn remove_old_corrupt_backups(path: &Path, keep: usize) {
     for (_, old) in backups.into_iter().take(excess) {
         let _ = std::fs::remove_file(old);
     }
+}
+
+/// Removes what a history at `path` can leave beside itself: every
+/// `<path>.corrupt-<secs>` backup and a stale `<path>.tmp`. Called when the
+/// user clears the history, so nothing they typed stays behind in those.
+pub fn remove_history_leftovers(path: &Path) {
+    remove_old_corrupt_backups(path, 0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let _ = std::fs::remove_file(PathBuf::from(tmp));
 }
 
 fn invalid_snapshot() -> std::io::Error {
@@ -648,6 +632,12 @@ impl UserHistory {
 
     pub fn reset_seq(&self) -> u64 {
         self.reset_seq
+    }
+
+    /// Number of learned items of every kind: words, segment boundaries and
+    /// words with learned next words.
+    pub fn total_len(&self) -> usize {
+        self.live_count + self.boundaries.len() + self.bigrams.len()
     }
 
     fn base_key(&self, entry: PackedEntry) -> &str {
@@ -1617,16 +1607,27 @@ impl UserHistory {
     }
 
     /// Like [`Self::load`], but decrypts a v2 snapshot with `cipher`. An
-    /// encrypted snapshot without a cipher is `PermissionDenied`.
+    /// encrypted snapshot without a cipher is `PermissionDenied`; with a
+    /// cipher, a file that is not an encrypted snapshot is `InvalidData`.
     pub fn load_with(path: &Path, cipher: Option<&dyn HistoryCipher>) -> std::io::Result<Self> {
         match read_private_file(path, MAX_HISTORY_FILE_BYTES) {
             Ok(bytes) => {
-                if bytes.starts_with(SNAPSHOT_MAGIC) {
-                    if bytes.len() >= 12 && le_u32_at(&bytes, 8)? == SNAPSHOT_VERSION_ENCRYPTED {
-                        decode_encrypted(&bytes, cipher)
-                    } else {
-                        decode_binary(&bytes)
-                    }
+                let encrypted = bytes.starts_with(SNAPSHOT_MAGIC)
+                    && bytes.len() >= 12
+                    && le_u32_at(&bytes, 8)? == SNAPSHOT_VERSION_ENCRYPTED;
+                if encrypted {
+                    decode_encrypted(&bytes, cipher)
+                } else if cipher.is_some() {
+                    // With a key, only an authenticated snapshot is trusted: a
+                    // plain file here was not written by this build, and
+                    // reading it would let anyone who can write the file plant
+                    // a history past the MAC.
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "history is not encrypted",
+                    ))
+                } else if bytes.starts_with(SNAPSHOT_MAGIC) {
+                    decode_binary(&bytes)
                 } else {
                     Self::from_json_bytes(&bytes)
                 }

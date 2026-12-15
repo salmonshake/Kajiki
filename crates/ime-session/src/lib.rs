@@ -655,16 +655,23 @@ impl<C: Converter> Session<C> {
             unreachable!();
         };
         self.pred_cache = None;
-        let mut committed = String::new();
-        for seg in &converting.segments {
-            if let Some(cand) = seg.candidates.get(seg.selected) {
-                committed.push_str(&cand.surface);
-                if self.should_learn() {
+        let committed: String = converting
+            .segments
+            .iter()
+            .filter_map(|seg| seg.candidates.get(seg.selected))
+            .map(|cand| cand.surface.as_str())
+            .collect();
+        // Judged on the whole commit first: a secret split over several
+        // segments (each harmless alone) is not learned piece by piece.
+        let learn = self.should_learn() && !ime_core::history::is_sensitive_text(&committed);
+        if learn {
+            for seg in &converting.segments {
+                if let Some(cand) = seg.candidates.get(seg.selected) {
                     self.converter.learn(cand);
                 }
             }
         }
-        if self.should_learn() && converting.resized {
+        if learn && converting.resized {
             let final_lengths: Vec<usize> = converting
                 .segments
                 .iter()

@@ -159,14 +159,22 @@ pub(crate) fn engine() -> Option<Arc<Engine>> {
 
 /// Fetches the history key on a background thread (macOS may show its
 /// keychain dialog and wait for the user), then loads and starts saving the
-/// history. Until then learning stays in memory; if access is refused the file
-/// is left untouched.
+/// history. What is learned until then stays in memory and is discarded when
+/// the history arrives; if access is refused the file is left untouched.
 fn attach_encrypted_history(engine: Arc<Engine>, path: PathBuf) {
     let spawned = std::thread::Builder::new().name("history-key".into()).spawn(move || {
         match history_key::keychain_cipher() {
             Ok(cipher) => {
-                if let Some(note) = engine.attach_history(path, Some(Arc::new(cipher))) {
+                let attached = engine.attach_history(path, Some(Arc::new(cipher)));
+                if let Some(note) = attached.note {
                     log_line(&note);
+                }
+                if attached.discarded > 0 {
+                    // Never merged into the saved history (see `attach_history`).
+                    log_line(&format!(
+                        "discarded {} item(s) learned before the history key arrived",
+                        attached.discarded
+                    ));
                 }
                 let seq = settings::current().reset_history_seq;
                 if seq > 0 {
@@ -187,7 +195,12 @@ fn attach_encrypted_history(engine: Arc<Engine>, path: PathBuf) {
     }
 }
 
-/// Writes the learned history a couple of seconds after a commit, on a
+/// How long after a commit the history is written. Every save encrypts and
+/// rewrites the whole file and flushes it to the disk, so commits are batched:
+/// a long delay costs at most this much learning if the process is killed.
+const HISTORY_SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Writes the learned history `HISTORY_SAVE_DELAY` after a commit, on a
 /// background thread; commits in the meantime share the one write.
 pub(crate) fn save_history_soon() {
     static PENDING: AtomicBool = AtomicBool::new(false);
@@ -201,7 +214,7 @@ pub(crate) fn save_history_soon() {
     let spawned = std::thread::Builder::new()
         .name("save-history".into())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(HISTORY_SAVE_DELAY);
             PENDING.store(false, Ordering::Release);
             if let Err(e) = engine.save_history() {
                 log_line(&format!("could not save the history ({e})"));

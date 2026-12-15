@@ -164,9 +164,36 @@ fn cf_dictionary(pairs: &[(CFTypeRef, CFTypeRef)]) -> Cf {
     })
 }
 
+/// The key bytes: one heap allocation, wiped when dropped. They are filled in
+/// place and only ever borrowed, so no copy is left behind on a stack (the
+/// copies macOS keeps inside the Security framework are out of reach).
+struct KeyBytes(Box<[u8; KEY_LEN]>);
+
+impl KeyBytes {
+    fn zeroed() -> Self {
+        Self(Box::new([0u8; KEY_LEN]))
+    }
+}
+
+impl std::fmt::Debug for KeyBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyBytes(..)")
+    }
+}
+
+impl Drop for KeyBytes {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            // SAFETY: `byte` is a valid, aligned &mut u8.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Reads the key. macOS may show its keychain dialog and wait for the user
 /// (it does not honour a request not to), so never call this on the main thread.
-fn copy_key(service: &str) -> Result<[u8; KEY_LEN], OSStatus> {
+fn copy_key(service: &str) -> Result<KeyBytes, OSStatus> {
     let service = cf_string(service);
     let account = cf_string(ACCOUNT);
     // SAFETY: the kSec*/kCF* constants are immutable CF objects exported by the
@@ -197,13 +224,13 @@ fn copy_key(service: &str) -> Result<[u8; KEY_LEN], OSStatus> {
         if len != KEY_LEN as CFIndex {
             return Err(BAD_ITEM);
         }
-        let mut key = [0u8; KEY_LEN];
-        std::ptr::copy_nonoverlapping(CFDataGetBytePtr(result.0), key.as_mut_ptr(), KEY_LEN);
+        let mut key = KeyBytes::zeroed();
+        std::ptr::copy_nonoverlapping(CFDataGetBytePtr(result.0), key.0.as_mut_ptr(), KEY_LEN);
         Ok(key)
     }
 }
 
-fn add_key(service: &str, key: &[u8; KEY_LEN]) -> OSStatus {
+fn add_key(service: &str, key: &KeyBytes) -> OSStatus {
     let service = cf_string(service);
     let account = cf_string(ACCOUNT);
     // Shown in Keychain Access, e.g. "Kajiki learning history key".
@@ -211,7 +238,7 @@ fn add_key(service: &str, key: &[u8; KEY_LEN]) -> OSStatus {
         "{} learning history key",
         crate::variant::current().data_name
     ));
-    let data = cf_data(key);
+    let data = cf_data(&key.0[..]);
     // SAFETY: as in `copy_key`; every value is a live CF object.
     unsafe {
         let attributes = cf_dictionary(&[
@@ -225,13 +252,19 @@ fn add_key(service: &str, key: &[u8; KEY_LEN]) -> OSStatus {
     }
 }
 
-fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
-    let mut bytes = [0u8; N];
-    // SAFETY: writes exactly N bytes into `bytes`; NULL is kSecRandomDefault.
-    let status = unsafe { SecRandomCopyBytes(std::ptr::null(), N, bytes.as_mut_ptr()) };
+fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
+    // SAFETY: writes exactly `bytes.len()` bytes into `bytes`; NULL is
+    // kSecRandomDefault.
+    let status = unsafe { SecRandomCopyBytes(std::ptr::null(), bytes.len(), bytes.as_mut_ptr()) };
     if status != 0 {
         return Err(io::Error::other("no random bytes"));
     }
+    Ok(())
+}
+
+fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    fill_random(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -276,7 +309,8 @@ fn keychain_cipher_for(service: &str) -> Result<KeychainCipher, OSStatus> {
     match copy_key(service) {
         Ok(key) => Ok(KeychainCipher { key }),
         Err(ERR_SEC_ITEM_NOT_FOUND) => {
-            let key = random_bytes::<KEY_LEN>().map_err(|_| BAD_ITEM)?;
+            let mut key = KeyBytes::zeroed();
+            fill_random(&mut key.0[..]).map_err(|_| BAD_ITEM)?;
             match add_key(service, &key) {
                 ERR_SEC_SUCCESS => Ok(KeychainCipher { key }),
                 // Another process created it meanwhile: use that one.
@@ -290,7 +324,7 @@ fn keychain_cipher_for(service: &str) -> Result<KeychainCipher, OSStatus> {
 
 /// AES-256-CBC + HMAC-SHA256 with a 64-byte key.
 pub struct KeychainCipher {
-    key: [u8; KEY_LEN],
+    key: KeyBytes,
 }
 
 impl std::fmt::Debug for KeychainCipher {
@@ -299,27 +333,20 @@ impl std::fmt::Debug for KeychainCipher {
     }
 }
 
-impl Drop for KeychainCipher {
-    fn drop(&mut self) {
-        for byte in &mut self.key {
-            // SAFETY: `byte` is a valid, aligned &mut u8.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-    }
-}
-
 impl KeychainCipher {
     #[cfg(test)]
     fn with_key(key: [u8; KEY_LEN]) -> Self {
-        Self { key }
+        Self {
+            key: KeyBytes(Box::new(key)),
+        }
     }
 
     fn enc_key(&self) -> &[u8] {
-        &self.key[..32]
+        &self.key.0[..32]
     }
 
     fn mac_key(&self) -> &[u8] {
-        &self.key[32..]
+        &self.key.0[32..]
     }
 
     fn tag(&self, aad: &[u8], iv: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {

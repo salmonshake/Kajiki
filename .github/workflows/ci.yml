@@ -14,11 +14,16 @@ jobs:
     # rather than a pinned version, since GitHub retires old macOS images.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      # Third-party actions are pinned to a commit (Dependabot updates them).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The version pinned in rust-toolchain.toml, installed with the runner's
+      # own rustup.
+      - name: Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -34,3 +39,17 @@ jobs:
         run: swift run --package-path settings-app SettingsCoreCheck
       - name: Settings app build
         run: scripts/build-settings-app.sh
+
+  # Known vulnerabilities in the crates of Cargo.lock (RustSec advisories).
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      # cargo-audit only reads Cargo.lock: the runner's stable toolchain will
+      # do, instead of installing the pinned one for Linux.
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit
+        run: cargo audit

@@ -18,7 +18,7 @@ use crate::connector;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
 use crate::history::{
     HistoryCipher, MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory,
-    encrypt_snapshot, is_sensitive_text, load_for_engine,
+    encrypt_snapshot, is_sensitive_text, load_for_engine, remove_history_leftovers,
 };
 use crate::kana;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
@@ -396,8 +396,15 @@ fn push_prediction(
     true
 }
 
-/// Thread-safe conversion engine. Conversions take a read lock on the history;
-/// learning takes a short write lock.
+/// What [`Engine::attach_history`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedHistory {
+    /// What happened loading the file, for the log (never history text).
+    pub note: Option<String>,
+    /// How many items learned before the history was attached were discarded.
+    pub discarded: usize,
+}
+
 /// Where the history is saved, and whether it may be.
 #[derive(Debug)]
 struct HistoryStore {
@@ -428,6 +435,8 @@ impl HistoryStore {
     }
 }
 
+/// Thread-safe conversion engine. Conversions take a read lock on the history;
+/// learning takes a short write lock.
 pub struct Engine {
     engine_id: u64,
     dict: Arc<Dictionary>,
@@ -2079,26 +2088,37 @@ impl Engine {
     }
 
     /// Starts saving to `path` (encrypted with `cipher`) after the engine was
-    /// opened without a history, for hosts that obtain the key later. The file
-    /// is loaded and replaces what was learned in memory meanwhile; returns
-    /// what happened loading it, for the log.
+    /// opened without a history, for hosts that obtain the key later.
+    ///
+    /// The file's history replaces whatever was learned in memory meanwhile.
+    /// That interim learning is discarded on purpose and never merged: only a
+    /// history that was read back authenticated, plus what is learned on top
+    /// of it afterwards, ever reaches the encrypted file.
     pub fn attach_history(
         &self,
         path: PathBuf,
         cipher: Option<Arc<dyn HistoryCipher>>,
-    ) -> Option<String> {
+    ) -> AttachedHistory {
         let mut store = self
             .save_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let outcome = load_for_engine(&path, cipher.as_deref());
-        *self.history.write().unwrap_or_else(PoisonError::into_inner) = outcome.history;
+        let interim = std::mem::replace(
+            &mut *self.history.write().unwrap_or_else(PoisonError::into_inner),
+            outcome.history,
+        );
+        let discarded = interim.total_len();
+        drop(interim);
         *store = HistoryStore {
             path: Some(path),
             cipher,
             persist: outcome.persist,
         };
-        outcome.note
+        AttachedHistory {
+            note: outcome.note,
+            discarded,
+        }
     }
 
     /// A problem met while loading the user dictionary (the engine started with
@@ -2154,7 +2174,8 @@ impl Engine {
     }
 
     /// Clears the history when `seq` is newer than the last applied reset and
-    /// persists the result. Replaying an old `seq` keeps what was learned since.
+    /// persists the result, removing the backups and temp file beside it.
+    /// Replaying an old `seq` keeps what was learned since.
     pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
         let store = self
             .save_lock
@@ -2165,12 +2186,19 @@ impl Engine {
             if !history.reset_if_newer(seq) {
                 return Ok(false);
             }
-            if store.writable_path().is_none() {
-                return Ok(true);
-            }
-            history.encode_snapshot_body()
+            store
+                .writable_path()
+                .map(|_| history.encode_snapshot_body())
         };
-        store.write(body)?;
+        // Clearing the history also clears what it left beside the file
+        // (backups of unreadable histories, a stale temp file): those hold
+        // what the user typed, too.
+        if let Some(path) = store.path.as_deref() {
+            remove_history_leftovers(path);
+        }
+        if let Some(body) = body {
+            store.write(body)?;
+        }
         Ok(true)
     }
 
@@ -4087,45 +4115,92 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    #[test]
-    fn plaintext_history_is_migrated_to_an_encrypted_snapshot() {
-        let dir = unique_temp_dir("encrypted-migration");
-        let path = dir.join("history.json");
-        let mut plain = UserHistory::new();
-        plain.record("きょう", "今日");
-        plain.save(&path).expect("plain save");
-        let plain_bytes = std::fs::read(&path).expect("plain snapshot");
-        assert_eq!(
-            u32::from_le_bytes(plain_bytes[8..12].try_into().expect("version")),
-            1
-        );
+    fn corrupt_backups(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .expect("directory")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("history.json.corrupt-")
+            })
+            .count()
+    }
 
+    #[test]
+    fn plaintext_history_is_refused_when_a_key_is_present() {
+        // Both plain forms (binary snapshot, legacy JSON) are unauthenticated:
+        // with a key they are moved aside, never loaded.
+        for (name, json) in [("plain-binary", false), ("plain-json", true)] {
+            let dir = unique_temp_dir(name);
+            let path = dir.join("history.json");
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let mut plain = UserHistory::new();
+            plain.record("きょう", "今日");
+            if json {
+                std::fs::write(&path, serde_json::to_vec(&plain).expect("json")).expect("write");
+            } else {
+                plain.save(&path).expect("plain save");
+            }
+            // Without a key it is still readable (tools, tests).
+            assert!(
+                UserHistory::load(&path)
+                    .expect("plain")
+                    .get("きょう", "今日")
+                    .is_some()
+            );
+            let err = UserHistory::load_with(&path, Some(&XorCipher)).expect_err("refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+            let config = EngineConfig {
+                history_path: Some(path.clone()),
+                history_cipher: Some(Arc::new(XorCipher)),
+                ..EngineConfig::default()
+            };
+            let engine = Engine::new(subset_dictionary(), config).expect("engine");
+            assert!(engine.history.read().unwrap().is_empty(), "{name}");
+            assert!(engine.history_persisted(), "{name}");
+            assert_eq!(corrupt_backups(&dir), 1, "{name}: moved aside");
+            assert!(!path.exists(), "{name}");
+
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn reset_removes_backups_and_the_temp_file() {
+        let dir = unique_temp_dir("reset-leftovers");
+        let path = dir.join("history.json");
         let config = EngineConfig {
             history_path: Some(path.clone()),
             history_cipher: Some(Arc::new(XorCipher)),
             ..EngineConfig::default()
         };
         let engine = Engine::new(subset_dictionary(), config).expect("engine");
-        assert!(
-            engine
-                .history
-                .read()
-                .unwrap()
-                .get("きょう", "今日")
-                .is_some()
-        );
-        engine.save_history().expect("encrypted save");
+        engine.learn(&Candidate::new(
+            "今日",
+            "きょう",
+            0,
+            CandidateSource::Conversion,
+        ));
+        engine.save_history().expect("save");
+        std::fs::write(dir.join("history.json.corrupt-100"), b"old words").expect("backup");
+        std::fs::write(dir.join("history.json.corrupt-200"), b"old words").expect("backup");
+        std::fs::write(dir.join("history.json.tmp"), b"half written").expect("temp");
+        std::fs::write(dir.join("settings.json"), b"{}").expect("unrelated");
 
-        let bytes = std::fs::read(&path).expect("encrypted snapshot");
-        assert_eq!(
-            u32::from_le_bytes(bytes[8..12].try_into().expect("version")),
-            crate::history::SNAPSHOT_VERSION_ENCRYPTED
-        );
-        assert!(
-            !bytes
-                .windows("きょう".len())
-                .any(|window| window == "きょう".as_bytes())
-        );
+        // An old sequence clears nothing and removes nothing.
+        assert!(!engine.apply_history_reset(0).expect("no reset"));
+        assert_eq!(corrupt_backups(&dir), 2);
+
+        assert!(engine.apply_history_reset(1).expect("reset"));
+        assert_eq!(corrupt_backups(&dir), 0);
+        assert!(!dir.join("history.json.tmp").exists());
+        assert!(dir.join("settings.json").exists(), "other files are kept");
+        let reloaded = UserHistory::load_with(&path, Some(&XorCipher)).expect("cleared file");
+        assert!(reloaded.is_empty());
+        assert_eq!(reloaded.reset_seq(), 1);
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
@@ -4234,11 +4309,9 @@ mod tests {
             CandidateSource::Conversion,
         ));
         engine.save_history().expect("no file yet");
-        assert!(
-            engine
-                .attach_history(path.clone(), Some(Arc::new(XorCipher)))
-                .is_none()
-        );
+        let attached = engine.attach_history(path.clone(), Some(Arc::new(XorCipher)));
+        assert_eq!(attached.note, None);
+        assert_eq!(attached.discarded, 1, "the interim learning is discarded");
         assert!(engine.history_persisted());
         {
             let history = engine.history.read().unwrap();
@@ -4251,6 +4324,11 @@ mod tests {
                 "it replaces the interim one"
             );
         }
+        // The discarded learning does not come back through a save either.
+        engine.save_history().expect("save right after attach");
+        let saved = UserHistory::load_with(&path, Some(&XorCipher)).expect("encrypted file");
+        assert!(saved.get("きょう", "強").is_none());
+        assert!(saved.get("きょう", "今日").is_some());
         engine.learn(&Candidate::new(
             "京",
             "きょう",
@@ -4264,7 +4342,7 @@ mod tests {
         // Attaching a file that is encrypted, without the key: nothing is written.
         let no_key = Engine::new(subset_dictionary(), EngineConfig::default()).expect("engine");
         let before = std::fs::read(&path).expect("snapshot");
-        assert!(no_key.attach_history(path.clone(), None).is_some());
+        assert!(no_key.attach_history(path.clone(), None).note.is_some());
         assert!(!no_key.history_persisted());
         no_key.save_history().expect("no-op");
         assert_eq!(std::fs::read(&path).expect("snapshot"), before);

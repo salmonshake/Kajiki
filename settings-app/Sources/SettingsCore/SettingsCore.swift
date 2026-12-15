@@ -80,6 +80,39 @@ public enum SettingsCore {
         if fsync(fd) != 0 { throw posixError() }
     }
 
+    /// Largest files that are read; the same limits as the input method.
+    static let maxSettingsFileBytes = 1024 * 1024
+    static let maxUserDictionaryFileBytes = 32 * 1024 * 1024
+    static let maxHistoryFileBytes = 64 * 1024 * 1024
+
+    /// Reads the regular file at `url`, at most `maxBytes` of it. Anything
+    /// that is not a regular file is refused (a FIFO would block the app for
+    /// ever) and so is a larger file, rather than reading it into memory.
+    static func readBounded(_ url: URL, maxBytes: Int) throws -> Data {
+        // O_NONBLOCK: opening a FIFO returns at once instead of waiting for a
+        // writer. It has no effect on reading a regular file.
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw posixError() }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw posixError() }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw POSIXError(.EINVAL) }
+        guard info.st_size <= off_t(maxBytes) else { throw POSIXError(.EFBIG) }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw posixError()
+            }
+            if n == 0 { break }
+            data.append(buffer, count: n)
+            guard data.count <= maxBytes else { throw POSIXError(.EFBIG) }
+        }
+        return data
+    }
+
     static func posixError() -> POSIXError {
         POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
@@ -87,7 +120,7 @@ public enum SettingsCore {
     public static func load(from directory: URL? = nil, fileManager: FileManager = .default) -> SettingsDocument {
         let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
         let fileURL = dir.appendingPathComponent(settingsFileName)
-        guard let data = try? Data(contentsOf: fileURL) else {
+        guard let data = try? readBounded(fileURL, maxBytes: maxSettingsFileBytes) else {
             return SettingsDocument()
         }
         return decodeDocument(from: data)
@@ -187,7 +220,7 @@ public enum SettingsCore {
     public static func readHistoryResetSeq(from directory: URL? = nil, fileManager: FileManager = .default) -> UInt64 {
         let dir = directory ?? defaultDirectoryURL(fileManager: fileManager)
         let historyURL = dir.appendingPathComponent(historyFileName)
-        guard let data = try? Data(contentsOf: historyURL) else {
+        guard let data = try? readBounded(historyURL, maxBytes: maxHistoryFileBytes) else {
             return 0
         }
         if let seq = decodeHistoryBinaryResetSeq(from: data) {
@@ -220,7 +253,7 @@ public enum SettingsCore {
         }
         let data: Data
         do {
-            data = try Data(contentsOf: fileURL)
+            data = try readBounded(fileURL, maxBytes: maxUserDictionaryFileBytes)
         } catch {
             return UserDictionaryLoadResult(document: UserDictionaryDocument(), error: .readFailed)
         }

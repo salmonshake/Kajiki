@@ -71,7 +71,9 @@ measured).
   with a key kept in your login keychain.
 - Text that looks secret is never learned: runs of 4 or more digits (card
   numbers, PINs, phone numbers), e-mail addresses, URLs and password-like
-  strings. Secret Mode (in the input menu) stops learning altogether.
+  strings (8 or more letters and digits mixed). This is a pattern check, not
+  a guarantee: a 3-digit code or a password made of letters only does not
+  match. Secret Mode (in the input menu) stops learning altogether.
 - Logs (`~/Library/Logs/Kajiki/`) never contain what you type.
 
 ## Requirements
@@ -117,6 +119,23 @@ scripts/install.sh --remove
 and remove it from Input Sources in System Settings. Your learning history
 stays in `~/Library/Application Support/Kajiki/` until you delete it (or use
 “Reset learning data” in the settings app).
+
+### Installing for the whole Mac (optional, safer)
+
+An input method sees every key you press. Under `~/Library/Input Methods`
+any program running as you can replace Kajiki without asking. To make that
+take an administrator, install it under `/Library/Input Methods` instead:
+
+```sh
+scripts/install.sh --system
+```
+
+It asks for your password (sudo), removes the copy in your home folder, and
+installs a copy owned by root, which every account on this Mac can then add.
+Update with the same command; `scripts/install.sh --remove` removes it. If
+Kajiki is missing from the input menu afterwards, add it again in System
+Settings. This raises the bar but is not complete protection: software
+running as you can still register a different input method of its own.
 
 ## Development
 

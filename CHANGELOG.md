@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Security review (2026-12-15):
+
+- With a key, a learning history that is not an encrypted snapshot is no
+  longer loaded (it is set aside like any unreadable history). Plain
+  histories only ever existed in development builds before 0.1.0.
+- “Reset learning data” also deletes the set-aside copies of unreadable
+  histories and a stale temp file.
+- What is learned before the keychain key arrives is discarded explicitly
+  when the history is loaded, and counted in the log; it is never merged.
+- A commit that looks secret as a whole is not learned word by word.
+- Settings and the user dictionary are read with size limits, regular files
+  only (input method and settings app).
+- The history is saved 30 s after a commit instead of 2 s (each save rewrites
+  and flushes the whole file).
+- The key is kept in one place in memory and wiped when dropped.
+- `scripts/install.sh --system` installs under `/Library/Input Methods`
+  (root-owned). Options can be given in any order; unknown ones are refused.
+- CI: actions pinned to commits, the toolchain installed with the runner's
+  rustup, and a `cargo audit` job.
+
 ## 0.2.0 — 2026-12-14
 
 - **Renamed from ReMozc to Kajiki** (the sailfish). Bundle ids are now
