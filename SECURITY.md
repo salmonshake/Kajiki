@@ -24,7 +24,25 @@ Only the latest release (and `main`) gets fixes.
 - What it learns is kept in `~/Library/Application Support/Kajiki/`,
   readable only by you and encrypted with a key in your login keychain
   (AES-256-CBC, HMAC-SHA256).
+- With the key, only an authenticated history is loaded: a plain or altered
+  file is set aside, never used. “Reset learning data” also deletes the
+  set-aside copies.
 - Text that looks secret (4+ digits in a row, e-mail addresses, URLs,
-  password-like strings) is never learned; Secret Mode stops learning.
+  password-like strings) is never learned, judged on each word and on the
+  whole commit; Secret Mode stops learning.
 - Logs never contain what you type.
 - The app is built with the hardened runtime.
+
+## Known limits
+
+- The secret-text check is a pattern check. A 3-digit code, or a password of
+  letters only, does not match: use Secret Mode when typing those. (macOS
+  itself bypasses input methods in password fields.)
+- Kajiki is not sandboxed and is signed ad hoc. Installed under
+  `~/Library/Input Methods`, it can be replaced by any program running as
+  you; `scripts/install.sh --system` installs it under `/Library` instead,
+  where that takes an administrator.
+- Settings and the user dictionary are plain files of yours: a program
+  running as you can change them.
+- The key is held in memory while Kajiki runs and is wiped when it is
+  dropped; copies made inside macOS's own frameworks are out of reach.
