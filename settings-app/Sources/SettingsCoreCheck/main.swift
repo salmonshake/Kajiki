@@ -345,6 +345,25 @@ do {
     expect(fileAttrs[.type] as? FileAttributeType == .typeRegular, "settings file is a regular file")
 }
 
+// Bounded reads: an oversized settings file and a FIFO in its place give the
+// defaults (at once), instead of being read into memory or blocking.
+do {
+    let dir = makeTempDir("bounded-read")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let settingsURL = dir.appendingPathComponent("settings.json")
+    var big = Data("{\"prediction_count\": 7, \"pad\": \"".utf8)
+    big.append(Data(repeating: 0x61, count: 1024 * 1024))
+    big.append(Data("\"}".utf8))
+    try! big.write(to: settingsURL)
+    expect(SettingsCore.load(from: dir).settings == Settings(), "oversized settings file is not read")
+    try! FileManager.default.removeItem(at: settingsURL)
+    expect(mkfifo(settingsURL.path, 0o600) == 0, "mkfifo")
+    expect(SettingsCore.load(from: dir).settings == Settings(), "a FIFO is refused without blocking")
+    let dictURL = dir.appendingPathComponent("user_dictionary.json")
+    expect(mkfifo(dictURL.path, 0o600) == 0, "mkfifo")
+    expect(SettingsCore.loadUserDictionary(from: dir).error == .readFailed, "a FIFO user dictionary is a read failure")
+}
+
 // Without Info.plist keys the everyday build's folder and notification are used.
 do {
     expect(SettingsCore.dataName == "Kajiki", "default data folder name")
@@ -356,4 +375,4 @@ do {
     expect(SettingsCore.defaultDirectoryURL().lastPathComponent == "Kajiki", "default directory")
 }
 
-print("SettingsCoreCheck: all 15 check groups passed")
+print("SettingsCoreCheck: all 16 check groups passed")

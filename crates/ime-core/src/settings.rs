@@ -302,7 +302,7 @@ impl Settings {
 
     /// Load settings from `path`, falling back to defaults with a warning string.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
-        match crate::private_file::read_private_file(path, MAX_SETTINGS_FILE_BYTES) {
+        match crate::private_file::read_bounded_file(path, MAX_SETTINGS_FILE_BYTES) {
             Ok(bytes) => match Self::from_json_slice_lenient(&bytes) {
                 Ok((settings, 0)) => (settings, None),
                 // Field names are not logged: only the settings app writes the

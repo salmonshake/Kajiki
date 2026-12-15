@@ -121,7 +121,7 @@ impl UserDictionary {
     /// errors and invalid JSON yield the default dictionary with a warning that
     /// never includes the file contents.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
-        match crate::private_file::read_private_file(path, MAX_USER_DICT_FILE_BYTES) {
+        match crate::private_file::read_bounded_file(path, MAX_USER_DICT_FILE_BYTES) {
             Ok(bytes) => match Self::from_json_slice(&bytes) {
                 Ok((dictionary, warning)) => (dictionary, warning),
                 Err(e) => (
