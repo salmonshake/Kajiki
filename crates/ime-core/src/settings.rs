@@ -21,6 +21,9 @@ pub const MIN_PREDICTION_COUNT: usize = 3;
 /// Maximum number of prediction candidates.
 pub const MAX_PREDICTION_COUNT: usize = 9;
 
+/// Largest settings file that is read (the real one is well under 1 KiB).
+const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Punctuation style used when converting `,` and `.`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -299,7 +302,7 @@ impl Settings {
 
     /// Load settings from `path`, falling back to defaults with a warning string.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
-        match std::fs::read(path) {
+        match crate::private_file::read_private_file(path, MAX_SETTINGS_FILE_BYTES) {
             Ok(bytes) => match Self::from_json_slice_lenient(&bytes) {
                 Ok((settings, 0)) => (settings, None),
                 // Field names are not logged: only the settings app writes the

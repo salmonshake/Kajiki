@@ -13,6 +13,7 @@ pub mod history;
 pub mod kana;
 pub mod lattice;
 pub mod lex_search;
+mod private_file;
 pub mod reading;
 pub mod rewriter;
 pub mod romaji;
@@ -24,7 +25,7 @@ pub mod user_dict;
 pub mod viterbi;
 
 pub use candidate::{Candidate, CandidateSource};
-pub use engine::{Conversion, Engine, EngineConfig, EngineError, Segment};
+pub use engine::{AttachedHistory, Conversion, Engine, EngineConfig, EngineError, Segment};
 pub use ime_dict::Dictionary;
 pub use romaji::{Composer, romaji_to_hiragana};
 pub use settings::{

@@ -281,6 +281,24 @@ fn enter_in_conversion_commits_and_learns() {
 }
 
 #[test]
+fn a_secret_split_over_segments_is_not_learned() {
+    // Neither "12" nor "34" looks secret alone; the commit "1234" does.
+    let mut converter = fake();
+    converter.table.insert(
+        "きしゃにのる".to_string(),
+        conv("きしゃにのる", &[("きしゃに", &["12"]), ("のる", &["34"])]),
+    );
+    let mut s = Session::new(converter);
+    type_str(&mut s, "kishaninoru");
+    s.handle(Key::Space);
+    let resp = s.handle(Key::Enter);
+    assert_eq!(resp.commit, Some("1234".to_string()));
+    assert!(s.converter.learned.borrow().is_empty());
+    assert!(s.converter.learned_bigrams.borrow().is_empty());
+    assert!(s.converter.boundary_edits.borrow().is_empty());
+}
+
+#[test]
 fn unknown_reading_falls_back_to_hiragana() {
     let mut c = Composer::new();
     for ch in "zzz".chars() {

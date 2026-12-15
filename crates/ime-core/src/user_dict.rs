@@ -20,6 +20,10 @@ pub const MAX_USER_DICT_ENTRIES: usize = 10_000;
 pub const MAX_READING_CHARS: usize = 64;
 /// Maximum surface length in characters.
 pub const MAX_WORD_CHARS: usize = 256;
+
+/// Largest user dictionary file that is read: room for [`MAX_USER_DICT_ENTRIES`]
+/// entries of the longest allowed reading and word, several times over.
+const MAX_USER_DICT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Cost assigned to the first user dictionary entry of a reading.
 pub const USER_DICT_COST: i32 = 500;
 
@@ -117,7 +121,7 @@ impl UserDictionary {
     /// errors and invalid JSON yield the default dictionary with a warning that
     /// never includes the file contents.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
-        match std::fs::read(path) {
+        match crate::private_file::read_private_file(path, MAX_USER_DICT_FILE_BYTES) {
             Ok(bytes) => match Self::from_json_slice(&bytes) {
                 Ok((dictionary, warning)) => (dictionary, warning),
                 Err(e) => (
