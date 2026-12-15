@@ -195,7 +195,12 @@ fn attach_encrypted_history(engine: Arc<Engine>, path: PathBuf) {
     }
 }
 
-/// Writes the learned history a couple of seconds after a commit, on a
+/// How long after a commit the history is written. Every save encrypts and
+/// rewrites the whole file and flushes it to the disk, so commits are batched:
+/// a long delay costs at most this much learning if the process is killed.
+const HISTORY_SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Writes the learned history `HISTORY_SAVE_DELAY` after a commit, on a
 /// background thread; commits in the meantime share the one write.
 pub(crate) fn save_history_soon() {
     static PENDING: AtomicBool = AtomicBool::new(false);
@@ -209,7 +214,7 @@ pub(crate) fn save_history_soon() {
     let spawned = std::thread::Builder::new()
         .name("save-history".into())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(HISTORY_SAVE_DELAY);
             PENDING.store(false, Ordering::Release);
             if let Err(e) = engine.save_history() {
                 log_line(&format!("could not save the history ({e})"));
