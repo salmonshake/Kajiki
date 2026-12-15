@@ -10,5 +10,5 @@ description = "Kajiki dictionary compiler (Mozc OSS data and extra sources to ka
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-ime-dict = { version = "0.2.0", path = "../ime-dict", features = ["source-parsers"] }
+ime-dict = { version = "0.2.1", path = "../ime-dict", features = ["source-parsers"] }
 rayon = "1.12"
