@@ -688,7 +688,11 @@ mod tests {
         let defaults = serde_json::to_value(Settings::default()).expect("defaults serialize");
         for (key, value) in fixture.as_object().expect("fixture is an object") {
             if key != "version" {
-                assert_ne!(defaults.get(key), Some(value), "{key} must not be the default");
+                assert_ne!(
+                    defaults.get(key),
+                    Some(value),
+                    "{key} must not be the default"
+                );
             }
         }
     }
