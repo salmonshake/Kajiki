@@ -364,6 +364,34 @@ do {
     expect(SettingsCore.loadUserDictionary(from: dir).error == .readFailed, "a FIFO user dictionary is a read failure")
 }
 
+// Shared schema fixture: the input method (Rust, crates/ime-core/src/settings.rs)
+// defines the settings a second time. Both sides read
+// data/test/settings/all-fields.json and must write it back unchanged, so a
+// field added on one side only fails a check: here when the input method
+// knows a field the settings app does not, in ime-core's tests the other way round.
+do {
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()  // SettingsCoreCheck
+        .deletingLastPathComponent()  // Sources
+        .deletingLastPathComponent()  // settings-app
+        .deletingLastPathComponent()  // repository root
+        .appendingPathComponent("data/test/settings/all-fields.json")
+    guard let data = try? Data(contentsOf: fixtureURL) else {
+        fputs("FAIL: shared settings fixture not found at \(fixtureURL.path)\n", stderr)
+        exit(1)
+    }
+    let doc = SettingsCore.decodeDocument(from: data)
+    expect(
+        doc.unknownFields.isEmpty,
+        "the shared fixture has fields the settings app does not know: \(doc.unknownFields.keys.sorted())"
+    )
+    let written = try! SettingsCore.encodeDocument(SettingsDocument(settings: doc.settings))
+    let expected = try! JSONSerialization.jsonObject(with: data) as! NSDictionary
+    let actual = try! JSONSerialization.jsonObject(with: written) as! NSDictionary
+    expect(actual == expected, "the settings app writes the shared fixture back unchanged")
+    expect(doc.settings != Settings(), "the shared fixture is not the defaults")
+}
+
 // Without Info.plist keys the everyday build's folder and notification are used.
 do {
     expect(SettingsCore.dataName == "Kajiki", "default data folder name")
@@ -375,4 +403,4 @@ do {
     expect(SettingsCore.defaultDirectoryURL().lastPathComponent == "Kajiki", "default directory")
 }
 
-print("SettingsCoreCheck: all 16 check groups passed")
+print("SettingsCoreCheck: all 17 check groups passed")

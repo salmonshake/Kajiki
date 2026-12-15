@@ -1,0 +1,24 @@
+{
+  "candidate_font_size": "large",
+  "candidate_layout": "grid",
+  "emoji_candidates_enabled": false,
+  "fullwidth_digits": false,
+  "input_modes": {
+    "fullwidth_roman": false,
+    "halfwidth_katakana": false,
+    "katakana": false
+  },
+  "learning_enabled": false,
+  "next_word_prediction_enabled": false,
+  "prediction_count": 7,
+  "prediction_enabled": false,
+  "prediction_min_chars": 2,
+  "punctuation": "comma_period",
+  "reset_history_seq": 3,
+  "slash_key": "slash",
+  "space_halfwidth": false,
+  "typo_correction_enabled": false,
+  "ui_language": "en",
+  "version": 1,
+  "yen_key": "backslash"
+}
