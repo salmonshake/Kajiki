@@ -9,13 +9,7 @@ use rayon::prelude::*;
 use regex::Regex;
 
 use crate::error::{DictError, Result};
-
-/// Prefix/suffix penalty for every POS id.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PenaltyTable {
-    pub prefix: Vec<u16>, // indexed by lid
-    pub suffix: Vec<u16>, // indexed by rid
-}
+pub use crate::tables::PenaltyTable;
 
 fn compile_pattern(feature: &str, line: usize) -> Result<Regex> {
     let mut pattern = format!("^{}", feature.replace('*', "[^,]+"));

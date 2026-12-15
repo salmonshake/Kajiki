@@ -37,14 +37,13 @@ use crate::bits::{
     BitReader, BitVecMeta, BitWriter, EliasFanoMeta, HuffDecoder, HuffEncoder,
     encode_bitvec_stride, encode_elias_fano_stride, read_u16, read_u32, read_u64,
 };
-use crate::boundary::PenaltyTable;
 use crate::connection::{self, ConnectionView};
 use crate::error::{DictError, Result};
 use crate::keys::{self, Kana2Cache, KeysTrie};
 use crate::mozc::{ConnectionMatrix, RawEntry};
 use crate::pos::PosClass;
-use crate::segmenter::BoundaryTable;
 use crate::strings::{self, StringPool};
+use crate::tables::{BoundaryTable, PenaltyTable};
 
 pub const MAGIC: [u8; 8] = *b"RMZCDIC\0";
 pub const VERSION: u32 = 5;

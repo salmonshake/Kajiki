@@ -212,6 +212,7 @@ name = "ime-dict"
 version = "0.2.0"
 dependencies = [
  "fst",
+ "ime-dict",
  "memmap2",
  "rayon",
  "regex",
