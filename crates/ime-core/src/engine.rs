@@ -18,10 +18,10 @@ use crate::connector;
 use crate::connector::{Connector, PARTICLE_OMISSION_BONUS};
 use crate::history::{
     HistoryCipher, MAX_BOUNDARY_KEY_CHARS, MIN_SUBSTRING_BOUNDARY_CHARS, UserHistory,
-    encrypt_snapshot, is_sensitive_text, load_for_engine, remove_history_leftovers,
 };
 use crate::kana;
 use crate::lattice::{FastLattice, FastNode, LatticeOptions, NodeSurfCache};
+use crate::learning::{AttachedHistory, Learning};
 use crate::lex_search::{
     LexSearchScratch, PRUNE_MARGIN, SegmentLexContext, extract_segment_contexts,
     segment_lex_bonus_cached,
@@ -396,58 +396,14 @@ fn push_prediction(
     true
 }
 
-/// What [`Engine::attach_history`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttachedHistory {
-    /// What happened loading the file, for the log (never history text).
-    pub note: Option<String>,
-    /// How many items learned before the history was attached were discarded.
-    pub discarded: usize,
-}
-
-/// Where the history is saved, and whether it may be.
-#[derive(Debug)]
-struct HistoryStore {
-    path: Option<PathBuf>,
-    cipher: Option<Arc<dyn HistoryCipher>>,
-    /// False when the file exists but could not be read for a reason other
-    /// than corruption (no key, permissions): writing would destroy it.
-    persist: bool,
-}
-
-impl HistoryStore {
-    fn writable_path(&self) -> Option<&Path> {
-        self.path.as_deref().filter(|_| self.persist)
-    }
-
-    /// Finishes `body` (checksum, then encryption if there is a cipher) and
-    /// writes it. Call with the store locked and the history lock released.
-    fn write(&self, body: Vec<u8>) -> std::io::Result<()> {
-        let Some(path) = self.writable_path() else {
-            return Ok(());
-        };
-        let snapshot = UserHistory::finish_snapshot(body);
-        let snapshot = match &self.cipher {
-            Some(cipher) => encrypt_snapshot(&snapshot, cipher.as_ref())?,
-            None => snapshot,
-        };
-        UserHistory::write_snapshot(path, &snapshot)
-    }
-}
-
 /// Thread-safe conversion engine. Conversions take a read lock on the history;
 /// learning takes a short write lock.
 pub struct Engine {
     engine_id: u64,
     dict: Arc<Dictionary>,
     lattice_opts: LatticeOptions,
-    history: RwLock<UserHistory>,
-    /// Where and how the history is saved. The lock also serializes snapshot
-    /// writes (and reset writes) without holding the history lock during file
-    /// I/O. Always taken before `history`.
-    save_lock: std::sync::Mutex<HistoryStore>,
-    /// What went wrong loading the history, if anything (the engine still starts).
-    history_warning: Option<String>,
+    /// The learned history and its file (`learning` module).
+    learning: Learning,
     /// Validated user dictionary entries used by conversion and prediction.
     user_dict: RwLock<Arc<ResolvedUserDict>>,
     /// Fast path: no user dictionary means no lock and no copy during conversion.
@@ -481,13 +437,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(dict: Dictionary, config: EngineConfig) -> std::io::Result<Self> {
-        let (history, history_warning, persist_history) = match &config.history_path {
-            Some(path) => {
-                let outcome = load_for_engine(path, config.history_cipher.as_deref());
-                (outcome.history, outcome.note, outcome.persist)
-            }
-            None => (UserHistory::default(), None, true),
-        };
+        // Never fails: an unreadable history gives an empty one and a warning.
+        let learning = Learning::open(
+            config.history_path.as_deref(),
+            config.history_cipher.clone(),
+        );
 
         let pos_count = dict.pos_count();
         let mut unknown_sahen: Option<u16> = None;
@@ -587,13 +541,7 @@ impl Engine {
             lex_tags,
             dict: Arc::new(dict),
             lattice_opts,
-            history: RwLock::new(history),
-            save_lock: std::sync::Mutex::new(HistoryStore {
-                path: config.history_path.clone(),
-                cipher: config.history_cipher.clone(),
-                persist: persist_history,
-            }),
-            history_warning,
+            learning,
             user_dict: RwLock::new(Arc::new(user_dict)),
             has_user_dict,
             user_dict_warning,
@@ -658,7 +606,7 @@ impl Engine {
     }
 
     pub(crate) fn history_read(&self) -> std::sync::RwLockReadGuard<'_, UserHistory> {
-        self.history.read().unwrap_or_else(PoisonError::into_inner)
+        self.learning.read()
     }
 
     /// Runs only Pass 1 of the conversion search for `reading` and returns the
@@ -859,7 +807,7 @@ impl Engine {
         scratch: &mut ConvertScratch,
     ) -> Option<Candidate> {
         let fullwidth_digits = self.fullwidth_digits();
-        let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+        let history = self.learning.read();
         let user_dict = self.active_user_dict();
         scratch.kana2_cache.prepare(self.engine_id);
         scratch.lattice.build_with_user_dict(
@@ -1162,7 +1110,7 @@ impl Engine {
 
     fn convert_sequential(&self, reading: &str, scratch: &mut ConvertScratch) -> Conversion {
         let fullwidth_digits = self.fullwidth_digits();
-        let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+        let history = self.learning.read();
         let user_dict = self.active_user_dict();
         scratch.kana2_cache.prepare(self.engine_id);
         scratch.lattice.build_with_user_dict(
@@ -1523,7 +1471,7 @@ impl Engine {
 
     fn convert_parallel(&self, reading: &str) -> Conversion {
         let fullwidth_digits = self.fullwidth_digits();
-        let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+        let history = self.learning.read();
         let user_dict = self.active_user_dict();
         let lattice = if user_dict.is_some() {
             FastLattice::build_parallel_with_user_dict(
@@ -1867,7 +1815,7 @@ impl Engine {
         let mut results: Vec<Candidate> = Vec::new();
         let mut history_seen: FxHashSet<String> = FxHashSet::default();
         {
-            let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+            let history = self.learning.read();
             for (reading, surface, _) in history.starting_with_top(prefix, limit) {
                 if results.len() >= limit {
                     break;
@@ -1947,11 +1895,7 @@ impl Engine {
     /// Records the bigram `prev_surface -> next_surface` in the user history.
     /// Text that looks secret (`is_sensitive_text`) is not learned.
     pub fn learn_next_word(&self, prev_surface: &str, next_surface: &str) {
-        if is_sensitive_text(prev_surface) || is_sensitive_text(next_surface) {
-            return;
-        }
-        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
-        history.record_bigram(prev_surface, next_surface);
+        self.learning.learn_next_word(prev_surface, next_surface);
     }
 
     /// Predicts the words following `prev_surface`, best first, at most `limit`.
@@ -1968,7 +1912,7 @@ impl Engine {
         // Priority 1: user bigram history. The lock is released before touching
         // the dictionary.
         {
-            let history = self.history.read().unwrap_or_else(PoisonError::into_inner);
+            let history = self.learning.read();
             for (surface, _) in history.next_words(prev_surface) {
                 if results.len() >= limit {
                     break;
@@ -2075,16 +2019,12 @@ impl Engine {
     /// A problem met while loading the user history (the engine started with an
     /// empty one), for the caller to log.
     pub fn history_warning(&self) -> Option<&str> {
-        self.history_warning.as_deref()
+        self.learning.warning()
     }
 
     /// Whether saves reach the history file.
     pub fn history_persisted(&self) -> bool {
-        let store = self
-            .save_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        store.path.is_some() && store.persist
+        self.learning.persisted()
     }
 
     /// Starts saving to `path` (encrypted with `cipher`) after the engine was
@@ -2099,26 +2039,7 @@ impl Engine {
         path: PathBuf,
         cipher: Option<Arc<dyn HistoryCipher>>,
     ) -> AttachedHistory {
-        let mut store = self
-            .save_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let outcome = load_for_engine(&path, cipher.as_deref());
-        let interim = std::mem::replace(
-            &mut *self.history.write().unwrap_or_else(PoisonError::into_inner),
-            outcome.history,
-        );
-        let discarded = interim.total_len();
-        drop(interim);
-        *store = HistoryStore {
-            path: Some(path),
-            cipher,
-            persist: outcome.persist,
-        };
-        AttachedHistory {
-            note: outcome.note,
-            discarded,
-        }
+        self.learning.attach(path, cipher)
     }
 
     /// A problem met while loading the user dictionary (the engine started with
@@ -2177,57 +2098,25 @@ impl Engine {
     /// persists the result, removing the backups and temp file beside it.
     /// Replaying an old `seq` keeps what was learned since.
     pub fn apply_history_reset(&self, seq: u64) -> std::io::Result<bool> {
-        let store = self
-            .save_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let body = {
-            let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
-            if !history.reset_if_newer(seq) {
-                return Ok(false);
-            }
-            store
-                .writable_path()
-                .map(|_| history.encode_snapshot_body())
-        };
-        // Clearing the history also clears what it left beside the file
-        // (backups of unreadable histories, a stale temp file): those hold
-        // what the user typed, too.
-        if let Some(path) = store.path.as_deref() {
-            remove_history_leftovers(path);
-        }
-        if let Some(body) = body {
-            store.write(body)?;
-        }
-        Ok(true)
+        self.learning.apply_reset(seq)
     }
 
     /// Records a committed candidate (sentence or segment) and its words.
     /// Text that looks secret (`is_sensitive_text`) is not learned.
     pub fn learn(&self, candidate: &Candidate) {
-        if is_sensitive_text(&candidate.surface) || is_sensitive_text(&candidate.reading) {
-            return;
-        }
-        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
-        history.record_candidate(candidate);
+        self.learning.learn(candidate);
     }
 
     /// Records a user segment-boundary edit (`initial_lengths` -> `final_lengths`,
     /// both in chars summing to `reading.chars().count()`).
     /// Number of learned segment-boundary entries (diagnostics).
     pub fn boundary_count(&self) -> usize {
-        self.history
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .boundary_len()
+        self.learning.read().boundary_len()
     }
 
     /// Number of words with learned next words (diagnostics).
     pub fn bigram_key_count(&self) -> usize {
-        self.history
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bigram_key_len()
+        self.learning.read().bigram_key_len()
     }
 
     /// Text that looks secret (`is_sensitive_text`) is not learned.
@@ -2237,33 +2126,14 @@ impl Engine {
         initial_lengths: &[usize],
         final_lengths: &[usize],
     ) {
-        if is_sensitive_text(reading) {
-            return;
-        }
-        let mut history = self.history.write().unwrap_or_else(PoisonError::into_inner);
-        history.record_boundary_edit(reading, initial_lengths, final_lengths);
+        self.learning
+            .learn_boundaries(reading, initial_lengths, final_lengths);
     }
 
     /// Writes a snapshot of the history to its file, if there is one to write.
-    ///
-    /// The history read lock is held only while the snapshot is encoded (well
-    /// under a millisecond for a full history); the file write and fsync happen
-    /// after it is released, so a concurrent `learn` does not wait for disk I/O.
-    /// `save_lock` keeps concurrent saves and resets in order.
+    /// The write happens off the history lock (see the `learning` module).
     pub fn save_history(&self) -> std::io::Result<()> {
-        let store = self
-            .save_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if store.writable_path().is_none() {
-            return Ok(());
-        }
-        let body = self
-            .history
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .encode_snapshot_body();
-        store.write(body)
+        self.learning.save()
     }
 
     /// Initializes the calling thread's conversion scratch buffers and the
@@ -3865,7 +3735,7 @@ mod tests {
         let untouched = engine();
         // An edit with identical initial and final lengths records nothing.
         untouched.learn_boundaries(reading, &[4, 2, 5], &[4, 2, 5]);
-        assert_eq!(untouched.history.read().unwrap().boundary_len(), 0);
+        assert_eq!(untouched.learning.read().boundary_len(), 0);
         assert_eq!(untouched.convert(reading), plain.convert(reading));
     }
 
@@ -3921,10 +3791,10 @@ mod tests {
             0,
             CandidateSource::Conversion,
         ));
-        assert_eq!(e.history.read().unwrap().len(), 1);
+        assert_eq!(e.learning.read().len(), 1);
 
         assert!(e.apply_history_reset(1).expect("reset"));
-        assert!(e.history.read().unwrap().is_empty());
+        assert!(e.learning.read().is_empty());
         assert!(UserHistory::load(&path).expect("load").is_empty());
 
         e.learn(&Candidate::new(
@@ -3934,27 +3804,20 @@ mod tests {
             CandidateSource::Conversion,
         ));
         e.save_history().expect("save");
-        assert_eq!(e.history.read().unwrap().len(), 1);
+        assert_eq!(e.learning.read().len(), 1);
         // Replaying the same reset must not discard what was learned since.
         assert!(!e.apply_history_reset(1).expect("reset"));
-        assert_eq!(e.history.read().unwrap().len(), 1);
+        assert_eq!(e.learning.read().len(), 1);
 
         // Restart: the old reset is already recorded in the file.
         let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
         assert!(!reloaded.apply_history_reset(1).expect("reset"));
-        assert_eq!(reloaded.history.read().unwrap().len(), 1);
-        assert!(
-            reloaded
-                .history
-                .read()
-                .unwrap()
-                .get("きょう", "京")
-                .is_some()
-        );
+        assert_eq!(reloaded.learning.read().len(), 1);
+        assert!(reloaded.learning.read().get("きょう", "京").is_some());
 
         // A reset requested while the engine was not running clears the rest.
         assert!(reloaded.apply_history_reset(2).expect("reset"));
-        assert!(reloaded.history.read().unwrap().is_empty());
+        assert!(reloaded.learning.read().is_empty());
         assert!(UserHistory::load(&path).expect("load").is_empty());
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
@@ -4002,9 +3865,8 @@ mod tests {
             CandidateSource::Conversion,
         ));
         assert!(
-            e.history
+            e.learning
                 .read()
-                .unwrap()
                 .get("せんにひゃくさんじゅうよん", "1234")
                 .is_none()
         );
@@ -4015,7 +3877,7 @@ mod tests {
             0,
             CandidateSource::Conversion,
         ));
-        assert!(e.history.read().unwrap().get("きょう", "京").is_some());
+        assert!(e.learning.read().get("きょう", "京").is_some());
 
         e.learn_next_word("今日", "1234");
         assert_eq!(e.bigram_key_count(), 0);
@@ -4102,14 +3964,7 @@ mod tests {
         );
 
         let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
-        assert!(
-            reloaded
-                .history
-                .read()
-                .unwrap()
-                .get("きょう", "今日")
-                .is_some()
-        );
+        assert!(reloaded.learning.read().get("きょう", "今日").is_some());
         assert!(reloaded.history_persisted());
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
@@ -4159,7 +4014,7 @@ mod tests {
                 ..EngineConfig::default()
             };
             let engine = Engine::new(subset_dictionary(), config).expect("engine");
-            assert!(engine.history.read().unwrap().is_empty(), "{name}");
+            assert!(engine.learning.read().is_empty(), "{name}");
             assert!(engine.history_persisted(), "{name}");
             assert_eq!(corrupt_backups(&dir), 1, "{name}: moved aside");
             assert!(!path.exists(), "{name}");
@@ -4229,7 +4084,7 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = Engine::new(subset_dictionary(), config).expect("engine starts without key");
-        assert!(engine.history.read().unwrap().is_empty());
+        assert!(engine.learning.read().is_empty());
         assert!(!engine.history_persisted());
         engine.save_history().expect("save is a no-op");
         assert_eq!(std::fs::read(&path).expect("snapshot"), before);
@@ -4262,7 +4117,7 @@ mod tests {
         std::fs::write(&path, &bytes).expect("tamper");
 
         let reloaded = Engine::new(subset_dictionary(), config).expect("engine");
-        assert!(reloaded.history.read().unwrap().is_empty());
+        assert!(reloaded.learning.read().is_empty());
         assert!(reloaded.history_persisted());
         let corrupt = std::fs::read_dir(&dir)
             .expect("directory")
@@ -4314,7 +4169,7 @@ mod tests {
         assert_eq!(attached.discarded, 1, "the interim learning is discarded");
         assert!(engine.history_persisted());
         {
-            let history = engine.history.read().unwrap();
+            let history = engine.learning.read();
             assert!(
                 history.get("きょう", "今日").is_some(),
                 "the file's history is loaded"
@@ -5575,7 +5430,7 @@ mod tests {
             return Vec::new();
         }
         let mut results: Vec<Candidate> = {
-            let history = e.history.read().unwrap_or_else(PoisonError::into_inner);
+            let history = e.learning.read();
             history
                 .starting_with(prefix)
                 .into_iter()
@@ -5789,23 +5644,16 @@ mod tests {
 
         // The learn raced with the snapshot; it stays in memory and the next
         // save persists it without losing the 5,000 pre-existing entries.
-        assert!(
-            engine
-                .history
-                .read()
-                .unwrap()
-                .get("がくしゅう", "学習")
-                .is_some()
-        );
+        assert!(engine.learning.read().get("がくしゅう", "学習").is_some());
         engine.save_history().expect("second save");
         assert_eq!(
             UserHistory::load(&path).expect("load"),
-            *engine.history.read().unwrap()
+            *engine.learning.read()
         );
         drop(engine);
 
         let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
-        let history = reloaded.history.read().unwrap();
+        let history = reloaded.learning.read();
         assert_eq!(history.len(), 5_001);
         assert!(history.get("がくしゅう", "学習").is_some());
         let last = index(4_999);
@@ -5854,7 +5702,7 @@ mod tests {
         assert!(second.len() > first.len(), "the snapshot grew by one entry");
         assert_eq!(
             UserHistory::load(&path).expect("load"),
-            *engine.history.read().unwrap()
+            *engine.learning.read()
         );
 
         let mut wal = path.as_os_str().to_owned();
@@ -5863,7 +5711,7 @@ mod tests {
         drop(engine);
 
         let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
-        let history = reloaded.history.read().unwrap();
+        let history = reloaded.learning.read();
         assert_eq!(history.len(), 51);
         assert!(history.get("ついか", "追加").is_some());
         assert!(history.get("ご49", "語49").is_some());
@@ -5895,11 +5743,11 @@ mod tests {
         engine.save_history().expect("save");
 
         assert!(engine.apply_history_reset(7).expect("reset"));
-        assert!(engine.history.read().unwrap().is_empty());
+        assert!(engine.learning.read().is_empty());
         drop(engine);
 
         let reloaded = Engine::new(subset_dictionary(), config).expect("reload");
-        let history = reloaded.history.read().unwrap();
+        let history = reloaded.learning.read();
         assert!(history.is_empty());
         assert_eq!(history.reset_seq(), 7);
         drop(history);

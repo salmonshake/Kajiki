@@ -415,3 +415,16 @@ Mozc に追いつく・超えるための候補（効果が大きそうな順）
 - **CI**: アクションをコミットで固定、ツールチェーンは runner の rustup で `rust-toolchain.toml` の版を入れる、`cargo audit` のジョブを追加。
 - 見送り: サンドボックス化（アドホック署名では設定アプリとのファイル共有が難しい）。
 
+## 13. 構造の整理（2026-12-15）
+
+- **辞書クレートの切り分け**: Mozc の材料を正規表現で読む部分（`boundary`・`segmenter`・`mozc_extra`）は辞書を作るときにしか使わないので、
+  ime-dict の `source-parsers` フィーチャーの下に置いた（ime-dictc とテストが有効にする）。辞書に入る表の型（`PenaltyTable`・`BoundaryTable`）は
+  `ime_dict::tables` に移した。IME 本体（`cargo build -p ime-bridge`）の依存から regex・regex-automata・regex-syntax・aho-corasick が外れる。
+  作り直した辞書はバイト単位で同じ。
+- **設定の共通見本**: 設定の項目は Rust（ime-core）と Swift（設定アプリ）に 2 回定義されている。`data/test/settings/all-fields.json` を両方が読み、
+  書き戻して同じになることを確かめる（ime-core のテストと SettingsCoreCheck）。片方だけに項目を足すと、どちらかが失敗する。
+- **学習の保存を Engine から分けた**: 学習履歴（メモリ上の本体と読み書きのロック）、保存先・暗号・保存してよいかの状態、読み込み・付け替え・リセット・保存は
+  `ime_core::learning::Learning` が持つ。`Engine` は変換と、学習履歴を読むところだけを持ち、公開メソッドは `Learning` に渡すだけ。
+  ロックの順序（保存の状態 → 学習履歴。ファイルの読み書きは学習履歴のロックを放してから）は `learning.rs` の中で閉じている。
+  変換結果は 4 つの評価セットで変更前と同じ。
+

@@ -22,6 +22,15 @@ Security review (2026-12-15):
 - CI: actions pinned to commits, the toolchain installed with the runner's
   rustup, and a `cargo audit` job.
 
+Structure (no change in behaviour; conversions and the built dictionary are
+identical):
+
+- The input method is built without the regex crates: the parsers of Mozc's
+  source files that need them are behind ime-dict's `source-parsers` feature.
+- The settings schema, defined in both Rust and Swift, is tested against one
+  shared fixture.
+- History storage and learning moved out of `Engine` into their own type.
+
 ## 0.2.0 — 2026-12-14
 
 - **Renamed from ReMozc to Kajiki** (the sailfish). Bundle ids are now

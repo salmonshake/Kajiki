@@ -665,4 +665,35 @@ mod tests {
         assert_eq!(settings.punctuation, Punctuation::CommaKuten);
         assert_eq!(settings.prediction_count, MAX_PREDICTION_COUNT);
     }
+
+    /// The settings app (Swift, settings-app/) defines this schema a second
+    /// time. Both sides read data/test/settings/all-fields.json and must write
+    /// it back unchanged, so a field added on one side only fails a test:
+    /// here when the app knows a field this crate does not, in
+    /// SettingsCoreCheck the other way round.
+    #[test]
+    fn shared_fixture_matches_this_schema() {
+        let bytes = include_bytes!("../../../data/test/settings/all-fields.json");
+        let fixture: serde_json::Value = serde_json::from_slice(bytes).expect("fixture is JSON");
+        let (settings, ignored) = Settings::from_json_slice_lenient(bytes).expect("fixture parses");
+        assert_eq!(ignored, 0, "every field of the fixture is usable");
+        let written = serde_json::to_value(settings).expect("settings serialize");
+        assert_eq!(
+            written, fixture,
+            "the fixture and this schema must list the same fields; update both \
+             data/test/settings/all-fields.json and the settings app"
+        );
+        // Every value differs from the default (the version aside), so a field
+        // that is silently dropped while reading shows up above.
+        let defaults = serde_json::to_value(Settings::default()).expect("defaults serialize");
+        for (key, value) in fixture.as_object().expect("fixture is an object") {
+            if key != "version" {
+                assert_ne!(
+                    defaults.get(key),
+                    Some(value),
+                    "{key} must not be the default"
+                );
+            }
+        }
+    }
 }
