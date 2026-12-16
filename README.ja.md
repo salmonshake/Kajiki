@@ -122,6 +122,7 @@ scripts/install.sh --system
 
 ```sh
 cargo test --workspace     # data/test の小さな辞書を使う
+swift test --package-path settings-app   # 設定アプリ（Xcode が要る）
 cargo run --release -p ime-core --example convert -- data/mozc/kajiki.dic kyouhaiitenkidesu
 cargo run --release -p ime-core --example evaluate -- data/mozc/kajiki.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv
