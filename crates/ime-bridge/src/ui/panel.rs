@@ -2,28 +2,46 @@
 //! process, with a vibrancy background and a view that draws the candidate
 //! list, the prediction list or the input-mode HUD with AppKit text drawing.
 //! Colors are system colors, so light/dark mode and the accent color follow
-//! the system by themselves.
+//! the system; the view redraws when they change.
+//!
+//! The view draws on the CPU into one bitmap that becomes its layer's
+//! contents (`updateLayer`), not in `drawRect:`: Core Animation draws a
+//! `drawRect:` view on the GPU, which kept about 70 MB of graphics memory
+//! while the panel was in use (docs/design.md §14).
 
 use std::cell::{Cell, RefCell};
 
+use block2::StackBlock;
 use ime_core::{CandidateFontSize, CandidateLayout};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing as _, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSBezierPath, NSColor, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSLineBreakMode, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
-    NSPopUpMenuWindowLevel, NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAppearanceCustomization as _, NSAttributedStringNSStringDrawing as _,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode,
+    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPopUpMenuWindowLevel,
+    NSScreen, NSSystemColorsDidChangeNotification, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetColorSpace, CGColorSpace,
+    CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSObjectNSDelayedPerforming as _,
-    NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSNotificationCenter,
+    NSObjectNSDelayedPerforming as _, NSPoint, NSRect, NSSize, NSString,
 };
 
+use super::backing::{BackingSlot, BackingSpec};
 use super::layout::{self, Item, Locale, Rect};
+
+/// The panel bitmap's pixel format: 8 bits per channel, premultiplied BGRA
+/// (32-bit little-endian, alpha first), the native format for Core Animation.
+const BITMAP_INFO: u32 =
+    CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
 
 /// How long the input-mode HUD stays up (seconds).
 const HUD_SECONDS: f64 = 1.0;
@@ -105,8 +123,20 @@ impl PageLayoutKey {
 }
 
 type TextAttributes = Retained<NSDictionary<NSAttributedStringKey, AnyObject>>;
-type PageLayout = ((f64, f64), Option<layout::GridGeometry>);
 type CachedPageLayout = (PageLayoutKey, PageLayout);
+
+#[derive(Debug, Clone, Copy)]
+struct ItemSizes {
+    text: NSSize,
+    annotation: Option<NSSize>,
+}
+
+#[derive(Debug, Clone)]
+struct PageLayout {
+    size: (f64, f64),
+    grid_geom: Option<layout::GridGeometry>,
+    item_sizes: Vec<ItemSizes>,
+}
 
 /// AppKit attributes for one text appearance, built once per font size.
 ///
@@ -116,13 +146,13 @@ struct StyleCache {
     font_size: CandidateFontSize,
     text_normal: TextAttributes,
     text_selected: TextAttributes,
-    index_normal: TextAttributes,
-    index_selected: TextAttributes,
     small_normal: TextAttributes,
     small_selected: TextAttributes,
     small_secondary: TextAttributes,
     paragraph: Retained<NSMutableParagraphStyle>,
-    numbers: [Retained<NSString>; 9],
+    number_normal: [Retained<NSAttributedString>; 9],
+    number_selected: [Retained<NSAttributedString>; 9],
+    number_sizes: [NSSize; 9],
 }
 
 impl StyleCache {
@@ -133,17 +163,24 @@ impl StyleCache {
         let text = text_font(metrics);
         let index = index_font(metrics);
         let small = small_font(metrics);
+        let index_normal = attributes(&index, &NSColor::secondaryLabelColor(), &paragraph);
+        let index_selected = attributes(
+            &index,
+            &NSColor::alternateSelectedControlTextColor(),
+            &paragraph,
+        );
+        let number_normal: [Retained<NSAttributedString>; 9] = std::array::from_fn(|i| {
+            styled_ns(&NSString::from_str(&(i + 1).to_string()), &index_normal)
+        });
+        let number_selected: [Retained<NSAttributedString>; 9] = std::array::from_fn(|i| {
+            styled_ns(&NSString::from_str(&(i + 1).to_string()), &index_selected)
+        });
+        let number_sizes: [NSSize; 9] = std::array::from_fn(|i| number_normal[i].size());
         StyleCache {
             font_size,
             text_normal: attributes(&text, &NSColor::labelColor(), &paragraph),
             text_selected: attributes(
                 &text,
-                &NSColor::alternateSelectedControlTextColor(),
-                &paragraph,
-            ),
-            index_normal: attributes(&index, &NSColor::secondaryLabelColor(), &paragraph),
-            index_selected: attributes(
-                &index,
                 &NSColor::alternateSelectedControlTextColor(),
                 &paragraph,
             ),
@@ -155,7 +192,9 @@ impl StyleCache {
             ),
             small_secondary: attributes(&small, &NSColor::secondaryLabelColor(), &paragraph),
             paragraph,
-            numbers: std::array::from_fn(|i| NSString::from_str(&(i + 1).to_string())),
+            number_normal,
+            number_selected,
+            number_sizes,
         }
     }
 }
@@ -164,6 +203,45 @@ pub struct ViewIvars {
     content: RefCell<Option<Content>>,
     grid_geom: Cell<Option<layout::GridGeometry>>,
     style_cache: RefCell<Option<StyleCache>>,
+    item_sizes: RefCell<Vec<ItemSizes>>,
+    /// The one bitmap the view draws into, reused while its pixel size holds.
+    backing: RefCell<BackingSlot<CFRetained<CGContext>>>,
+    /// sRGB (device RGB if that is unavailable), for when the window has no
+    /// color space; `None` then draws nothing.
+    fallback_color_space: Option<CFRetained<CGColorSpace>>,
+}
+
+/// Restores a CGContext's graphics state when dropped (also on a panic).
+struct GStateGuard<'a>(&'a CGContext);
+
+impl<'a> GStateGuard<'a> {
+    fn save(ctx: &'a CGContext) -> Self {
+        CGContext::save_g_state(Some(ctx));
+        GStateGuard(ctx)
+    }
+}
+
+impl Drop for GStateGuard<'_> {
+    fn drop(&mut self) {
+        CGContext::restore_g_state(Some(self.0));
+    }
+}
+
+/// Makes `gc` AppKit's current graphics context until dropped (also on a panic).
+struct GraphicsContextGuard;
+
+impl GraphicsContextGuard {
+    fn push(gc: &NSGraphicsContext) -> Self {
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(gc));
+        GraphicsContextGuard
+    }
+}
+
+impl Drop for GraphicsContextGuard {
+    fn drop(&mut self) {
+        NSGraphicsContext::restoreGraphicsState_class();
+    }
 }
 
 define_class!(
@@ -184,12 +262,53 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        /// Draw through `updateLayer` (the CPU bitmap), never `drawRect:`.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             // A panic must not unwind into AppKit (it would abort the input
             // method); the hook logs where it happened and the frame stays blank.
             let _interval = crate::signpost::interval(crate::signpost::Name::Draw);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.update_layer_inner();
+            }));
+        }
+
+        /// Light/dark mode or increased contrast changed.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            // SAFETY: an NSView callback without arguments; the superclass runs first.
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance];
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.redraw_if_shown();
+            }));
+        }
+
+        /// The window moved to a display with another backing scale.
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            // SAFETY: an NSView callback without arguments; the superclass runs first.
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeBackingProperties];
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.redraw_if_shown();
+            }));
+        }
+
+        /// The accent or another system color changed
+        /// (`NSSystemColorsDidChangeNotification`, registered in `Panel::new`).
+        #[unsafe(method(systemColorsDidChange:))]
+        fn system_colors_did_change(&self, _notification: Option<&NSNotification>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.redraw_if_shown();
+            }));
         }
 
         #[unsafe(method(mouseDown:))]
@@ -239,11 +358,17 @@ define_class!(
         /// Hides the HUD (scheduled when it is shown).
         #[unsafe(method(hideHud:))]
         fn hide_hud(&self, _sender: Option<&AnyObject>) {
-            let is_hud = matches!(self.ivars().content.borrow().as_ref(), Some(Content::Hud { .. }));
-            if is_hud && let Some(window) = self.window() {
-                window.orderOut(None);
-                *self.ivars().content.borrow_mut() = None;
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let is_hud =
+                    matches!(self.ivars().content.borrow().as_ref(), Some(Content::Hud { .. }));
+                if is_hud && let Some(window) = self.window() {
+                    window.orderOut(None);
+                    self.ivars().grid_geom.set(None);
+                    *self.ivars().content.borrow_mut() = None;
+                    self.ivars().item_sizes.borrow_mut().clear();
+                    self.release_backing();
+                }
+            }));
         }
     }
 );
@@ -254,9 +379,141 @@ impl PanelView {
             content: RefCell::new(None),
             grid_geom: Cell::new(None),
             style_cache: RefCell::new(None),
+            item_sizes: RefCell::new(Vec::new()),
+            backing: RefCell::new(BackingSlot::new()),
+            fallback_color_space: CGColorSpace::with_name(Some(
+                // SAFETY: a constant CoreGraphics exports for the process's life.
+                unsafe { kCGColorSpaceSRGB },
+            ))
+            .or_else(CGColorSpace::new_device_rgb),
         });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn redraw_if_shown(&self) {
+        if self.ivars().content.borrow().is_some() {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// Drops the bitmap and the layer's image (the panel is hidden).
+    fn release_backing(&self) {
+        self.ivars().backing.borrow_mut().clear();
+        if let Some(layer) = self.layer() {
+            // SAFETY: `contents` accepts nil, which removes the image.
+            unsafe { layer.setContents(None) };
+        }
+    }
+
+    /// The bitmap context for `spec` in `color_space`: the kept one if its
+    /// pixel size and color space match, otherwise a new one (the old one is
+    /// dropped first). The slot is not borrowed once this returns, so drawing
+    /// cannot run into it.
+    fn backing_context(
+        &self,
+        spec: BackingSpec,
+        color_space: &CGColorSpace,
+    ) -> Option<CFRetained<CGContext>> {
+        let mut slot = self.ivars().backing.borrow_mut();
+        let other_space = slot.get().is_some_and(|ctx| {
+            CGBitmapContextGetColorSpace(Some(ctx)).as_deref() != Some(color_space)
+        });
+        if other_space {
+            slot.clear();
+        }
+        slot.get_or_create(spec, |width, height| {
+            // SAFETY: a null data pointer lets CoreGraphics allocate and own the
+            // pixels; width and height are at least 1 and capped by BackingSpec;
+            // 8 bits per component with bytes_per_row 0 (CoreGraphics picks an
+            // aligned stride) and BITMAP_INFO is a supported RGB format.
+            unsafe {
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    width,
+                    height,
+                    8,
+                    0,
+                    Some(color_space),
+                    BITMAP_INFO,
+                )
+            }
+        })
+        .cloned()
+    }
+
+    /// Draws the content on the CPU into the bitmap and hands the image to the
+    /// layer. Anything that fails leaves the layer empty (a blank frame).
+    fn update_layer_inner(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        if self.ivars().content.borrow().is_none() {
+            self.release_backing();
+            return;
+        }
+        let bounds = self.bounds();
+        let scale = self.window().map_or(1.0, |w| w.backingScaleFactor());
+        let Some(spec) = BackingSpec::for_bounds(bounds.size.width, bounds.size.height, scale)
+        else {
+            self.release_backing();
+            return;
+        };
+        // Draw in the window's (the display's) color space: an image in any
+        // other one is converted pixel by pixel on every commit.
+        let window_space = self
+            .window()
+            .and_then(|w| w.colorSpace())
+            .and_then(|space| space.CGColorSpace());
+        let Some(color_space) = window_space
+            .as_deref()
+            .or(self.ivars().fallback_color_space.as_deref())
+        else {
+            return;
+        };
+        // Let go of the previous frame's image first: while the layer holds
+        // it, drawing into the shared bitmap would copy it.
+        // SAFETY: `contents` accepts nil.
+        unsafe { layer.setContents(None) };
+        let Some(ctx) = self.backing_context(spec, color_space) else {
+            return;
+        };
+        let drew = Cell::new(false);
+        let block = StackBlock::new(|| {
+            // Called through an Objective-C block: a panic must stop here.
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _gstate = GStateGuard::save(&ctx);
+                CGContext::clear_rect(
+                    Some(&ctx),
+                    CGRect::new(
+                        CGPoint::new(0.0, 0.0),
+                        CGSize::new(spec.pixel_width as f64, spec.pixel_height as f64),
+                    ),
+                );
+                // Points, top-left origin (the view is flipped), as drawRect: had.
+                CGContext::translate_ctm(Some(&ctx), 0.0, spec.pixel_height as f64);
+                CGContext::scale_ctm(Some(&ctx), spec.scale_x, -spec.scale_y);
+                if bounds.origin.x != 0.0 || bounds.origin.y != 0.0 {
+                    CGContext::translate_ctm(Some(&ctx), -bounds.origin.x, -bounds.origin.y);
+                }
+                let gc = NSGraphicsContext::graphicsContextWithCGContext_flipped(&ctx, true);
+                let _current = GraphicsContextGuard::push(&gc);
+                self.draw();
+            }));
+            drew.set(ok.is_ok());
+        });
+        // Dynamic system colors resolve against the view's appearance.
+        self.effectiveAppearance()
+            .performAsCurrentDrawingAppearance(&block);
+        if !drew.get() {
+            return;
+        }
+        if let Some(image) = CGBitmapContextCreateImage(Some(&ctx)) {
+            let image: &CFType = &image;
+            // SAFETY: `contents` takes a CGImage, passed as an object.
+            unsafe { layer.setContents(Some(image.as_ref())) };
+            layer.setContentsScale(spec.contents_scale);
+        }
     }
 
     /// Runs `f` with the style cache for `font_size`, rebuilding it only when
@@ -279,6 +536,7 @@ impl PanelView {
         let Some(content) = content.as_ref() else {
             return;
         };
+        let item_sizes = self.ivars().item_sizes.borrow();
         match content {
             Content::Candidates {
                 items,
@@ -288,15 +546,22 @@ impl PanelView {
                 layout: candidate_layout,
             } => {
                 let metrics = layout::Metrics::for_size(*font_size);
-                self.with_style_cache(*font_size, |styles| match candidate_layout {
-                    CandidateLayout::List => {
-                        draw_candidates(bounds, items, *selected, *locale, metrics, styles);
-                    }
-                    CandidateLayout::Grid => {
-                        if let Some(geom) = self.ivars().grid_geom.get() {
-                            draw_candidates_grid(
-                                bounds, items, *selected, *locale, metrics, geom, styles,
-                            );
+                self.with_style_cache(*font_size, |styles| {
+                    let env = DrawEnv {
+                        bounds,
+                        locale: *locale,
+                        metrics,
+                        styles,
+                        item_sizes: &item_sizes,
+                    };
+                    match candidate_layout {
+                        CandidateLayout::List => {
+                            draw_candidates(&env, items, *selected);
+                        }
+                        CandidateLayout::Grid => {
+                            if let Some(geom) = self.ivars().grid_geom.get() {
+                                draw_candidates_grid(&env, items, *selected, geom);
+                            }
                         }
                     }
                 });
@@ -309,7 +574,14 @@ impl PanelView {
             } => {
                 let metrics = layout::Metrics::for_size(*font_size);
                 self.with_style_cache(*font_size, |styles| {
-                    draw_prediction(bounds, items, *selected, *locale, metrics, styles);
+                    let env = DrawEnv {
+                        bounds,
+                        locale: *locale,
+                        metrics,
+                        styles,
+                        item_sizes: &item_sizes,
+                    };
+                    draw_prediction(&env, items, *selected);
                 });
             }
             Content::Hud { symbol } => {
@@ -395,19 +667,25 @@ fn styled_ns(
 /// Draws `s` vertically centered in the row band starting at `top`, from `x`,
 /// at most `width` wide.
 fn draw_in_row(s: &NSAttributedString, x: f64, top: f64, band: f64, width: f64) {
-    let size = s.size();
-    s.drawInRect(rect(
-        x,
-        top + (band - size.height) / 2.0,
-        width,
-        size.height,
-    ));
+    draw_in_row_sized(s, s.size(), x, top, band, width);
 }
 
 /// Draws `s` right-aligned to `right`, at most `max_width` wide; returns the
 /// width used.
 fn draw_right(s: &NSAttributedString, right: f64, top: f64, band: f64, max_width: f64) -> f64 {
-    let size = s.size();
+    draw_right_sized(s, s.size(), right, top, band, max_width)
+}
+
+/// Draws `s` with an already measured `size`, right-aligned to `right`, at
+/// most `max_width` wide; returns the width used.
+fn draw_right_sized(
+    s: &NSAttributedString,
+    size: NSSize,
+    right: f64,
+    top: f64,
+    band: f64,
+    max_width: f64,
+) -> f64 {
     let width = size.width.min(max_width);
     draw_in_row_sized(s, size, right - width, top, band, width);
     width
@@ -447,16 +725,21 @@ fn divider(y: f64, width: f64) {
     NSBezierPath::fillRect(rect(x, y, width - 2.0 * x, 1.0));
 }
 
-fn draw_candidates(
+struct DrawEnv<'a> {
     bounds: NSRect,
-    items: &[Item],
-    selected: usize,
     locale: Locale,
     metrics: layout::Metrics,
-    styles: &StyleCache,
-) {
+    styles: &'a StyleCache,
+    item_sizes: &'a [ItemSizes],
+}
+
+fn draw_candidates(env: &DrawEnv<'_>, items: &[Item], selected: usize) {
     use layout::{ANNOTATION_GAP, INDEX_GAP, PADDING, ROW_PADDING_X};
-    let width = bounds.size.width;
+    let width = env.bounds.size.width;
+    let locale = env.locale;
+    let metrics = env.metrics;
+    let styles = env.styles;
+    let item_sizes = env.item_sizes;
     let page = layout::page(items.len(), selected);
     for row in 0..page.len {
         let item = &items[page.first + row];
@@ -474,13 +757,14 @@ fn draw_candidates(
             (&styles.text_normal, &styles.small_secondary)
         };
         let index_right = PADDING + ROW_PADDING_X + metrics.index_width;
-        let index_attrs = if is_selected {
-            &styles.index_selected
+        let num = if is_selected {
+            &styles.number_selected[row]
         } else {
-            &styles.index_normal
+            &styles.number_normal[row]
         };
-        draw_right(
-            &styled_ns(&styles.numbers[row], index_attrs),
+        draw_right_sized(
+            num,
+            styles.number_sizes[row],
             index_right,
             top,
             metrics.row_height,
@@ -489,22 +773,33 @@ fn draw_candidates(
         let mut text_right = width - PADDING - ROW_PADDING_X;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -= draw_right(
-                &label,
-                text_right,
-                top,
-                metrics.row_height,
-                metrics.annotation_max_width,
-            ) + ANNOTATION_GAP;
+            let annotation_width = match item_sizes.get(row).and_then(|s| s.annotation) {
+                Some(size) => draw_right_sized(
+                    &label,
+                    size,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+                None => draw_right(
+                    &label,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+            };
+            text_right -= annotation_width + ANNOTATION_GAP;
         }
         let x = index_right + INDEX_GAP;
-        draw_in_row(
-            &styled_with_attrs(&item.text, text_attrs),
-            x,
-            top,
-            metrics.row_height,
-            text_right - x,
-        );
+        let text = styled_with_attrs(&item.text, text_attrs);
+        match item_sizes.get(row) {
+            Some(size) => {
+                draw_in_row_sized(&text, size.text, x, top, metrics.row_height, text_right - x)
+            }
+            None => draw_in_row(&text, x, top, metrics.row_height, text_right - x),
+        }
     }
     if layout::show_footer(items.len()) {
         let top = PADDING + page.len as f64 * metrics.row_height + PADDING / 2.0;
@@ -532,18 +827,19 @@ fn draw_candidates(
 }
 
 fn draw_candidates_grid(
-    bounds: NSRect,
+    env: &DrawEnv<'_>,
     items: &[Item],
     selected: usize,
-    locale: Locale,
-    metrics: layout::Metrics,
     geom: layout::GridGeometry,
-    styles: &StyleCache,
 ) {
     use layout::{
         ANNOTATION_GAP, GRID_CELL_PADDING_X, GRID_COL_GAP, GRID_COLS, PADDING, ROW_PADDING_X,
     };
-    let width = bounds.size.width;
+    let width = env.bounds.size.width;
+    let locale = env.locale;
+    let metrics = env.metrics;
+    let styles = env.styles;
+    let item_sizes = env.item_sizes;
     let page = layout::page_for(CandidateLayout::Grid, items.len(), selected);
     for idx in 0..page.len {
         let item = &items[page.first + idx];
@@ -561,21 +857,43 @@ fn draw_candidates_grid(
         let mut text_right = cell_x + geom.cell_width - GRID_CELL_PADDING_X;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -= draw_right(
-                &label,
-                text_right,
+            let annotation_width = match item_sizes.get(idx).and_then(|s| s.annotation) {
+                Some(size) => draw_right_sized(
+                    &label,
+                    size,
+                    text_right,
+                    cell_y,
+                    metrics.row_height,
+                    metrics.grid_annotation_max_width,
+                ),
+                None => draw_right(
+                    &label,
+                    text_right,
+                    cell_y,
+                    metrics.row_height,
+                    metrics.grid_annotation_max_width,
+                ),
+            };
+            text_right -= annotation_width + ANNOTATION_GAP / 2.0;
+        }
+        let text = styled_with_attrs(&item.text, text_attrs);
+        match item_sizes.get(idx) {
+            Some(size) => draw_in_row_sized(
+                &text,
+                size.text,
+                text_x,
                 cell_y,
                 metrics.row_height,
-                metrics.grid_annotation_max_width,
-            ) + ANNOTATION_GAP / 2.0;
+                text_right - text_x,
+            ),
+            None => draw_in_row(
+                &text,
+                text_x,
+                cell_y,
+                metrics.row_height,
+                text_right - text_x,
+            ),
         }
-        draw_in_row(
-            &styled_with_attrs(&item.text, text_attrs),
-            text_x,
-            cell_y,
-            metrics.row_height,
-            text_right - text_x,
-        );
     }
     if layout::show_footer_for(CandidateLayout::Grid, items.len()) {
         let top = PADDING + geom.rows as f64 * metrics.row_height + PADDING / 2.0;
@@ -605,16 +923,13 @@ fn draw_candidates_grid(
     }
 }
 
-fn draw_prediction(
-    bounds: NSRect,
-    items: &[Item],
-    selected: Option<usize>,
-    locale: Locale,
-    metrics: layout::Metrics,
-    styles: &StyleCache,
-) {
+fn draw_prediction(env: &DrawEnv<'_>, items: &[Item], selected: Option<usize>) {
     use layout::{ANNOTATION_GAP, HEADER_GAP, PADDING, ROW_PADDING_X};
-    let width = bounds.size.width;
+    let width = env.bounds.size.width;
+    let locale = env.locale;
+    let metrics = env.metrics;
+    let styles = env.styles;
+    let item_sizes = env.item_sizes;
     let x = PADDING + ROW_PADDING_X;
     draw_in_row(
         &styled_with_attrs(layout::prediction_title(locale), &styles.small_secondary),
@@ -651,21 +966,32 @@ fn draw_prediction(
         let mut text_right = width - x;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -= draw_right(
-                &label,
-                text_right,
-                top,
-                metrics.row_height,
-                metrics.annotation_max_width,
-            ) + ANNOTATION_GAP;
+            let annotation_width = match item_sizes.get(row).and_then(|s| s.annotation) {
+                Some(size) => draw_right_sized(
+                    &label,
+                    size,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+                None => draw_right(
+                    &label,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+            };
+            text_right -= annotation_width + ANNOTATION_GAP;
         }
-        draw_in_row(
-            &styled_with_attrs(&item.text, text_attrs),
-            x,
-            top,
-            metrics.row_height,
-            text_right - x,
-        );
+        let text = styled_with_attrs(&item.text, text_attrs);
+        match item_sizes.get(row) {
+            Some(size) => {
+                draw_in_row_sized(&text, size.text, x, top, metrics.row_height, text_right - x)
+            }
+            None => draw_in_row(&text, x, top, metrics.row_height, text_right - x),
+        }
     }
 }
 
@@ -681,56 +1007,21 @@ fn draw_hud(bounds: NSRect, symbol: &str, styles: &StyleCache) {
     ));
 }
 
-/// Width each row of `items` needs (for sizing the panel).
-fn row_widths(
-    items: &[Item],
-    locale: Locale,
-    metrics: layout::Metrics,
-    styles: &StyleCache,
-) -> Vec<f64> {
+/// Measured text and annotation sizes for each item (reused when drawing).
+fn measure_items(items: &[Item], locale: Locale, styles: &StyleCache) -> Vec<ItemSizes> {
     items
         .iter()
         .map(|item| {
-            let text = styled_with_attrs(&item.text, &styles.text_normal)
-                .size()
-                .width;
-            let annotation = item.annotation.map(|a| {
-                styled_with_attrs(a.label(locale), &styles.small_normal)
-                    .size()
-                    .width
-            });
-            metrics.row_width(text, annotation)
+            let text = styled_with_attrs(&item.text, &styles.text_normal).size();
+            let annotation = item
+                .annotation
+                .map(|a| styled_with_attrs(a.label(locale), &styles.small_normal).size());
+            ItemSizes { text, annotation }
         })
         .collect()
 }
 
-/// Width each grid page's cells need (for sizing the panel).
-fn grid_widths(
-    items: &[Item],
-    locale: Locale,
-    metrics: layout::Metrics,
-    styles: &StyleCache,
-) -> Vec<f64> {
-    items
-        .iter()
-        .map(|item| {
-            let text = styled_with_attrs(&item.text, &styles.text_normal)
-                .size()
-                .width;
-            let annotation = item.annotation.map(|a| {
-                styled_with_attrs(a.label(locale), &styles.small_normal)
-                    .size()
-                    .width
-            });
-            metrics.grid_cell_width(text, annotation)
-        })
-        .collect()
-}
-
-fn content_layout(
-    content: &Content,
-    styles: &StyleCache,
-) -> ((f64, f64), Option<layout::GridGeometry>) {
+fn content_layout(content: &Content, styles: &StyleCache) -> PageLayout {
     match content {
         Content::Candidates {
             items,
@@ -743,30 +1034,37 @@ fn content_layout(
             match candidate_layout {
                 CandidateLayout::List => {
                     let page = layout::page(items.len(), *selected);
-                    let widths = row_widths(
-                        &items[page.first..page.first + page.len],
-                        *locale,
-                        metrics,
-                        styles,
-                    );
-                    (
-                        metrics.candidate_size(&widths, layout::show_footer(items.len())),
-                        None,
-                    )
+                    let item_sizes =
+                        measure_items(&items[page.first..page.first + page.len], *locale, styles);
+                    let widths: Vec<f64> = item_sizes
+                        .iter()
+                        .map(|s| metrics.row_width(s.text.width, s.annotation.map(|a| a.width)))
+                        .collect();
+                    PageLayout {
+                        size: metrics.candidate_size(&widths, layout::show_footer(items.len())),
+                        grid_geom: None,
+                        item_sizes,
+                    }
                 }
                 CandidateLayout::Grid => {
                     let page = layout::page_for(CandidateLayout::Grid, items.len(), *selected);
-                    let widths = grid_widths(
-                        &items[page.first..page.first + page.len],
-                        *locale,
-                        metrics,
-                        styles,
-                    );
+                    let item_sizes =
+                        measure_items(&items[page.first..page.first + page.len], *locale, styles);
+                    let widths: Vec<f64> = item_sizes
+                        .iter()
+                        .map(|s| {
+                            metrics.grid_cell_width(s.text.width, s.annotation.map(|a| a.width))
+                        })
+                        .collect();
                     let geom = metrics.grid_layout(
                         &widths,
                         layout::show_footer_for(CandidateLayout::Grid, items.len()),
                     );
-                    ((geom.width, geom.height), Some(geom))
+                    PageLayout {
+                        size: (geom.width, geom.height),
+                        grid_geom: Some(geom),
+                        item_sizes,
+                    }
                 }
             }
         }
@@ -777,12 +1075,22 @@ fn content_layout(
             ..
         } => {
             let metrics = layout::Metrics::for_size(*font_size);
-            (
-                metrics.prediction_size(&row_widths(items, *locale, metrics, styles)),
-                None,
-            )
+            let item_sizes = measure_items(items, *locale, styles);
+            let widths: Vec<f64> = item_sizes
+                .iter()
+                .map(|s| metrics.row_width(s.text.width, s.annotation.map(|a| a.width)))
+                .collect();
+            PageLayout {
+                size: metrics.prediction_size(&widths),
+                grid_geom: None,
+                item_sizes,
+            }
         }
-        Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
+        Content::Hud { .. } => PageLayout {
+            size: (layout::HUD_SIZE, layout::HUD_SIZE),
+            grid_geom: None,
+            item_sizes: Vec::new(),
+        },
     }
 }
 
@@ -843,13 +1151,9 @@ impl Panel {
         background.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         background.setState(NSVisualEffectState::Active);
         background.setWantsLayer(true);
-        // SAFETY: a layer-backed view has a CALayer; these are CALayer setters.
-        unsafe {
-            let layer: *mut AnyObject = msg_send![&*background, layer];
-            if !layer.is_null() {
-                let _: () = msg_send![layer, setCornerRadius: layout::PANEL_RADIUS];
-                let _: () = msg_send![layer, setMasksToBounds: true];
-            }
+        if let Some(layer) = background.layer() {
+            layer.setCornerRadius(layout::PANEL_RADIUS);
+            layer.setMasksToBounds(true);
         }
 
         let view = PanelView::new(mtm, frame);
@@ -857,8 +1161,21 @@ impl Panel {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        // Its own layer, whose contents are the CPU-drawn bitmap.
+        view.setWantsLayer(true);
         background.addSubview(&view);
         window.setContentView(Some(&background));
+        // SAFETY: PanelView defines `systemColorsDidChange:` taking the
+        // notification; the name is an AppKit constant; `Panel`'s Drop removes
+        // the observer before the view can go away.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &view,
+                sel!(systemColorsDidChange:),
+                Some(NSSystemColorsDidChangeNotification),
+                None,
+            );
+        }
         Panel {
             mtm,
             window,
@@ -885,26 +1202,33 @@ impl Panel {
             return;
         }
         let page_key = PageLayoutKey::from_content(&content);
-        let cached_layout = {
+        let cache_hit = {
             let cached = self.last_page_layout.borrow();
-            match cached.as_ref() {
-                Some((key, layout)) if key == &page_key => Some(*layout),
-                _ => None,
-            }
+            matches!(cached.as_ref(), Some((key, _)) if key == &page_key)
         };
-        let ((width, height), grid_geom) = match cached_layout {
-            Some(layout) => layout,
-            None => {
-                let layout = match &content {
-                    Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
-                    Content::Candidates { font_size, .. }
-                    | Content::Prediction { font_size, .. } => self
-                        .view
-                        .with_style_cache(*font_size, |styles| content_layout(&content, styles)),
-                };
-                *self.last_page_layout.borrow_mut() = Some((page_key, layout));
-                layout
-            }
+        if !cache_hit {
+            let layout = match &content {
+                Content::Hud { .. } => PageLayout {
+                    size: (layout::HUD_SIZE, layout::HUD_SIZE),
+                    grid_geom: None,
+                    item_sizes: Vec::new(),
+                },
+                Content::Candidates { font_size, .. } | Content::Prediction { font_size, .. } => {
+                    self.view
+                        .with_style_cache(*font_size, |styles| content_layout(&content, styles))
+                }
+            };
+            *self.last_page_layout.borrow_mut() = Some((page_key, layout));
+        }
+        let ((width, height), grid_geom) = {
+            let cached = self.last_page_layout.borrow();
+            let (_, layout) = cached.as_ref().expect("the page layout was just filled");
+            self.view
+                .ivars()
+                .item_sizes
+                .borrow_mut()
+                .clone_from(&layout.item_sizes);
+            (layout.size, layout.grid_geom)
         };
         let visible = layout::screen_for(&screens(self.mtm), anchor).unwrap_or(anchor);
         let (x, y) = layout::place(anchor, width, height, visible);
@@ -947,9 +1271,22 @@ impl Panel {
         self.window.orderOut(None);
         self.view.ivars().grid_geom.set(None);
         *self.view.ivars().content.borrow_mut() = None;
+        self.view.ivars().item_sizes.borrow_mut().clear();
+        self.view.release_backing();
         self.visible.set(false);
         self.last_anchor.set(None);
         self.last_frame.set(None);
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // SAFETY: `self.view` was registered as an observer in `Panel::new` and
+        // is a PanelView, which defines `hideHud:`.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(&self.view);
+            NSObject_cancel_hide(&self.view);
+        }
     }
 }
 

@@ -185,13 +185,17 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "ime-bridge"
 version = "0.2.1"
 dependencies = [
+ "block2",
  "ime-core",
  "ime-session",
  "libc",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation",
  "objc2-input-method-kit",
+ "objc2-quartz-core",
 ]
 
 [[package]]
@@ -429,6 +433,7 @@ checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
 dependencies = [
  "bitflags",
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
 ]
 

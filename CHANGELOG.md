@@ -10,6 +10,12 @@
 - The settings app is tested with Swift Testing (`swift test`, needs Xcode)
   instead of a hand-rolled runner; the same 106 checks.
 - docs/design.md §14: on-device measurements of keystroke time and memory.
+- The candidate panel is drawn on the CPU into one bitmap in the window's
+  color space. Core Animation's GPU drawing kept about 70 MB of graphics
+  memory while the panel was in use; the panel demo's peak footprint goes
+  from 92–100 MB to 17–20 MB. A frame takes about 0.4 ms longer.
+- The panel typesets each string once (the sizes measured for its layout are
+  reused when drawing).
 
 ## 0.2.1 — 2026-12-15
 
