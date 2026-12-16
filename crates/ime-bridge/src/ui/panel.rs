@@ -105,8 +105,20 @@ impl PageLayoutKey {
 }
 
 type TextAttributes = Retained<NSDictionary<NSAttributedStringKey, AnyObject>>;
-type PageLayout = ((f64, f64), Option<layout::GridGeometry>);
 type CachedPageLayout = (PageLayoutKey, PageLayout);
+
+#[derive(Debug, Clone, Copy)]
+struct ItemSizes {
+    text: NSSize,
+    annotation: Option<NSSize>,
+}
+
+#[derive(Debug, Clone)]
+struct PageLayout {
+    size: (f64, f64),
+    grid_geom: Option<layout::GridGeometry>,
+    item_sizes: Vec<ItemSizes>,
+}
 
 /// AppKit attributes for one text appearance, built once per font size.
 ///
@@ -116,13 +128,13 @@ struct StyleCache {
     font_size: CandidateFontSize,
     text_normal: TextAttributes,
     text_selected: TextAttributes,
-    index_normal: TextAttributes,
-    index_selected: TextAttributes,
     small_normal: TextAttributes,
     small_selected: TextAttributes,
     small_secondary: TextAttributes,
     paragraph: Retained<NSMutableParagraphStyle>,
-    numbers: [Retained<NSString>; 9],
+    number_normal: [Retained<NSAttributedString>; 9],
+    number_selected: [Retained<NSAttributedString>; 9],
+    number_sizes: [NSSize; 9],
 }
 
 impl StyleCache {
@@ -133,17 +145,24 @@ impl StyleCache {
         let text = text_font(metrics);
         let index = index_font(metrics);
         let small = small_font(metrics);
+        let index_normal = attributes(&index, &NSColor::secondaryLabelColor(), &paragraph);
+        let index_selected = attributes(
+            &index,
+            &NSColor::alternateSelectedControlTextColor(),
+            &paragraph,
+        );
+        let number_normal: [Retained<NSAttributedString>; 9] = std::array::from_fn(|i| {
+            styled_ns(&NSString::from_str(&(i + 1).to_string()), &index_normal)
+        });
+        let number_selected: [Retained<NSAttributedString>; 9] = std::array::from_fn(|i| {
+            styled_ns(&NSString::from_str(&(i + 1).to_string()), &index_selected)
+        });
+        let number_sizes: [NSSize; 9] = std::array::from_fn(|i| number_normal[i].size());
         StyleCache {
             font_size,
             text_normal: attributes(&text, &NSColor::labelColor(), &paragraph),
             text_selected: attributes(
                 &text,
-                &NSColor::alternateSelectedControlTextColor(),
-                &paragraph,
-            ),
-            index_normal: attributes(&index, &NSColor::secondaryLabelColor(), &paragraph),
-            index_selected: attributes(
-                &index,
                 &NSColor::alternateSelectedControlTextColor(),
                 &paragraph,
             ),
@@ -155,7 +174,9 @@ impl StyleCache {
             ),
             small_secondary: attributes(&small, &NSColor::secondaryLabelColor(), &paragraph),
             paragraph,
-            numbers: std::array::from_fn(|i| NSString::from_str(&(i + 1).to_string())),
+            number_normal,
+            number_selected,
+            number_sizes,
         }
     }
 }
@@ -164,6 +185,7 @@ pub struct ViewIvars {
     content: RefCell<Option<Content>>,
     grid_geom: Cell<Option<layout::GridGeometry>>,
     style_cache: RefCell<Option<StyleCache>>,
+    item_sizes: RefCell<Vec<ItemSizes>>,
 }
 
 define_class!(
@@ -243,6 +265,7 @@ define_class!(
             if is_hud && let Some(window) = self.window() {
                 window.orderOut(None);
                 *self.ivars().content.borrow_mut() = None;
+                self.ivars().item_sizes.borrow_mut().clear();
             }
         }
     }
@@ -254,6 +277,7 @@ impl PanelView {
             content: RefCell::new(None),
             grid_geom: Cell::new(None),
             style_cache: RefCell::new(None),
+            item_sizes: RefCell::new(Vec::new()),
         });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -279,6 +303,7 @@ impl PanelView {
         let Some(content) = content.as_ref() else {
             return;
         };
+        let item_sizes = self.ivars().item_sizes.borrow();
         match content {
             Content::Candidates {
                 items,
@@ -288,15 +313,22 @@ impl PanelView {
                 layout: candidate_layout,
             } => {
                 let metrics = layout::Metrics::for_size(*font_size);
-                self.with_style_cache(*font_size, |styles| match candidate_layout {
-                    CandidateLayout::List => {
-                        draw_candidates(bounds, items, *selected, *locale, metrics, styles);
-                    }
-                    CandidateLayout::Grid => {
-                        if let Some(geom) = self.ivars().grid_geom.get() {
-                            draw_candidates_grid(
-                                bounds, items, *selected, *locale, metrics, geom, styles,
-                            );
+                self.with_style_cache(*font_size, |styles| {
+                    let env = DrawEnv {
+                        bounds,
+                        locale: *locale,
+                        metrics,
+                        styles,
+                        item_sizes: &item_sizes,
+                    };
+                    match candidate_layout {
+                        CandidateLayout::List => {
+                            draw_candidates(&env, items, *selected);
+                        }
+                        CandidateLayout::Grid => {
+                            if let Some(geom) = self.ivars().grid_geom.get() {
+                                draw_candidates_grid(&env, items, *selected, geom);
+                            }
                         }
                     }
                 });
@@ -309,7 +341,14 @@ impl PanelView {
             } => {
                 let metrics = layout::Metrics::for_size(*font_size);
                 self.with_style_cache(*font_size, |styles| {
-                    draw_prediction(bounds, items, *selected, *locale, metrics, styles);
+                    let env = DrawEnv {
+                        bounds,
+                        locale: *locale,
+                        metrics,
+                        styles,
+                        item_sizes: &item_sizes,
+                    };
+                    draw_prediction(&env, items, *selected);
                 });
             }
             Content::Hud { symbol } => {
@@ -395,19 +434,25 @@ fn styled_ns(
 /// Draws `s` vertically centered in the row band starting at `top`, from `x`,
 /// at most `width` wide.
 fn draw_in_row(s: &NSAttributedString, x: f64, top: f64, band: f64, width: f64) {
-    let size = s.size();
-    s.drawInRect(rect(
-        x,
-        top + (band - size.height) / 2.0,
-        width,
-        size.height,
-    ));
+    draw_in_row_sized(s, s.size(), x, top, band, width);
 }
 
 /// Draws `s` right-aligned to `right`, at most `max_width` wide; returns the
 /// width used.
 fn draw_right(s: &NSAttributedString, right: f64, top: f64, band: f64, max_width: f64) -> f64 {
-    let size = s.size();
+    draw_right_sized(s, s.size(), right, top, band, max_width)
+}
+
+/// Draws `s` with an already measured `size`, right-aligned to `right`, at
+/// most `max_width` wide; returns the width used.
+fn draw_right_sized(
+    s: &NSAttributedString,
+    size: NSSize,
+    right: f64,
+    top: f64,
+    band: f64,
+    max_width: f64,
+) -> f64 {
     let width = size.width.min(max_width);
     draw_in_row_sized(s, size, right - width, top, band, width);
     width
@@ -447,16 +492,21 @@ fn divider(y: f64, width: f64) {
     NSBezierPath::fillRect(rect(x, y, width - 2.0 * x, 1.0));
 }
 
-fn draw_candidates(
+struct DrawEnv<'a> {
     bounds: NSRect,
-    items: &[Item],
-    selected: usize,
     locale: Locale,
     metrics: layout::Metrics,
-    styles: &StyleCache,
-) {
+    styles: &'a StyleCache,
+    item_sizes: &'a [ItemSizes],
+}
+
+fn draw_candidates(env: &DrawEnv<'_>, items: &[Item], selected: usize) {
     use layout::{ANNOTATION_GAP, INDEX_GAP, PADDING, ROW_PADDING_X};
-    let width = bounds.size.width;
+    let width = env.bounds.size.width;
+    let locale = env.locale;
+    let metrics = env.metrics;
+    let styles = env.styles;
+    let item_sizes = env.item_sizes;
     let page = layout::page(items.len(), selected);
     for row in 0..page.len {
         let item = &items[page.first + row];
@@ -474,13 +524,14 @@ fn draw_candidates(
             (&styles.text_normal, &styles.small_secondary)
         };
         let index_right = PADDING + ROW_PADDING_X + metrics.index_width;
-        let index_attrs = if is_selected {
-            &styles.index_selected
+        let num = if is_selected {
+            &styles.number_selected[row]
         } else {
-            &styles.index_normal
+            &styles.number_normal[row]
         };
-        draw_right(
-            &styled_ns(&styles.numbers[row], index_attrs),
+        draw_right_sized(
+            num,
+            styles.number_sizes[row],
             index_right,
             top,
             metrics.row_height,
@@ -489,22 +540,33 @@ fn draw_candidates(
         let mut text_right = width - PADDING - ROW_PADDING_X;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -= draw_right(
-                &label,
-                text_right,
-                top,
-                metrics.row_height,
-                metrics.annotation_max_width,
-            ) + ANNOTATION_GAP;
+            let annotation_width = match item_sizes.get(row).and_then(|s| s.annotation) {
+                Some(size) => draw_right_sized(
+                    &label,
+                    size,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+                None => draw_right(
+                    &label,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+            };
+            text_right -= annotation_width + ANNOTATION_GAP;
         }
         let x = index_right + INDEX_GAP;
-        draw_in_row(
-            &styled_with_attrs(&item.text, text_attrs),
-            x,
-            top,
-            metrics.row_height,
-            text_right - x,
-        );
+        let text = styled_with_attrs(&item.text, text_attrs);
+        match item_sizes.get(row) {
+            Some(size) => {
+                draw_in_row_sized(&text, size.text, x, top, metrics.row_height, text_right - x)
+            }
+            None => draw_in_row(&text, x, top, metrics.row_height, text_right - x),
+        }
     }
     if layout::show_footer(items.len()) {
         let top = PADDING + page.len as f64 * metrics.row_height + PADDING / 2.0;
@@ -532,18 +594,19 @@ fn draw_candidates(
 }
 
 fn draw_candidates_grid(
-    bounds: NSRect,
+    env: &DrawEnv<'_>,
     items: &[Item],
     selected: usize,
-    locale: Locale,
-    metrics: layout::Metrics,
     geom: layout::GridGeometry,
-    styles: &StyleCache,
 ) {
     use layout::{
         ANNOTATION_GAP, GRID_CELL_PADDING_X, GRID_COL_GAP, GRID_COLS, PADDING, ROW_PADDING_X,
     };
-    let width = bounds.size.width;
+    let width = env.bounds.size.width;
+    let locale = env.locale;
+    let metrics = env.metrics;
+    let styles = env.styles;
+    let item_sizes = env.item_sizes;
     let page = layout::page_for(CandidateLayout::Grid, items.len(), selected);
     for idx in 0..page.len {
         let item = &items[page.first + idx];
@@ -561,21 +624,43 @@ fn draw_candidates_grid(
         let mut text_right = cell_x + geom.cell_width - GRID_CELL_PADDING_X;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -= draw_right(
-                &label,
-                text_right,
+            let annotation_width = match item_sizes.get(idx).and_then(|s| s.annotation) {
+                Some(size) => draw_right_sized(
+                    &label,
+                    size,
+                    text_right,
+                    cell_y,
+                    metrics.row_height,
+                    metrics.grid_annotation_max_width,
+                ),
+                None => draw_right(
+                    &label,
+                    text_right,
+                    cell_y,
+                    metrics.row_height,
+                    metrics.grid_annotation_max_width,
+                ),
+            };
+            text_right -= annotation_width + ANNOTATION_GAP / 2.0;
+        }
+        let text = styled_with_attrs(&item.text, text_attrs);
+        match item_sizes.get(idx) {
+            Some(size) => draw_in_row_sized(
+                &text,
+                size.text,
+                text_x,
                 cell_y,
                 metrics.row_height,
-                metrics.grid_annotation_max_width,
-            ) + ANNOTATION_GAP / 2.0;
+                text_right - text_x,
+            ),
+            None => draw_in_row(
+                &text,
+                text_x,
+                cell_y,
+                metrics.row_height,
+                text_right - text_x,
+            ),
         }
-        draw_in_row(
-            &styled_with_attrs(&item.text, text_attrs),
-            text_x,
-            cell_y,
-            metrics.row_height,
-            text_right - text_x,
-        );
     }
     if layout::show_footer_for(CandidateLayout::Grid, items.len()) {
         let top = PADDING + geom.rows as f64 * metrics.row_height + PADDING / 2.0;
@@ -605,16 +690,13 @@ fn draw_candidates_grid(
     }
 }
 
-fn draw_prediction(
-    bounds: NSRect,
-    items: &[Item],
-    selected: Option<usize>,
-    locale: Locale,
-    metrics: layout::Metrics,
-    styles: &StyleCache,
-) {
+fn draw_prediction(env: &DrawEnv<'_>, items: &[Item], selected: Option<usize>) {
     use layout::{ANNOTATION_GAP, HEADER_GAP, PADDING, ROW_PADDING_X};
-    let width = bounds.size.width;
+    let width = env.bounds.size.width;
+    let locale = env.locale;
+    let metrics = env.metrics;
+    let styles = env.styles;
+    let item_sizes = env.item_sizes;
     let x = PADDING + ROW_PADDING_X;
     draw_in_row(
         &styled_with_attrs(layout::prediction_title(locale), &styles.small_secondary),
@@ -651,21 +733,32 @@ fn draw_prediction(
         let mut text_right = width - x;
         if let Some(annotation) = item.annotation {
             let label = styled_with_attrs(annotation.label(locale), small_attrs);
-            text_right -= draw_right(
-                &label,
-                text_right,
-                top,
-                metrics.row_height,
-                metrics.annotation_max_width,
-            ) + ANNOTATION_GAP;
+            let annotation_width = match item_sizes.get(row).and_then(|s| s.annotation) {
+                Some(size) => draw_right_sized(
+                    &label,
+                    size,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+                None => draw_right(
+                    &label,
+                    text_right,
+                    top,
+                    metrics.row_height,
+                    metrics.annotation_max_width,
+                ),
+            };
+            text_right -= annotation_width + ANNOTATION_GAP;
         }
-        draw_in_row(
-            &styled_with_attrs(&item.text, text_attrs),
-            x,
-            top,
-            metrics.row_height,
-            text_right - x,
-        );
+        let text = styled_with_attrs(&item.text, text_attrs);
+        match item_sizes.get(row) {
+            Some(size) => {
+                draw_in_row_sized(&text, size.text, x, top, metrics.row_height, text_right - x)
+            }
+            None => draw_in_row(&text, x, top, metrics.row_height, text_right - x),
+        }
     }
 }
 
@@ -681,56 +774,21 @@ fn draw_hud(bounds: NSRect, symbol: &str, styles: &StyleCache) {
     ));
 }
 
-/// Width each row of `items` needs (for sizing the panel).
-fn row_widths(
-    items: &[Item],
-    locale: Locale,
-    metrics: layout::Metrics,
-    styles: &StyleCache,
-) -> Vec<f64> {
+/// Measured text and annotation sizes for each item (reused when drawing).
+fn measure_items(items: &[Item], locale: Locale, styles: &StyleCache) -> Vec<ItemSizes> {
     items
         .iter()
         .map(|item| {
-            let text = styled_with_attrs(&item.text, &styles.text_normal)
-                .size()
-                .width;
-            let annotation = item.annotation.map(|a| {
-                styled_with_attrs(a.label(locale), &styles.small_normal)
-                    .size()
-                    .width
-            });
-            metrics.row_width(text, annotation)
+            let text = styled_with_attrs(&item.text, &styles.text_normal).size();
+            let annotation = item
+                .annotation
+                .map(|a| styled_with_attrs(a.label(locale), &styles.small_normal).size());
+            ItemSizes { text, annotation }
         })
         .collect()
 }
 
-/// Width each grid page's cells need (for sizing the panel).
-fn grid_widths(
-    items: &[Item],
-    locale: Locale,
-    metrics: layout::Metrics,
-    styles: &StyleCache,
-) -> Vec<f64> {
-    items
-        .iter()
-        .map(|item| {
-            let text = styled_with_attrs(&item.text, &styles.text_normal)
-                .size()
-                .width;
-            let annotation = item.annotation.map(|a| {
-                styled_with_attrs(a.label(locale), &styles.small_normal)
-                    .size()
-                    .width
-            });
-            metrics.grid_cell_width(text, annotation)
-        })
-        .collect()
-}
-
-fn content_layout(
-    content: &Content,
-    styles: &StyleCache,
-) -> ((f64, f64), Option<layout::GridGeometry>) {
+fn content_layout(content: &Content, styles: &StyleCache) -> PageLayout {
     match content {
         Content::Candidates {
             items,
@@ -743,30 +801,37 @@ fn content_layout(
             match candidate_layout {
                 CandidateLayout::List => {
                     let page = layout::page(items.len(), *selected);
-                    let widths = row_widths(
-                        &items[page.first..page.first + page.len],
-                        *locale,
-                        metrics,
-                        styles,
-                    );
-                    (
-                        metrics.candidate_size(&widths, layout::show_footer(items.len())),
-                        None,
-                    )
+                    let item_sizes =
+                        measure_items(&items[page.first..page.first + page.len], *locale, styles);
+                    let widths: Vec<f64> = item_sizes
+                        .iter()
+                        .map(|s| metrics.row_width(s.text.width, s.annotation.map(|a| a.width)))
+                        .collect();
+                    PageLayout {
+                        size: metrics.candidate_size(&widths, layout::show_footer(items.len())),
+                        grid_geom: None,
+                        item_sizes,
+                    }
                 }
                 CandidateLayout::Grid => {
                     let page = layout::page_for(CandidateLayout::Grid, items.len(), *selected);
-                    let widths = grid_widths(
-                        &items[page.first..page.first + page.len],
-                        *locale,
-                        metrics,
-                        styles,
-                    );
+                    let item_sizes =
+                        measure_items(&items[page.first..page.first + page.len], *locale, styles);
+                    let widths: Vec<f64> = item_sizes
+                        .iter()
+                        .map(|s| {
+                            metrics.grid_cell_width(s.text.width, s.annotation.map(|a| a.width))
+                        })
+                        .collect();
                     let geom = metrics.grid_layout(
                         &widths,
                         layout::show_footer_for(CandidateLayout::Grid, items.len()),
                     );
-                    ((geom.width, geom.height), Some(geom))
+                    PageLayout {
+                        size: (geom.width, geom.height),
+                        grid_geom: Some(geom),
+                        item_sizes,
+                    }
                 }
             }
         }
@@ -777,12 +842,22 @@ fn content_layout(
             ..
         } => {
             let metrics = layout::Metrics::for_size(*font_size);
-            (
-                metrics.prediction_size(&row_widths(items, *locale, metrics, styles)),
-                None,
-            )
+            let item_sizes = measure_items(items, *locale, styles);
+            let widths: Vec<f64> = item_sizes
+                .iter()
+                .map(|s| metrics.row_width(s.text.width, s.annotation.map(|a| a.width)))
+                .collect();
+            PageLayout {
+                size: metrics.prediction_size(&widths),
+                grid_geom: None,
+                item_sizes,
+            }
         }
-        Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
+        Content::Hud { .. } => PageLayout {
+            size: (layout::HUD_SIZE, layout::HUD_SIZE),
+            grid_geom: None,
+            item_sizes: Vec::new(),
+        },
     }
 }
 
@@ -885,26 +960,33 @@ impl Panel {
             return;
         }
         let page_key = PageLayoutKey::from_content(&content);
-        let cached_layout = {
+        let cache_hit = {
             let cached = self.last_page_layout.borrow();
-            match cached.as_ref() {
-                Some((key, layout)) if key == &page_key => Some(*layout),
-                _ => None,
-            }
+            matches!(cached.as_ref(), Some((key, _)) if key == &page_key)
         };
-        let ((width, height), grid_geom) = match cached_layout {
-            Some(layout) => layout,
-            None => {
-                let layout = match &content {
-                    Content::Hud { .. } => ((layout::HUD_SIZE, layout::HUD_SIZE), None),
-                    Content::Candidates { font_size, .. }
-                    | Content::Prediction { font_size, .. } => self
-                        .view
-                        .with_style_cache(*font_size, |styles| content_layout(&content, styles)),
-                };
-                *self.last_page_layout.borrow_mut() = Some((page_key, layout));
-                layout
-            }
+        if !cache_hit {
+            let layout = match &content {
+                Content::Hud { .. } => PageLayout {
+                    size: (layout::HUD_SIZE, layout::HUD_SIZE),
+                    grid_geom: None,
+                    item_sizes: Vec::new(),
+                },
+                Content::Candidates { font_size, .. } | Content::Prediction { font_size, .. } => {
+                    self.view
+                        .with_style_cache(*font_size, |styles| content_layout(&content, styles))
+                }
+            };
+            *self.last_page_layout.borrow_mut() = Some((page_key, layout));
+        }
+        let ((width, height), grid_geom) = {
+            let cached = self.last_page_layout.borrow();
+            let (_, layout) = cached.as_ref().expect("the page layout was just filled");
+            self.view
+                .ivars()
+                .item_sizes
+                .borrow_mut()
+                .clone_from(&layout.item_sizes);
+            (layout.size, layout.grid_geom)
         };
         let visible = layout::screen_for(&screens(self.mtm), anchor).unwrap_or(anchor);
         let (x, y) = layout::place(anchor, width, height, visible);
@@ -947,6 +1029,7 @@ impl Panel {
         self.window.orderOut(None);
         self.view.ivars().grid_geom.set(None);
         *self.view.ivars().content.borrow_mut() = None;
+        self.view.ivars().item_sizes.borrow_mut().clear();
         self.visible.set(false);
         self.last_anchor.set(None);
         self.last_frame.set(None);
