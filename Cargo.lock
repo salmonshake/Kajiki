@@ -183,7 +183,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "ime-bridge"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "block2",
  "ime-core",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "ime-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ime-dict",
  "libc",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "ime-dict"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fst",
  "ime-dict",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "ime-dictc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "ime-session"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ime-core",
 ]

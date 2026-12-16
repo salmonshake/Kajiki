@@ -8,8 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-ime-core = { version = "0.2.1", path = "../ime-core" }
-ime-session = { version = "0.2.1", path = "../ime-session" }
+ime-core = { version = "0.2.2", path = "../ime-core" }
+ime-session = { version = "0.2.2", path = "../ime-session" }
 block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"

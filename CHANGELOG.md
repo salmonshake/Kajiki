@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-17
 
+- **About 70 MB less memory while typing.** The candidate panel is drawn on
+  the CPU into one bitmap in the window's color space; Core Animation's GPU
+  drawing of it kept about 70 MB of graphics memory while the panel was in
+  use. Measured while typing: 13–20 MB instead of 27–104 MB. A frame of the
+  panel takes about 0.4 ms longer (a keystroke stays around 2 ms).
+- The panel typesets each string once (the sizes measured for its layout are
+  reused when drawing).
 - Signposts around key handling, conversion and candidate drawing, so
   Instruments can time each keystroke on device (names only, never text).
 - `scripts/bundle.sh --dev --profiling` builds Kajiki Dev so Instruments,
@@ -10,12 +17,6 @@
 - The settings app is tested with Swift Testing (`swift test`, needs Xcode)
   instead of a hand-rolled runner; the same 106 checks.
 - docs/design.md §14: on-device measurements of keystroke time and memory.
-- The candidate panel is drawn on the CPU into one bitmap in the window's
-  color space. Core Animation's GPU drawing kept about 70 MB of graphics
-  memory while the panel was in use; the panel demo's peak footprint goes
-  from 92–100 MB to 17–20 MB. A frame takes about 0.4 ms longer.
-- The panel typesets each string once (the sizes measured for its layout are
-  reused when drawing).
 
 ## 0.2.1 — 2026-12-15
 
