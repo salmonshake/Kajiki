@@ -8,4 +8,4 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-ime-core = { version = "0.2.1", path = "../ime-core" }
+ime-core = { version = "0.2.2", path = "../ime-core" }
