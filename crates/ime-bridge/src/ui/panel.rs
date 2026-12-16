@@ -2,28 +2,46 @@
 //! process, with a vibrancy background and a view that draws the candidate
 //! list, the prediction list or the input-mode HUD with AppKit text drawing.
 //! Colors are system colors, so light/dark mode and the accent color follow
-//! the system by themselves.
+//! the system; the view redraws when they change.
+//!
+//! The view draws on the CPU into one bitmap that becomes its layer's
+//! contents (`updateLayer`), not in `drawRect:`: Core Animation draws a
+//! `drawRect:` view on the GPU, which kept about 70 MB of graphics memory
+//! while the panel was in use (docs/design.md §14).
 
 use std::cell::{Cell, RefCell};
 
+use block2::StackBlock;
 use ime_core::{CandidateFontSize, CandidateLayout};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing as _, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSBezierPath, NSColor, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSLineBreakMode, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
-    NSPopUpMenuWindowLevel, NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAppearanceCustomization as _, NSAttributedStringNSStringDrawing as _,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode,
+    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPopUpMenuWindowLevel,
+    NSScreen, NSSystemColorsDidChangeNotification, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetColorSpace, CGColorSpace,
+    CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSObjectNSDelayedPerforming as _,
-    NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSNotificationCenter,
+    NSObjectNSDelayedPerforming as _, NSPoint, NSRect, NSSize, NSString,
 };
 
+use super::backing::{BackingSlot, BackingSpec};
 use super::layout::{self, Item, Locale, Rect};
+
+/// The panel bitmap's pixel format: 8 bits per channel, premultiplied BGRA
+/// (32-bit little-endian, alpha first), the native format for Core Animation.
+const BITMAP_INFO: u32 =
+    CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
 
 /// How long the input-mode HUD stays up (seconds).
 const HUD_SECONDS: f64 = 1.0;
@@ -186,6 +204,44 @@ pub struct ViewIvars {
     grid_geom: Cell<Option<layout::GridGeometry>>,
     style_cache: RefCell<Option<StyleCache>>,
     item_sizes: RefCell<Vec<ItemSizes>>,
+    /// The one bitmap the view draws into, reused while its pixel size holds.
+    backing: RefCell<BackingSlot<CFRetained<CGContext>>>,
+    /// sRGB (device RGB if that is unavailable), for when the window has no
+    /// color space; `None` then draws nothing.
+    fallback_color_space: Option<CFRetained<CGColorSpace>>,
+}
+
+/// Restores a CGContext's graphics state when dropped (also on a panic).
+struct GStateGuard<'a>(&'a CGContext);
+
+impl<'a> GStateGuard<'a> {
+    fn save(ctx: &'a CGContext) -> Self {
+        CGContext::save_g_state(Some(ctx));
+        GStateGuard(ctx)
+    }
+}
+
+impl Drop for GStateGuard<'_> {
+    fn drop(&mut self) {
+        CGContext::restore_g_state(Some(self.0));
+    }
+}
+
+/// Makes `gc` AppKit's current graphics context until dropped (also on a panic).
+struct GraphicsContextGuard;
+
+impl GraphicsContextGuard {
+    fn push(gc: &NSGraphicsContext) -> Self {
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(gc));
+        GraphicsContextGuard
+    }
+}
+
+impl Drop for GraphicsContextGuard {
+    fn drop(&mut self) {
+        NSGraphicsContext::restoreGraphicsState_class();
+    }
 }
 
 define_class!(
@@ -206,12 +262,53 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        /// Draw through `updateLayer` (the CPU bitmap), never `drawRect:`.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             // A panic must not unwind into AppKit (it would abort the input
             // method); the hook logs where it happened and the frame stays blank.
             let _interval = crate::signpost::interval(crate::signpost::Name::Draw);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.update_layer_inner();
+            }));
+        }
+
+        /// Light/dark mode or increased contrast changed.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            // SAFETY: an NSView callback without arguments; the superclass runs first.
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance];
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.redraw_if_shown();
+            }));
+        }
+
+        /// The window moved to a display with another backing scale.
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            // SAFETY: an NSView callback without arguments; the superclass runs first.
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeBackingProperties];
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.redraw_if_shown();
+            }));
+        }
+
+        /// The accent or another system color changed
+        /// (`NSSystemColorsDidChangeNotification`, registered in `Panel::new`).
+        #[unsafe(method(systemColorsDidChange:))]
+        fn system_colors_did_change(&self, _notification: Option<&NSNotification>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.redraw_if_shown();
+            }));
         }
 
         #[unsafe(method(mouseDown:))]
@@ -261,12 +358,17 @@ define_class!(
         /// Hides the HUD (scheduled when it is shown).
         #[unsafe(method(hideHud:))]
         fn hide_hud(&self, _sender: Option<&AnyObject>) {
-            let is_hud = matches!(self.ivars().content.borrow().as_ref(), Some(Content::Hud { .. }));
-            if is_hud && let Some(window) = self.window() {
-                window.orderOut(None);
-                *self.ivars().content.borrow_mut() = None;
-                self.ivars().item_sizes.borrow_mut().clear();
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let is_hud =
+                    matches!(self.ivars().content.borrow().as_ref(), Some(Content::Hud { .. }));
+                if is_hud && let Some(window) = self.window() {
+                    window.orderOut(None);
+                    self.ivars().grid_geom.set(None);
+                    *self.ivars().content.borrow_mut() = None;
+                    self.ivars().item_sizes.borrow_mut().clear();
+                    self.release_backing();
+                }
+            }));
         }
     }
 );
@@ -278,9 +380,140 @@ impl PanelView {
             grid_geom: Cell::new(None),
             style_cache: RefCell::new(None),
             item_sizes: RefCell::new(Vec::new()),
+            backing: RefCell::new(BackingSlot::new()),
+            fallback_color_space: CGColorSpace::with_name(Some(
+                // SAFETY: a constant CoreGraphics exports for the process's life.
+                unsafe { kCGColorSpaceSRGB },
+            ))
+            .or_else(CGColorSpace::new_device_rgb),
         });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn redraw_if_shown(&self) {
+        if self.ivars().content.borrow().is_some() {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// Drops the bitmap and the layer's image (the panel is hidden).
+    fn release_backing(&self) {
+        self.ivars().backing.borrow_mut().clear();
+        if let Some(layer) = self.layer() {
+            // SAFETY: `contents` accepts nil, which removes the image.
+            unsafe { layer.setContents(None) };
+        }
+    }
+
+    /// The bitmap context for `spec` in `color_space`: the kept one if its
+    /// pixel size and color space match, otherwise a new one (the old one is
+    /// dropped first). The slot is not borrowed once this returns, so drawing
+    /// cannot run into it.
+    fn backing_context(
+        &self,
+        spec: BackingSpec,
+        color_space: &CGColorSpace,
+    ) -> Option<CFRetained<CGContext>> {
+        let mut slot = self.ivars().backing.borrow_mut();
+        let other_space = slot.get().is_some_and(|ctx| {
+            CGBitmapContextGetColorSpace(Some(ctx)).as_deref() != Some(color_space)
+        });
+        if other_space {
+            slot.clear();
+        }
+        slot.get_or_create(spec, |width, height| {
+            // SAFETY: a null data pointer lets CoreGraphics allocate and own the
+            // pixels; width and height are at least 1 and capped by BackingSpec;
+            // 8 bits per component with bytes_per_row 0 (CoreGraphics picks an
+            // aligned stride) and BITMAP_INFO is a supported RGB format.
+            unsafe {
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    width,
+                    height,
+                    8,
+                    0,
+                    Some(color_space),
+                    BITMAP_INFO,
+                )
+            }
+        })
+        .cloned()
+    }
+
+    /// Draws the content on the CPU into the bitmap and hands the image to the
+    /// layer. Anything that fails leaves the layer empty (a blank frame).
+    fn update_layer_inner(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        if self.ivars().content.borrow().is_none() {
+            self.release_backing();
+            return;
+        }
+        let bounds = self.bounds();
+        let scale = self.window().map_or(1.0, |w| w.backingScaleFactor());
+        let Some(spec) = BackingSpec::for_bounds(bounds.size.width, bounds.size.height, scale)
+        else {
+            self.release_backing();
+            return;
+        };
+        // Draw in the window's (the display's) color space: an image in any
+        // other one is converted pixel by pixel on every commit.
+        let window_space = self
+            .window()
+            .and_then(|w| w.colorSpace())
+            .and_then(|space| space.CGColorSpace());
+        let Some(color_space) = window_space
+            .as_deref()
+            .or(self.ivars().fallback_color_space.as_deref())
+        else {
+            return;
+        };
+        // Let go of the previous frame's image first: while the layer holds
+        // it, drawing into the shared bitmap would copy it.
+        // SAFETY: `contents` accepts nil.
+        unsafe { layer.setContents(None) };
+        let Some(ctx) = self.backing_context(spec, color_space) else {
+            return;
+        };
+        let drew = Cell::new(false);
+        let block = StackBlock::new(|| {
+            // Called through an Objective-C block: a panic must stop here.
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _gstate = GStateGuard::save(&ctx);
+                CGContext::clear_rect(
+                    Some(&ctx),
+                    CGRect::new(
+                        CGPoint::new(0.0, 0.0),
+                        CGSize::new(spec.pixel_width as f64, spec.pixel_height as f64),
+                    ),
+                );
+                // Points, top-left origin (the view is flipped), as drawRect: had.
+                CGContext::translate_ctm(Some(&ctx), 0.0, spec.pixel_height as f64);
+                CGContext::scale_ctm(Some(&ctx), spec.scale_x, -spec.scale_y);
+                if bounds.origin.x != 0.0 || bounds.origin.y != 0.0 {
+                    CGContext::translate_ctm(Some(&ctx), -bounds.origin.x, -bounds.origin.y);
+                }
+                let gc = NSGraphicsContext::graphicsContextWithCGContext_flipped(&ctx, true);
+                let _current = GraphicsContextGuard::push(&gc);
+                self.draw();
+            }));
+            drew.set(ok.is_ok());
+        });
+        // Dynamic system colors resolve against the view's appearance.
+        self.effectiveAppearance()
+            .performAsCurrentDrawingAppearance(&block);
+        if !drew.get() {
+            return;
+        }
+        if let Some(image) = CGBitmapContextCreateImage(Some(&ctx)) {
+            let image: &CFType = &image;
+            // SAFETY: `contents` takes a CGImage, passed as an object.
+            unsafe { layer.setContents(Some(image.as_ref())) };
+            layer.setContentsScale(spec.contents_scale);
+        }
     }
 
     /// Runs `f` with the style cache for `font_size`, rebuilding it only when
@@ -918,13 +1151,9 @@ impl Panel {
         background.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         background.setState(NSVisualEffectState::Active);
         background.setWantsLayer(true);
-        // SAFETY: a layer-backed view has a CALayer; these are CALayer setters.
-        unsafe {
-            let layer: *mut AnyObject = msg_send![&*background, layer];
-            if !layer.is_null() {
-                let _: () = msg_send![layer, setCornerRadius: layout::PANEL_RADIUS];
-                let _: () = msg_send![layer, setMasksToBounds: true];
-            }
+        if let Some(layer) = background.layer() {
+            layer.setCornerRadius(layout::PANEL_RADIUS);
+            layer.setMasksToBounds(true);
         }
 
         let view = PanelView::new(mtm, frame);
@@ -932,8 +1161,21 @@ impl Panel {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        // Its own layer, whose contents are the CPU-drawn bitmap.
+        view.setWantsLayer(true);
         background.addSubview(&view);
         window.setContentView(Some(&background));
+        // SAFETY: PanelView defines `systemColorsDidChange:` taking the
+        // notification; the name is an AppKit constant; `Panel`'s Drop removes
+        // the observer before the view can go away.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &view,
+                sel!(systemColorsDidChange:),
+                Some(NSSystemColorsDidChangeNotification),
+                None,
+            );
+        }
         Panel {
             mtm,
             window,
@@ -1030,9 +1272,21 @@ impl Panel {
         self.view.ivars().grid_geom.set(None);
         *self.view.ivars().content.borrow_mut() = None;
         self.view.ivars().item_sizes.borrow_mut().clear();
+        self.view.release_backing();
         self.visible.set(false);
         self.last_anchor.set(None);
         self.last_frame.set(None);
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // SAFETY: `self.view` was registered as an observer in `Panel::new` and
+        // is a PanelView, which defines `hideHud:`.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(&self.view);
+            NSObject_cancel_hide(&self.view);
+        }
     }
 }
 

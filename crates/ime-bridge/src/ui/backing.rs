@@ -131,6 +131,11 @@ impl<T> BackingSlot<T> {
         self.entry.as_ref().map(|(dimensions, _)| *dimensions)
     }
 
+    /// The kept value, if any.
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.entry.as_ref().map(|(_, value)| value)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entry = None;
     }
@@ -425,6 +430,16 @@ mod tests {
         assert_eq!(slot.dimensions(), None);
         assert_eq!(live.get(), 0);
         assert_eq!(peak.get(), 1);
+    }
+
+    #[test]
+    fn slot_get_returns_the_kept_value_without_creating() {
+        let mut slot: BackingSlot<u32> = BackingSlot::new();
+        assert!(slot.get().is_none());
+        slot.get_or_create(spec(10.0, 10.0, 1.0), |_, _| Some(7));
+        assert_eq!(slot.get(), Some(&7));
+        slot.clear();
+        assert!(slot.get().is_none());
     }
 
     #[test]

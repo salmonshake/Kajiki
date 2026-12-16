@@ -10,8 +10,12 @@ publish.workspace = true
 [dependencies]
 ime-core = { version = "0.2.1", path = "../ime-core" }
 ime-session = { version = "0.2.1", path = "../ime-session" }
+block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent", "NSFont", "NSGraphics", "NSMenu", "NSMenuItem", "NSPanel", "NSParagraphStyle", "NSResponder", "NSScreen", "NSStringDrawing", "NSText", "NSView", "NSVisualEffectView", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSAttributedString", "NSBundle", "NSDictionary", "NSDistributedNotificationCenter", "NSNotification", "NSGeometry", "NSDate", "NSRange", "NSRunLoop", "NSString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFCGTypes", "objc2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-input-method-kit = "0.3.2"
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
