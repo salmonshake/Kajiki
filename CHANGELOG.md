@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Signposts around key handling, conversion and candidate drawing, so
+  Instruments can time each keystroke on device (names only, never text).
+- `scripts/bundle.sh --dev --profiling` builds Kajiki Dev so Instruments,
+  heap, vmmap and leaks can attach to it (for measuring only; the everyday
+  build cannot be built that way). Options are checked: unknown ones exit 2.
+- The settings app is tested with Swift Testing (`swift test`, needs Xcode)
+  instead of a hand-rolled runner; the same 106 checks.
+- docs/design.md §14: on-device measurements of keystroke time and memory.
+
 ## 0.2.1 — 2026-12-15
 
 Security review (2026-12-15):
