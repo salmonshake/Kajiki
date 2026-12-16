@@ -153,6 +153,7 @@ define_class!(
         #[unsafe(method(handleEvent:client:))]
         fn handle_event(&self, event: Option<&NSEvent>, sender: Option<&AnyObject>) -> Bool {
             let (Some(event), Some(client)) = (event, sender) else { return Bool::NO };
+            let _interval = crate::signpost::interval(crate::signpost::Name::Key);
             match self.guarded(None, || Some(self.handle_key_event(event, client))) {
                 Some(handled) => handled,
                 None => {
@@ -317,6 +318,7 @@ impl Controller {
             let Some(session) = session.as_mut() else {
                 return Bool::NO;
             };
+            let _interval = crate::signpost::interval(crate::signpost::Name::Session);
             session.handle(key)
         };
         if crate::debug_log_enabled()
