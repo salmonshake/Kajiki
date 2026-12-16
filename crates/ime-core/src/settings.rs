@@ -670,7 +670,7 @@ mod tests {
     /// time. Both sides read data/test/settings/all-fields.json and must write
     /// it back unchanged, so a field added on one side only fails a test:
     /// here when the app knows a field this crate does not, in
-    /// SettingsCoreCheck the other way round.
+    /// SettingsCoreTests the other way round.
     #[test]
     fn shared_fixture_matches_this_schema() {
         let bytes = include_bytes!("../../../data/test/settings/all-fields.json");

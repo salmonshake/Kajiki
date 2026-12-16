@@ -36,7 +36,7 @@ jobs:
       - name: Release build
         run: cargo build --release --workspace
       - name: Settings app checks
-        run: swift run --package-path settings-app SettingsCoreCheck
+        run: swift test --package-path settings-app
       - name: Settings app build
         run: scripts/build-settings-app.sh
 

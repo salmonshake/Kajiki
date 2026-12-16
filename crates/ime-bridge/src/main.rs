@@ -11,6 +11,7 @@ mod controller;
 mod history_key;
 mod keys;
 mod settings;
+mod signpost;
 mod ui;
 mod variant;
 

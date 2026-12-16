@@ -141,6 +141,7 @@ running as you can still register a different input method of its own.
 
 ```sh
 cargo test --workspace     # uses the small test dictionary in data/test
+swift test --package-path settings-app   # the settings app (needs Xcode)
 cargo run --release -p ime-core --example convert -- data/mozc/kajiki.dic kyouhaiitenkidesu
 cargo run --release -p ime-core --example evaluate -- data/mozc/kajiki.dic \
     data/mozc/repo/src/data/dictionary_oss/evaluation.tsv

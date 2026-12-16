@@ -6,6 +6,11 @@
 #   scripts/bundle.sh --dev      # -> target/dist/Kajiki Dev.app: the development build,
 #                                #    a separate input source with its own learning
 #                                #    history, settings, logs and keychain key
+#   scripts/bundle.sh --dev --profiling
+#                                # -> Kajiki Dev.app that Instruments, heap, vmmap and leaks
+#                                #    can attach to (get-task-allow). Any program running as
+#                                #    you can then read its memory, typed text included: build
+#                                #    it only to measure, and reinstall a plain --dev build after.
 #
 # Needs data/mozc/kajiki.dic (see README).
 set -euo pipefail
@@ -13,7 +18,20 @@ cd "$(dirname "$0")/.."
 
 TARGET=${CARGO_TARGET_DIR:-target}
 DIC=${KAJIKI_DIC:-data/mozc/kajiki.dic}
-if [ "${1:-}" = "--dev" ]; then
+DEV=0
+PROFILING=0
+for arg in "$@"; do
+  case "$arg" in
+    --dev) DEV=1 ;;
+    --profiling) PROFILING=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+if [ "$PROFILING" = 1 ] && [ "$DEV" = 0 ]; then
+  echo "--profiling is for the development build only: add --dev" >&2
+  exit 2
+fi
+if [ "$DEV" = 1 ]; then
   NAME="Kajiki Dev"
   BUNDLE_ID=io.github.salmonshake.inputmethod.KajikiDev
   SETTINGS_FLAG=--dev
@@ -193,6 +211,22 @@ done
 plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings >/dev/null
 # Hardened runtime: no injected libraries (DYLD_* variables), no debugger
 # attach, library validation (only system frameworks are linked).
-codesign --force --options runtime --sign - "$APP"
+if [ "$PROFILING" = 1 ]; then
+  # Only --profiling lifts "no debugger attach", so the tools can read the process.
+  ENTITLEMENTS=$(mktemp -t kajiki-profiling)
+  trap 'rm -f "$ENTITLEMENTS"' EXIT
+  cat > "$ENTITLEMENTS" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.get-task-allow</key><true/>
+</dict>
+</plist>
+ENT
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP"
+else
+  codesign --force --options runtime --sign - "$APP"
+fi
 codesign --verify --deep --strict "$APP"
-echo "built $APP"
+echo "built $APP$([ "$PROFILING" = 0 ] || echo ' (profiling: debugger attach allowed)')"

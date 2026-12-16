@@ -112,6 +112,7 @@ Sections:
   使用中のヒープが約 7.7 MB、残り約 6 MB はメモリ割り当て（xzone malloc）が手元に残す分と AppKit・CoreText の文字描画のキャッシュ。
   パネルを 90 回出し入れしても 20〜26 MB で頭打ちになる。`malloc_zone_pressure_relief` は 0 KB しか返さず、文字属性の使い回しも効果がなかった（どちらも採らなかった）。
   変換エンジンは 200 語の打鍵をまねても 6.8 MB（ほぼ断片化なし）。パネルを最初に出した直後だけ一時的に約 92 MB になり 1〜2 秒で戻る（すりガラスを外しても同じ。macOS 側の GPU の初期化とみている）。
+  → 実機で打つと何十秒も続き繰り返す。原因は描画の GPU 化で、CPU で描けば避けられる（§14）。
 - `ime-bridge --demo-panel` で、候補・予測・HUD を 2 秒ずつ画面に出して確かめられる。
 
 ## 6. OS 統合（ime-bridge, フェーズ 3）
@@ -422,9 +423,39 @@ Mozc に追いつく・超えるための候補（効果が大きそうな順）
   `ime_dict::tables` に移した。IME 本体（`cargo build -p ime-bridge`）の依存から regex・regex-automata・regex-syntax・aho-corasick が外れる。
   作り直した辞書はバイト単位で同じ。
 - **設定の共通見本**: 設定の項目は Rust（ime-core）と Swift（設定アプリ）に 2 回定義されている。`data/test/settings/all-fields.json` を両方が読み、
-  書き戻して同じになることを確かめる（ime-core のテストと SettingsCoreCheck）。片方だけに項目を足すと、どちらかが失敗する。
+  書き戻して同じになることを確かめる（ime-core のテストと設定アプリの SettingsCoreTests）。片方だけに項目を足すと、どちらかが失敗する。
 - **学習の保存を Engine から分けた**: 学習履歴（メモリ上の本体と読み書きのロック）、保存先・暗号・保存してよいかの状態、読み込み・付け替え・リセット・保存は
   `ime_core::learning::Learning` が持つ。`Engine` は変換と、学習履歴を読むところだけを持ち、公開メソッドは `Learning` に渡すだけ。
   ロックの順序（保存の状態 → 学習履歴。ファイルの読み書きは学習履歴のロックを放してから）は `learning.rs` の中で閉じている。
   変換結果は 4 つの評価セットで変更前と同じ。
+
+## 14. 実機での計測（2026-12-17）
+
+- **道具**: キー処理（`key`）・変換（`session`）・パネルの描画（`draw`）に signpost を入れた（`signpost.rs`。名前だけで文字は載せない。
+  記録していないときは判定 1 回）。`xcrun xctrace record --template 'Time Profiler' --instrument os_signpost --attach <pid>` で取り、
+  `xctrace export` の `os-signpost` と `time-profile` の表を集計する。`scripts/bundle.sh --dev --profiling` は Dev 版だけを
+  get-task-allow 付きで署名し、Instruments・heap・vmmap・leaks がつなげるようにする（そのあいだは同じユーザーの他のプログラムも
+  メモリを読めるので、測り終えたら普通の `--dev` に入れ直す）。常用版はこの署名にできない。
+- **1 打鍵**（Kajiki Dev で約 770 打鍵、自由に打った文）:
+
+  | | 中央値 | 90% | 99% | 最大 |
+  |---|---|---|---|---|
+  | `handleEvent:client:` 全体 | 1.04 ms | 2.53 ms | 3.51 ms | 5.7 ms |
+  | うち変換（`Session::handle`） | 0.18 ms | 1.41 ms | 2.55 ms | 3.0 ms |
+  | パネルの `drawRect:` | 0.55 ms | 1.59 ms | 2.29 ms | 11.4 ms |
+  | キー処理＋そのキーの描画 | 1.75 ms | 3.18 ms | 4.39 ms | 14.1 ms |
+
+  CPU の内訳（IME プロセスのサンプル）: キー処理 30%（うち変換 16%、打ち間違い補正 9%、パネルの寸法計算 8%、入力中の文字列の
+  受け渡し `setMarkedText` 4%）、Core Animation の確定と描画 27%（`drawRect:` 13%）。文字の組版（`NSAttributedString` の
+  `size`・`boundingRect`・描画、`CTLineCreateWithAttributedString`）が寸法計算と描画で 2 回ずつ走り、合わせて 2 割ほどを占める。
+  変換エンジンより画面まわりが重い。
+- **メモリの跳ね上がり**: 打っているあいだ、使用メモリが約 27 MB と約 100 MB の間を何十秒単位で行き来する。ピークの内訳は
+  GPU 側（`Owned physical footprint (unmapped) (graphics)`）が 69 MB で、ヒープは 12 MB。しばらく描かないと OS が回収できる分に
+  なって外れ、次に描くと確保し直す。`--demo-panel` で再現する（ピーク 92〜100 MB）。
+  - 描画を一切しなければ 11 MB。文字だけ・図形だけでも 69 MB を確保する。すりガラス・角丸のマスク・影・`drawsAsynchronously` を
+    外しても変わらない。Core Animation が層への描画を GPU（Metal）で行う仕組みの初期化と作業領域とみている。
+  - 試作: パネルを CPU でビットマップに描いて層の `contents` に渡すと、ピークは 16 MB、GPU 側は 16 KB。描画 1 回は 2.1〜3.2 ms
+    （今の方式は最初の数回で 0.6〜2.5 ms）。採るかは未決（打鍵ごとの描画が 1〜2 ms 延びる見込みと、常駐メモリの差のどちらを取るか）。
+  - キー処理・確定・描画の入口を autorelease pool で包む案は、ピークにも終了時のヒープ（16.4 MB 対 17.3 MB）にも差がなく、採らなかった。
+- **エンジン単体**: `bench_engine`（学習 5 万件）のピークは 20 MB、`bench_typing`（長文 3 文）は 4.4 MB。メモリの跳ね上がりはエンジンではない。
 

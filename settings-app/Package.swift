@@ -7,11 +7,12 @@ let package = Package(
     name: "KajikiSettings",
     platforms: [.macOS(.v14)],
     targets: [
-        // Settings model, settings.json I/O, localization: no UI, checked by SettingsCoreCheck.
+        // Settings model, settings.json I/O, localization: no UI, tested by SettingsCoreTests.
         .target(name: "SettingsCore"),
         // The SwiftUI app.
         .executableTarget(name: "KajikiSettings", dependencies: ["SettingsCore"]),
-        // `swift test` needs Xcode; this runner checks SettingsCore with the Command Line Tools.
-        .executableTarget(name: "SettingsCoreCheck", dependencies: ["SettingsCore"]),
+        // `swift test`: Swift Testing. Needs Xcode (its macro plugins are not in the
+        // Command Line Tools); the app itself still builds with either.
+        .testTarget(name: "SettingsCoreTests", dependencies: ["SettingsCore"]),
     ]
 )
