@@ -30,6 +30,8 @@ Only the latest release (and `main`) gets fixes.
 - Text that looks secret (4+ digits in a row, e-mail addresses, URLs,
   password-like strings) is never learned, judged on each word and on the
   whole commit; Secret Mode stops learning.
+- A settings file that cannot be read, or whose learning setting cannot be,
+  turns learning off rather than back on, until the file is fixed.
 - Logs never contain what you type.
 - The app is built with the hardened runtime.
 
