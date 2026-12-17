@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Security review (2026-12-17):
+
+- A settings file that cannot be read (broken JSON, not a regular file, a
+  read error) no longer brings back the defaults with learning on: the input
+  method keeps the settings it had (the defaults at startup) and turns
+  learning off until the file is fixed. A `learning_enabled` value that does
+  not fit also turns learning off; other unusable fields still keep their
+  defaults.
+- Reading a settings file with one unusable field no longer takes time
+  quadratic in the number of keys (1 MiB of unknown keys could hold up the
+  input method for about two minutes): only the fields Kajiki knows are tried.
+
 ## 0.2.2 — 2026-12-17
 
 - **About 70 MB less memory while typing.** The candidate panel is drawn on

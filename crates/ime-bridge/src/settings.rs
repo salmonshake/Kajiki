@@ -103,11 +103,12 @@ impl SettingsStore {
         self.reload_now()
     }
 
-    /// Re-reads the file unconditionally.
+    /// Re-reads the file unconditionally. A file that cannot be used keeps the
+    /// settings in use, with learning off (`SettingsFile::into_settings`).
     pub(crate) fn reload_now(&mut self) -> ReloadOutcome {
         self.stamp = self.path.as_deref().and_then(file_stamp);
         let (new_settings, warning) = match self.path.as_deref() {
-            Some(p) => Settings::load_or_default(p),
+            Some(p) => Settings::read_file(p).into_settings(self.settings),
             None => (Settings::default(), None),
         };
         if new_settings != self.settings {
@@ -597,7 +598,7 @@ mod tests {
         std::fs::write(&path, b"{not json").expect("write corrupt settings");
         match store.reload_if_changed() {
             ReloadOutcome::Reloaded { settings, warning } => {
-                assert_eq!(settings, Settings::default());
+                assert_eq!(settings, Settings::default().without_learning());
                 assert!(warning.is_some());
             }
             ReloadOutcome::Unchanged => panic!("expected a reload"),
@@ -627,6 +628,71 @@ mod tests {
             ReloadOutcome::Unchanged => panic!("deletion not detected"),
         }
         assert_eq!(store.generation(), 2);
+    }
+
+    #[test]
+    fn unusable_file_keeps_previous_settings_with_learning_off() {
+        let path = temp_path("unusable-keeps-previous");
+        std::fs::write(&path, r#"{"prediction_count":3,"learning_enabled":true}"#)
+            .expect("write settings");
+        let (mut store, warning) = SettingsStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert_eq!(store.settings().prediction_count, 3);
+        assert!(store.settings().learning_enabled);
+
+        std::fs::write(&path, r#"{"prediction_count":"#).expect("write broken settings");
+        match store.reload_if_changed() {
+            ReloadOutcome::Reloaded { settings, warning } => {
+                assert_eq!(settings.prediction_count, 3);
+                assert!(!settings.learning_enabled);
+                let warning = warning.expect("warning for unusable file");
+                assert!(warning.contains("learning is off"));
+            }
+            ReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        assert_eq!(store.generation(), 2);
+
+        std::fs::write(&path, r#"{"prediction_count":4}"#).expect("write fixed settings");
+        match store.reload_if_changed() {
+            ReloadOutcome::Reloaded { settings, warning } => {
+                assert_eq!(settings.prediction_count, 4);
+                assert!(settings.learning_enabled);
+                assert_eq!(warning, None);
+            }
+            ReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        assert_eq!(store.generation(), 3);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn startup_with_unusable_file_has_learning_off() {
+        let path = temp_path("startup-unusable");
+        std::fs::write(&path, b"{not json").expect("write broken settings");
+        let (store, warning) = SettingsStore::new(Some(path.clone()));
+        assert_eq!(store.settings(), Settings::default().without_learning());
+        assert!(warning.is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unusable_learning_field_turns_learning_off_on_reload() {
+        let path = temp_path("unusable-learning-field");
+        std::fs::write(&path, r#"{"learning_enabled":true}"#).expect("write settings");
+        let (mut store, warning) = SettingsStore::new(Some(path.clone()));
+        assert_eq!(warning, None);
+        assert!(store.settings().learning_enabled);
+
+        std::fs::write(&path, r#"{"learning_enabled":"off"}"#).expect("write unusable learning");
+        match store.reload_if_changed() {
+            ReloadOutcome::Reloaded { settings, warning } => {
+                assert!(!settings.learning_enabled);
+                let warning = warning.expect("warning for unusable learning field");
+                assert!(warning.contains("1 unusable field"));
+            }
+            ReloadOutcome::Unchanged => panic!("expected a reload"),
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     fn write_user_dict(path: &Path, reading: &str, word: &str) {

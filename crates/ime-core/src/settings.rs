@@ -236,7 +236,58 @@ impl Default for Settings {
     }
 }
 
+/// What reading the settings file found (see [`Settings::read_file`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsFile {
+    /// There is no settings file.
+    Missing,
+    /// The file was read. `ignored` fields had values that do not fit: they
+    /// kept their defaults, except `learning_enabled`, which is turned off.
+    Read { settings: Settings, ignored: usize },
+    /// The file could not be read or is not a JSON object. `reason` says why,
+    /// never what the file holds.
+    Unusable { reason: String },
+}
+
+impl SettingsFile {
+    /// The settings to use and a warning for the log. A missing file gives the
+    /// defaults. A file that cannot be used gives `fallback` (the settings in
+    /// use until now, or the defaults at startup) with learning off: what the
+    /// user chose cannot be known, and a file edited to stop learning must not
+    /// start it again.
+    pub fn into_settings(self, fallback: Settings) -> (Settings, Option<String>) {
+        match self {
+            Self::Missing => (Settings::default(), None),
+            Self::Read {
+                settings,
+                ignored: 0,
+            } => (settings, None),
+            // Field names are not logged: only the settings app writes the
+            // file, but a key could be anything.
+            Self::Read { settings, ignored } => (
+                settings,
+                Some(format!(
+                    "settings file has {ignored} unusable field(s); those use defaults \
+                     (an unusable learning setting turns learning off)"
+                )),
+            ),
+            Self::Unusable { reason } => (
+                fallback.without_learning(),
+                Some(format!("{reason}; learning is off until the file is fixed")),
+            ),
+        }
+    }
+}
+
 impl Settings {
+    /// These settings with learning turned off.
+    pub fn without_learning(self) -> Self {
+        Self {
+            learning_enabled: false,
+            ..self
+        }
+    }
+
     /// Clamp numeric fields to their supported ranges.
     pub fn normalized(mut self) -> Self {
         self.prediction_min_chars = self
@@ -263,75 +314,80 @@ impl Settings {
 
     /// Parses settings field by field: a field whose value does not fit (an
     /// unknown enum value from a newer settings app, a wrong type) keeps its
-    /// default and the other fields are still used. Returns the settings and
-    /// how many fields were ignored. Fails only when the JSON itself is broken
-    /// or is not an object.
+    /// default and the other fields are still used, except that an unusable
+    /// `learning_enabled` turns learning off rather than on. Returns the
+    /// settings and how many fields were ignored. Fails only when the JSON
+    /// itself is broken or is not an object.
+    ///
+    /// Only the fields of this schema are tried, one at a time, so the work
+    /// does not grow with the number of keys in the file (unknown keys are
+    /// ignored in any case).
     pub fn from_json_slice_lenient(bytes: &[u8]) -> Result<(Self, usize), serde_json::Error> {
         if let Ok(settings) = Self::from_json_slice(bytes) {
             return Ok((settings, 0));
         }
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
-        let serde_json::Value::Object(fields) = value else {
+        let serde_json::Value::Object(mut fields) = value else {
             // Same error a strict parse gives for a non-object document.
             return Self::from_json_slice(bytes).map(|s| (s, 0));
         };
         let mut merged = match serde_json::to_value(Self::default()) {
             Ok(serde_json::Value::Object(map)) => map,
-            _ => return Ok((Self::default(), fields.len())),
+            _ => return Ok((Self::default().without_learning(), 1)),
         };
+        let known: Vec<String> = merged.keys().cloned().collect();
         let mut ignored = 0;
-        for (key, field) in fields {
+        let mut learning_unusable = false;
+        for key in known {
+            let Some(field) = fields.remove(&key) else {
+                continue;
+            };
             let previous = merged.insert(key.clone(), field);
             if serde_json::from_value::<Self>(serde_json::Value::Object(merged.clone())).is_err() {
                 ignored += 1;
-                match previous {
-                    Some(previous) => {
-                        merged.insert(key, previous);
-                    }
-                    None => {
-                        merged.remove(&key);
-                    }
+                learning_unusable |= key == "learning_enabled";
+                if let Some(previous) = previous {
+                    merged.insert(key, previous);
                 }
             }
         }
         let settings = serde_json::from_value::<Self>(serde_json::Value::Object(merged))
             .map(Self::normalized)
-            .unwrap_or_default();
+            .unwrap_or_else(|_| Self::default().without_learning());
+        let settings = if learning_unusable {
+            settings.without_learning()
+        } else {
+            settings
+        };
         Ok((settings, ignored))
     }
 
-    /// Load settings from `path`, falling back to defaults with a warning string.
-    pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+    /// Reads the settings file at `path` (see [`SettingsFile`]).
+    pub fn read_file(path: &Path) -> SettingsFile {
         match crate::private_file::read_bounded_file(path, MAX_SETTINGS_FILE_BYTES) {
             Ok(bytes) => match Self::from_json_slice_lenient(&bytes) {
-                Ok((settings, 0)) => (settings, None),
-                // Field names are not logged: only the settings app writes the
-                // file, but a key could be anything.
-                Ok((settings, ignored)) => (
-                    settings,
-                    Some(format!(
-                        "settings file has {ignored} unusable field(s); those use defaults"
-                    )),
-                ),
-                Err(e) => (
-                    Self::default(),
-                    Some(format!(
-                        "settings file is invalid (line {}, column {}, {:?}); using defaults",
+                Ok((settings, ignored)) => SettingsFile::Read { settings, ignored },
+                Err(e) => SettingsFile::Unusable {
+                    reason: format!(
+                        "settings file is invalid (line {}, column {}, {:?})",
                         e.line(),
                         e.column(),
                         e.classify()
-                    )),
-                ),
+                    ),
+                },
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
-            Err(e) => (
-                Self::default(),
-                Some(format!(
-                    "settings could not be read ({:?}); using defaults",
-                    e.kind()
-                )),
-            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsFile::Missing,
+            Err(e) => SettingsFile::Unusable {
+                reason: format!("settings could not be read ({:?})", e.kind()),
+            },
         }
+    }
+
+    /// Loads settings from `path` at startup: the defaults when there is no
+    /// file, the defaults with learning off when it cannot be used (see
+    /// [`SettingsFile::into_settings`]), and a warning for the log.
+    pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+        Self::read_file(path).into_settings(Self::default())
     }
 }
 
@@ -347,7 +403,10 @@ mod tests {
         assert_eq!(s.punctuation, Punctuation::CommaPeriod);
         assert_eq!(s.prediction_count, 7);
         assert_eq!(s.candidate_layout, CandidateLayout::List);
-        assert!(s.learning_enabled);
+        assert!(
+            !s.learning_enabled,
+            "an unusable learning_enabled turns learning off"
+        );
         assert!(Settings::from_json_slice_lenient(b"{broken").is_err());
         assert!(Settings::from_json_slice_lenient(b"[1,2]").is_err());
     }
@@ -629,10 +688,123 @@ mod tests {
         let (settings, warning) = Settings::load_or_default(&path);
         std::fs::remove_file(&path).expect("remove broken settings");
 
-        assert_eq!(settings, Settings::default());
+        assert_eq!(settings, Settings::default().without_learning());
         let warning = warning.expect("warning for broken json");
         assert!(warning.contains("settings file is invalid"));
+        assert!(warning.contains("learning is off"));
         assert!(!warning.contains("this is not json"));
+    }
+
+    #[test]
+    fn unusable_learning_setting_turns_learning_off() {
+        let path = temp_path("unusable-learning");
+        for json in [
+            br#"{"learning_enabled":0}"#.as_slice(),
+            br#"{"learning_enabled":"no"}"#.as_slice(),
+            br#"{"learning_enabled":null}"#.as_slice(),
+        ] {
+            std::fs::write(&path, json).expect("write unusable learning settings");
+            let (settings, warning) = Settings::load_or_default(&path);
+            assert!(!settings.learning_enabled);
+            let warning = warning.expect("warning for unusable learning setting");
+            assert!(warning.contains("1 unusable field"));
+        }
+        std::fs::remove_file(&path).expect("remove unusable learning settings");
+    }
+
+    #[test]
+    fn another_unusable_field_leaves_learning_as_written() {
+        let (settings, ignored) = Settings::from_json_slice_lenient(
+            br#"{"learning_enabled":false,"candidate_layout":"spiral"}"#,
+        )
+        .expect("object parses");
+        assert_eq!(ignored, 1);
+        assert!(!settings.learning_enabled);
+
+        let (settings, ignored) = Settings::from_json_slice_lenient(
+            br#"{"learning_enabled":true,"candidate_layout":"spiral"}"#,
+        )
+        .expect("object parses");
+        assert_eq!(ignored, 1);
+        assert!(settings.learning_enabled);
+    }
+
+    #[test]
+    fn unreadable_file_turns_learning_off() {
+        let path = temp_path("dir");
+        std::fs::create_dir(&path).expect("create directory at settings path");
+        let (settings, warning) = Settings::load_or_default(&path);
+        assert_eq!(settings, Settings::default().without_learning());
+        let warning = warning.expect("warning for unreadable settings");
+        assert!(warning.contains("could not be read"));
+        assert!(warning.contains("learning is off"));
+        std::fs::remove_dir(&path).expect("remove directory at settings path");
+    }
+
+    #[test]
+    fn read_file_reports_each_case() {
+        let missing = temp_path("read-missing");
+        assert_eq!(Settings::read_file(&missing), SettingsFile::Missing);
+
+        let valid = temp_path("read-valid");
+        std::fs::write(&valid, br#"{"prediction_count":7}"#).expect("write valid settings");
+        match Settings::read_file(&valid) {
+            SettingsFile::Read { settings, ignored } => {
+                assert_eq!(ignored, 0);
+                assert_eq!(settings.prediction_count, 7);
+            }
+            other => panic!("expected a read file, got {other:?}"),
+        }
+        std::fs::remove_file(&valid).expect("remove valid settings");
+
+        let broken = temp_path("read-broken");
+        std::fs::write(&broken, b"{ broken").expect("write broken settings");
+        assert!(matches!(
+            Settings::read_file(&broken),
+            SettingsFile::Unusable { .. }
+        ));
+        std::fs::remove_file(&broken).expect("remove broken settings");
+
+        let fallback = Settings {
+            prediction_count: 7,
+            ..Settings::default()
+        };
+        let (settings, warning) =
+            SettingsFile::Unusable { reason: "x".into() }.into_settings(fallback);
+        assert_eq!(
+            settings,
+            Settings {
+                prediction_count: 7,
+                learning_enabled: false,
+                ..Settings::default()
+            }
+        );
+        assert!(warning.is_some());
+        assert_eq!(
+            SettingsFile::Missing.into_settings(fallback),
+            (Settings::default(), None)
+        );
+    }
+
+    // Before, every key of the file was tried with a copy of the whole map:
+    // about 3 s for 16,000 keys in a release build, and quadratic.
+    #[test]
+    fn many_unknown_keys_parse_quickly() {
+        let mut json = String::from(r#"{"learning_enabled":"no""#);
+        for i in 0..50_000 {
+            json.push_str(&format!(r#","k{i}":0"#));
+        }
+        json.push('}');
+        let bytes = json.into_bytes();
+        assert!(bytes.len() < 1024 * 1024);
+
+        let started = std::time::Instant::now();
+        let (settings, ignored) = Settings::from_json_slice_lenient(&bytes).expect("object parses");
+        let elapsed = started.elapsed();
+
+        assert_eq!(ignored, 1);
+        assert!(!settings.learning_enabled);
+        assert!(elapsed < std::time::Duration::from_secs(5));
     }
 
     #[test]
