@@ -9,7 +9,7 @@ description = "Kajiki conversion engine: romaji to kana, lattice, Viterbi and N-
 
 [dependencies]
 libc = "0.2"
-ime-dict = { version = "0.2.2", path = "../ime-dict" }
+ime-dict = { version = "0.2.3", path = "../ime-dict" }
 rayon = "1.12.0"
 rustc-hash = "2.1"
 serde = { version = "1.0.230", features = ["derive"] }
